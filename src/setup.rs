@@ -31,6 +31,7 @@ const GB: &str = "<!-- BEGIN rblx-harness project guidance -->";
 const GE: &str = "<!-- END rblx-harness project guidance -->";
 const CB: &str = "<!-- BEGIN rblx-harness Claude Code import -->";
 const CE: &str = "<!-- END rblx-harness Claude Code import -->";
+const MCP_NAME: &str = "rblx_harness";
 fn harness() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors() {
@@ -268,7 +269,33 @@ fn merge_claude(existing: &str, canonical: &str) -> Result<String> {
         Ok(existing.to_owned())
     }
 }
-fn merge_codex(existing: &str, canonical: &str) -> Result<String> {
+fn validate_mcp_slot(server: &Value, command: &str) -> Result<()> {
+    let executable = server.get("command");
+    let harness_command = executable.is_none_or(|value| {
+        value.as_str().is_some_and(|name| {
+            name == command
+                || Path::new(name).file_stem().and_then(|s| s.to_str()) == Some("harness")
+        })
+    });
+    let harness_args = server.get("args").is_none_or(|value| {
+        value.as_array().is_some_and(|args| match args.as_slice() {
+            [family] => family == "mcp",
+            [flag, path, family] => flag == "--root" && path.is_string() && family == "mcp",
+            _ => false,
+        })
+    });
+    if !server.is_object()
+        || server.get("url").is_some()
+        || server.get("type").is_some_and(|v| v != "stdio")
+        || !harness_command
+        || !harness_args
+    {
+        bail!("MCP server name {MCP_NAME} is in use by a different launcher. Rename that entry before setup.");
+    }
+    Ok(())
+}
+
+fn merge_codex(existing: &str, canonical: &str, command: &str, args: &[&str]) -> Result<String> {
     let cur: toml::Table = toml::from_str(existing).context("project Codex config is malformed")?;
     let defs: toml::Table = toml::from_str(canonical)?;
     let mut add = Vec::new();
@@ -287,10 +314,112 @@ fn merge_codex(existing: &str, canonical: &str) -> Result<String> {
             add.push(format!("{} = {}", k, v))
         }
     }
-    if add.is_empty() {
-        Ok(existing.into())
+    let merged = if add.is_empty() {
+        existing.to_owned()
     } else {
-        Ok(format!("{}\n\n{}", add.join("\n"), existing))
+        format!("{}\n\n{}", add.join("\n"), existing)
+    };
+    if let Some(server) = cur.get("mcp_servers").and_then(|v| v.get(MCP_NAME)) {
+        let server = serde_json::to_value(server)?;
+        validate_mcp_slot(&server, command)?;
+        if server["command"] == command && server["args"] == json!(args) {
+            return Ok(merged);
+        }
+    }
+    let mut doc: toml_edit::DocumentMut = merged.parse()?;
+    let servers = doc
+        .entry("mcp_servers")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+        .context("mcp_servers must contain a table")?;
+    if !servers.contains_key(MCP_NAME) {
+        servers.insert(MCP_NAME, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let server = servers
+        .get_mut(MCP_NAME)
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .context("MCP server entry must contain a table")?;
+    server.insert("command", toml_edit::value(command));
+    server.insert(
+        "args",
+        toml_edit::value(args.iter().copied().collect::<toml_edit::Array>()),
+    );
+    Ok(doc.to_string())
+}
+
+fn merge_claude_mcp(existing: &str, command: &str, args: &[&str]) -> Result<String> {
+    let mut doc: Value = if existing.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(existing).context(".mcp.json is malformed")?
+    };
+    let servers = doc
+        .as_object_mut()
+        .context(".mcp.json must contain an object")?
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("mcpServers must contain an object")?;
+    let server = servers.entry(MCP_NAME).or_insert_with(|| json!({}));
+    validate_mcp_slot(server, command)?;
+    if server["command"] == command && server["args"] == json!(args) && server["type"] == "stdio" {
+        return Ok(existing.to_owned());
+    }
+    server["type"] = json!("stdio");
+    server["command"] = json!(command);
+    server["args"] = json!(args);
+    json_text(&doc)
+}
+
+fn project_executable(project: &Path) -> Result<PathBuf> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    // Cargo keeps the profile lock beside its executable, including custom target dirs.
+    if !exe
+        .parent()
+        .is_some_and(|dir| dir.join(".cargo-lock").is_file() || dir.join(".fingerprint").is_dir())
+    {
+        return Ok(exe);
+    }
+    let bin = project.join(".agents/bin");
+    require_project_path(project, &bin)?;
+    fs::create_dir_all(&bin)?;
+    let dest = bin.join(format!("harness{}", std::env::consts::EXE_SUFFIX));
+    let source = fs::metadata(&exe)?;
+    if fs::symlink_metadata(&dest).is_ok_and(|m| {
+        m.is_file() && m.len() == source.len() && m.modified().ok() == source.modified().ok()
+    }) {
+        return Ok(dest);
+    }
+    let temp = tempfile::tempdir_in(&bin)?;
+    let staged = temp.path().join("harness");
+    if fs::hard_link(&exe, &staged).is_err() {
+        copy(&exe, &staged)?;
+    }
+    fs::rename(staged, &dest)?;
+    Ok(dest)
+}
+
+fn require_project_path(project: &Path, path: &Path) -> Result<()> {
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) if ancestor.canonicalize()?.starts_with(project) => return Ok(()),
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    bail!(
+        "{} resolves outside the project. Use a project-local path for MCP setup.",
+        path.display()
+    )
+}
+
+fn read_config(project: &Path, path: &Path) -> Result<String> {
+    require_project_path(project, path)?;
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
     }
 }
 fn retired(handler: &Value, event: &str, claude: bool) -> bool {
@@ -479,7 +608,7 @@ fn installed_cleanup(entry: &Value) -> bool {
     (native || python)
         && *entry == json!({"hooks":[{"type":"command","command":hook_command(&args),"timeout":5}]})
 }
-fn coord_hooks(p: &Path) -> Result<()> {
+fn coord_hooks(p: &Path, exe: &Path) -> Result<()> {
     let raw = text(p);
     let mut doc: Value = if raw.trim().is_empty() {
         json!({})
@@ -495,7 +624,7 @@ fn coord_hooks(p: &Path) -> Result<()> {
         .as_object_mut()
         .ok_or_else(|| anyhow!("project hooks must contain an object"))?;
     let command = hook_command(&[
-        std::env::current_exe()?.to_string_lossy().into_owned(),
+        exe.to_string_lossy().into_owned(),
         "hook".into(),
         "coord".into(),
     ]);
@@ -522,6 +651,25 @@ fn coord_hooks(p: &Path) -> Result<()> {
 }
 fn support(project: &Path, checkout: bool) -> Result<()> {
     let h = harness();
+    let project = project.canonicalize()?;
+    let exe = project_executable(&project)?;
+    let command = exe.to_str().context("MCP executable path must be UTF-8")?;
+    let args = [
+        "--root",
+        project.to_str().context("MCP project root must be UTF-8")?,
+        "mcp",
+    ];
+    let codex = project.join(".codex/config.toml");
+    let claude = project.join(".mcp.json");
+    let codex_config = merge_codex(
+        &read_config(&project, &codex)?,
+        &fs::read_to_string(h.join("openai/config/project.toml"))?,
+        command,
+        &args,
+    )?;
+    let claude_config = merge_claude_mcp(&read_config(&project, &claude)?, command, &args)?;
+    put(&codex, &codex_config)?;
+    put(&claude, &claude_config)?;
     for host in ["codex", "claude"] {
         let root = project.join(if host == "codex" { ".codex" } else { ".claude" });
         for name in AGENTS {
@@ -550,15 +698,7 @@ fn support(project: &Path, checkout: bool) -> Result<()> {
                     }
                 }
             }
-            let p = root.join("config.toml");
-            put(
-                &p,
-                &merge_codex(
-                    &text(&p),
-                    &fs::read_to_string(h.join("openai/config/project.toml"))?,
-                )?,
-            )?;
-            coord_hooks(&hp)?;
+            coord_hooks(&hp, &exe)?;
         } else {
             let p = root.join("settings.json");
             let raw = text(&p);
@@ -577,7 +717,7 @@ fn support(project: &Path, checkout: bool) -> Result<()> {
                 &fs::read_to_string(h.join("anthropic/config/settings.json"))?,
             )?;
             put(&p, &merged)?;
-            coord_hooks(&p)?;
+            coord_hooks(&p, &exe)?;
         }
         let skills = if host == "codex" {
             project.join(".agents/skills")
@@ -757,6 +897,16 @@ fn render(project: &Path, manifest: &Value, places: &[String], assets: &[String]
 fn ensure_toolchain(root: &Path) -> Result<()> {
     if std::env::var("RBLX_HARNESS_TESTING").as_deref() != Ok("1") {
         crate::toolchain::install(root)?;
+        // A globally installed harness can set up a different project's submodule.
+        // Its MCP server uses the tools and Luau assets from its own source checkout.
+        let runtime_root = crate::gates::harness_root();
+        if fs::canonicalize(root)?
+            != fs::canonicalize(&runtime_root).context(
+                "the installed harness source checkout is missing; reinstall from this checkout",
+            )?
+        {
+            crate::toolchain::install(&runtime_root)?;
+        }
     }
     Ok(())
 }

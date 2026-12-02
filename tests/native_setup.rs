@@ -97,6 +97,23 @@ fn assert_cleanup_hooks(doc: &Value) {
     }
 }
 
+fn assert_mcp_registration(root: &Path, expected_exe: &Path) {
+    let codex: Value = toml::from_str(&read(root, ".codex/config.toml")).unwrap();
+    let claude = json_file(root, ".mcp.json");
+    assert_eq!(claude["mcpServers"]["rblx_harness"]["type"], "stdio");
+    for entry in [
+        &codex["mcp_servers"]["rblx_harness"],
+        &claude["mcpServers"]["rblx_harness"],
+    ] {
+        let executable = Path::new(entry["command"].as_str().unwrap());
+        assert_eq!(executable, expected_exe.canonicalize().unwrap());
+        assert_eq!(
+            entry["args"],
+            json!(["--root", root.canonicalize().unwrap(), "mcp"])
+        );
+    }
+}
+
 #[test]
 fn harness_setup_rebuilds_ignored_codex_and_claude_code_support_and_all_source_skills() {
     let tmp = tempfile::tempdir().unwrap();
@@ -118,7 +135,7 @@ fn harness_setup_rebuilds_ignored_codex_and_claude_code_support_and_all_source_s
         );
     };
     run();
-    assert!(root.join(".codex/config.toml").is_file());
+    assert_mcp_registration(root, &root.join("harness"));
     agent_names(root, "codex", "toml");
     agent_names(root, "claude", "md");
     assert_cleanup_hooks(&json_file(root, ".codex/hooks.json"));
@@ -160,7 +177,10 @@ fn project_setup_installs_shared_rules_and_preserves_tool_reference() {
 
     let agents = read(root, "AGENTS.md");
     for host in [".agents", ".claude"] {
-        assert!(root.join(host).join("skills/rblx-review/SKILL.md").is_file());
+        assert!(root
+            .join(host)
+            .join("skills/rblx-review/SKILL.md")
+            .is_file());
     }
     let rule = "Do not edit `rblx-harness/` from this project. Propose all harness changes as prompts to run in the `rblx-harness/` project itself.";
     assert!(agents.contains(rule));
@@ -217,6 +237,98 @@ fn codex_config_merge_preserves_custom_tables() {
     assert_eq!(config["tool_output_token_limit"].as_integer(), Some(6000));
     setup(root);
     assert_eq!(first, read(root, ".codex/config.toml"));
+}
+
+#[test]
+fn setup_registers_both_mcp_hosts_and_keeps_server_configuration() {
+    let dir = project();
+    let root = dir.path();
+    put(
+        root,
+        ".codex/config.toml",
+        r#"# Keep this comment
+mcp_servers = { custom = { command = "custom" }, rblx_harness = { command = "harness", args = ["--root", "/old/project", "mcp"], enabled = false } }
+"#,
+    );
+    put(
+        root,
+        ".mcp.json",
+        &json!({
+            "custom_setting": true,
+            "mcpServers": {
+                "custom": {"type": "http", "url": "https://example.com/mcp"},
+                "rblx_harness": {"command": "harness", "args": ["mcp"], "env": {"KEEP": "yes"}}
+            }
+        })
+        .to_string(),
+    );
+    setup(root);
+    let exe = root
+        .join(".agents/bin")
+        .join(format!("harness{}", std::env::consts::EXE_SUFFIX));
+    assert_mcp_registration(root, &exe);
+    let toml = read(root, ".codex/config.toml");
+    let json = read(root, ".mcp.json");
+    let codex: Value = toml::from_str(&toml).unwrap();
+    let claude: Value = serde_json::from_str(&json).unwrap();
+    assert!(toml.contains("# Keep this comment"));
+    assert_eq!(codex["mcp_servers"]["custom"]["command"], "custom");
+    assert_eq!(codex["mcp_servers"]["rblx_harness"]["enabled"], false);
+    assert_eq!(claude["custom_setting"], true);
+    assert_eq!(
+        claude["mcpServers"]["custom"]["url"],
+        "https://example.com/mcp"
+    );
+    assert_eq!(claude["mcpServers"]["rblx_harness"]["env"]["KEEP"], "yes");
+    setup(root);
+    assert_eq!(toml, read(root, ".codex/config.toml"));
+    assert_eq!(json, read(root, ".mcp.json"));
+}
+
+#[test]
+fn setup_preserves_an_unrelated_mcp_server_with_the_reserved_name() {
+    let dir = project();
+    let root = dir.path();
+    let codex = "[mcp_servers.other]\ncommand = 'other'\n";
+    let claude = r#"{"mcpServers":{"rblx_harness":{"type":"http","url":"https://example.com"}}}"#;
+    put(root, ".codex/config.toml", codex);
+    put(root, ".mcp.json", claude);
+    let out = Command::new(BIN)
+        .current_dir(root)
+        .args(["setup", "--project", ".", "--from-state"])
+        .env("RBLX_HARNESS_TESTING", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("rblx_harness is in use"));
+    assert_eq!(codex, read(root, ".codex/config.toml"));
+    assert_eq!(claude, read(root, ".mcp.json"));
+}
+
+#[test]
+fn setup_keeps_project_mcp_registration_out_of_linked_user_config() {
+    let dir = project();
+    let root = dir.path();
+    let personal = tempfile::tempdir().unwrap();
+    let existing = "[mcp_servers.personal]\ncommand = 'personal'\n";
+    put(personal.path(), "config.toml", existing);
+    fs::create_dir(root.join(".codex")).unwrap();
+    let source = personal.path().join("config.toml");
+    let local = root.join(".codex/config.toml");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&source, &local).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&source, &local).unwrap();
+    let out = Command::new(BIN)
+        .current_dir(root)
+        .args(["setup", "--project", ".", "--from-state"])
+        .env("RBLX_HARNESS_TESTING", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("resolves outside the project"));
+    assert_eq!(read(personal.path(), "config.toml"), existing);
+    assert!(!root.join(".mcp.json").exists());
 }
 
 #[test]

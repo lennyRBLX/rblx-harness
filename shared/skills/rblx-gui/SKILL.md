@@ -7,7 +7,7 @@ description: Build or connect native and React Luau GUI, including Studio plugin
 
 Follow project `AGENTS.md` and use the [shared rules](../../CORE.md) when it lacks Roblox guidance.
 
-Inspect GUI owners, stack, devices and behavior. Give each layout/animated property one owner; release it at teardown. Use `scaffold module gui` for new modules and `rblx-writer` for non-GUI logic.
+Inspect GUI owners, stack, devices and behavior. Create a GUI module with `write_boilerplate` using `kind` set to `gui`. For Luau diagnostics in a component or its callers, use `type_check`. Give each layout or animated property one owner and release it at teardown. Use `rblx-writer` for non-GUI logic.
 
 | Decision | Load/action |
 |---|---|

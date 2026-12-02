@@ -59,19 +59,6 @@ fn field(x: &str) -> &str {
         x
     }
 }
-fn strip_markup(x: &str) -> String {
-    let re = Regex::new(
-        r"`?(?:Class|Enum|Datatype|Library|Global)\.([A-Za-z0-9_.:()]+?)(?:\|([^`]+?))?`",
-    )
-    .unwrap();
-    re.replace_all(x, |c: &regex::Captures| {
-        c.get(2)
-            .unwrap_or_else(|| c.get(1).unwrap())
-            .as_str()
-            .to_owned()
-    })
-    .replace('`', "")
-}
 fn sha(path: &Path) -> String {
     fs::read(path)
         .map(|b| format!("{:x}", Sha256::digest(b)))
@@ -475,19 +462,20 @@ impl Corpus {
                 })
                 .collect();
         }
-        let re = Regex::new(r"^([A-Za-z0-9_]+)(?:[.:]([A-Za-z0-9_]+))?$").unwrap();
-        let Some(cap) = re.captures(query) else {
-            return vec![
-                json!({"record":"miss","query":query,"next":"use access Class[.Member] or inventory Class"}),
-            ];
-        };
-        let requested = &cap[1];
-        let wanted = cap.get(2).map(|m| m.as_str());
-        if verb == "inventory" && wanted.is_some() {
-            return vec![
-                json!({"record":"miss","query":query,"next":"use access Class[.Member] or inventory Class"}),
-            ];
+        if !Regex::new(r"^[A-Za-z0-9_]+$").unwrap().is_match(query) {
+            return vec![json!({"record":"miss","query":query,"next":"supply one class name"})];
         }
+        self.class_evidence(query, None, verb == "inventory", p)
+    }
+
+    fn class_evidence(
+        &self,
+        requested: &str,
+        wanted: Option<&str>,
+        inventory: bool,
+        p: &Value,
+    ) -> Vec<Value> {
+        let query = wanted.map_or_else(|| requested.to_owned(), |m| format!("{requested}.{m}"));
         if self.class(requested).is_none() {
             return vec![
                 json!({"record":"miss","query":query,"next":"verify class spelling and corpus revision"}),
@@ -498,7 +486,7 @@ impl Corpus {
         let mut result = vec![
             json!({"record":"class-context","requested_class":requested,"classes":contexts,"sources":p,"assessment_scope":"game contexts mean ordinary game code without elevated identity; unknown requires caller capabilities, class restrictions, execution phase and behavior evidence"}),
         ];
-        if verb == "access" && wanted.is_none() {
+        if !inventory && wanted.is_none() {
             return result;
         }
         let mut seen = HashSet::new();
@@ -509,11 +497,9 @@ impl Corpus {
                     if !seen.insert(name.to_owned()) {
                         continue;
                     }
-                    if (verb == "inventory" && m["MemberType"] == "Property")
-                        || wanted == Some(name)
-                    {
-                        result.push(self.access_member(requested, &n, m, p, verb != "inventory"));
-                        if verb != "inventory" {
+                    if (inventory && m["MemberType"] == "Property") || wanted == Some(name) {
+                        result.push(self.access_member(requested, &n, m, p, !inventory));
+                        if !inventory {
                             return result;
                         }
                     }
@@ -527,9 +513,36 @@ impl Corpus {
     }
 }
 
-fn evidence_print(mut v: Value) {
+fn evidence_record(mut v: Value) -> Value {
     v["schema"] = json!("roblox-evidence-v1");
-    println!("{}", v);
+    v
+}
+
+fn evidence_print(v: Value) {
+    println!("{}", evidence_record(v));
+}
+
+pub(crate) fn member_evidence(class_name: &str, member: &str) -> Result<Vec<Value>> {
+    let identifier = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$")?;
+    anyhow::ensure!(
+        identifier.is_match(class_name),
+        "class_name must be a Roblox identifier"
+    );
+    anyhow::ensure!(
+        !member.trim().is_empty()
+            && member.chars().count() <= 256
+            && !member.chars().any(char::is_control),
+        "member must be a nonblank name of up to 256 characters without control characters"
+    );
+    let corpus = Corpus::new();
+    let classes = corpus.classes();
+    anyhow::ensure!(
+        !classes.is_empty()
+            && classes.iter().all(|c| identifier.is_match(text(&c["Name"])) && c["Members"].is_array()),
+        "API-Dump.json is unavailable or invalid. Run `harness api --sync` to refresh the local corpus."
+    );
+    let records = corpus.class_evidence(class_name, Some(member), false, &corpus.provenance());
+    Ok(records.into_iter().map(evidence_record).collect())
 }
 fn reference(
     kind: &str,
@@ -548,6 +561,17 @@ fn reference(
     };
     json!({"$ref":id})
 }
+fn moved_member_query(verb: &str, query: &str) -> bool {
+    verb == "access" && query.contains(['.', ':'])
+}
+
+fn member_tool_hint(query: &str) -> i32 {
+    evidence_print(
+        json!({"record":"miss","query":query,"next":"Call the api_access MCP tool with class_name and member."}),
+    );
+    2
+}
+
 fn batch(c: &Corpus, args: &[String]) -> i32 {
     if args.is_empty()
         || args.len() % 2 != 0
@@ -559,6 +583,12 @@ fn batch(c: &Corpus, args: &[String]) -> i32 {
             json!({"record":"miss","query":"batch","next":"supply access/inventory/behavior QUERY pairs"}),
         );
         return 2;
+    }
+    if let Some(pair) = args
+        .chunks_exact(2)
+        .find(|p| moved_member_query(&p[0], &p[1]))
+    {
+        return member_tool_hint(&pair[1]);
     }
     if !c.need_dump() {
         return 3;
@@ -601,12 +631,6 @@ fn batch(c: &Corpus, args: &[String]) -> i32 {
                     record["schema"] = json!("roblox-evidence-v1");
                     record["record"] = json!("behavior");
                     record["provenance"] = source;
-                }
-                "access" if record.get("behavior").is_some() => {
-                    record["behavior"] = json!(arr(&record["behavior"])
-                        .iter()
-                        .map(|v| reference("behavior", v.clone(), &mut shared, &mut ids))
-                        .collect::<Vec<_>>());
                 }
                 _ => {}
             }
@@ -1767,7 +1791,7 @@ Security-filtered by default: only Security.Read == \"None\" members surface;
 --all lifts the filter for a deliberate lookup.
 
 Additive evidence verbs emit JSON lines with schema roblox-evidence-v1:
-  access Class[.Member]  Full restrictions, inherited owner and class prose.
+  access Class          Class restrictions, ancestry and documentation.
   inventory Class       All inherited properties, including restricted ones.
   behavior TopicOrAPI   Sourced operational decisions and scoped unknowns.
   batch VERB QUERY ...  Batch access/inventory/behavior pairs; shared evidence
@@ -1799,9 +1823,12 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     if ["access", "inventory", "behavior"].contains(&verb) {
         if rest.len() != 1 {
             evidence_print(
-                json!({"record":"miss","query":verb,"next":"supply one class, member or behavior topic"}),
+                json!({"record":"miss","query":verb,"next":"supply one class or behavior topic"}),
             );
             return Ok(2);
+        }
+        if moved_member_query(verb, &rest[0]) {
+            return Ok(member_tool_hint(&rest[0]));
         }
         if !c.need_dump() {
             return Ok(3);
@@ -1822,7 +1849,6 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         "find",
         "--check-overlay",
         "--emit-globals",
-        "describe",
     ]
     .contains(&verb)
         && !c.need_dump()
@@ -1832,7 +1858,6 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     if [
         "library",
         "ops",
-        "describe",
         "sample",
         "docs",
         "doc",
@@ -1874,30 +1899,6 @@ pub fn run(args: &[OsString]) -> Result<i32> {
                         field(&r)
                     );
                 }
-            }
-        }
-        "describe" => {
-            let re = Regex::new(r"^([A-Za-z0-9_]+)[.:]([A-Za-z0-9_]+)$").unwrap();
-            if let Some(cap) = re.captures(name) {
-                let cls = &cap[1];
-                let member = &cap[2];
-                let y = Corpus::members(&c.y("classes", cls));
-                if let (Some(class), Some(entry)) = (c.class(cls), y.get(member)) {
-                    if let Some(m) = arr(&class["Members"])
-                        .iter()
-                        .find(|m| text(&m["Name"]) == member)
-                    {
-                        println!("{}", c.member_record(cls, m, &y, false));
-                    }
-                    let desc = strip_markup(text(&entry["description"]));
-                    if !desc.trim().is_empty() {
-                        println!("{}", desc.trim());
-                    }
-                } else {
-                    println!("miss|{name}|not in corpus");
-                }
-            } else {
-                println!("miss|{name}|expected Class.Member");
             }
         }
         "docs" => return Ok(c.docs(rest)),

@@ -1,0 +1,23 @@
+{
+  "Version": 2,
+  "SessionStartTime": 1000,
+  "SessionEndTime": 1010,
+  "Categories": [
+    { "Name": "Heartbeat", "NodeId": 1 },
+    { "Name": "Parallel Luau", "NodeId": 6 }
+  ],
+  "Nodes": [
+    { "TotalDuration": 1000, "FunctionIds": [1, 2], "NodeIds": [2, 5] },
+    { "TotalDuration": 700, "FunctionIds": [1], "NodeIds": [3] },
+    { "TotalDuration": 350, "FunctionIds": [3], "NodeIds": [4] },
+    { "TotalDuration": 250 },
+    { "TotalDuration": 200 },
+    { "TotalDuration": 500, "FunctionIds": [3], "NodeIds": [7] },
+    { "TotalDuration": 500 }
+  ],
+  "Functions": [
+    { "Name": "Update", "Source": "ServerScriptService.Tick", "Line": 34, "TotalDuration": 700 },
+    { "Name": "InspectPlugin", "Line": 1, "Flags": 2, "TotalDuration": 200 },
+    { "Source": "Workspace.Actor.Worker", "Line": 12, "Flags": 1, "TotalDuration": 750 }
+  ]
+}

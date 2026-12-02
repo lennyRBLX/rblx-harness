@@ -1,3 +1,6 @@
+mod boilerplate;
+pub(crate) use boilerplate::{write_boilerplate, BoilerplateKind};
+
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::{
@@ -11,34 +14,12 @@ use walkdir::WalkDir;
 
 const SCAFFOLD: &str = "scaffold";
 const BOILER: &str = "boiler";
-const MODULE_HELP: &str = r#"create_boilerplate — the one emitter [R BC4, BC5]. Deterministic
-generation, not analysis: same kind and name produce the same bytes, and the
-output is a fixed point of the formatter.
+const MODULE_HELP: &str = r#"Usage:
+  harness [--root PROJECT] scaffold module --test <Mode>.<Name> --place <Place> [--side server|client]
+  harness [--root PROJECT] scaffold module --expand <Name> [--place <Place>]
 
-  create_boilerplate <kind> <Name> [--root DIR] [--place P] [--side server|client]
-  create_boilerplate --test <Mode>.<Name> --place <Place> [--side server|client] [--root DIR]
-  create_boilerplate --expand <Name> [--place P] [--root DIR]
-
-With --place, a kind emits under places/<P>/src/ instead of shared/src/ —
-for service, controller and tool-handler the same subtree, mounted per-place
-by the Argon project (PlaceServices / PlaceControllers). gui is the
-exception: the shared tree nests it under Controllers/Gui/, a place mounts
-Gui/ directly under StarterPlayerScripts, so gui carries its own per-place
-destination rather than the prefix swap. Without --place, shared/src/ as
-before. The place must already exist under places/; data-module and update
-are shared-tree only — nothing mounts a place Data/ and the Updates runner
-scans only the shared folder.
-
-Kinds: service · controller · gui · update · data-module · tool-handler.
-The destination is derived from kind and whether --place is given — a path
-is never passed [R GATE2]. A new service or controller is a single file
-until it needs children; --expand converts the flat file to the folder form
-in one deterministic, reversible step.
-
-A Service or Controller suffix produces a naming advisory [R WRIT10] but does
-not deny emission. Unsafe path-shaped names remain refused [R GATE2]. An
-existing target exits 2 — test sources are also preserved [R
-DEBUG2]."#;
+--test creates a disabled test driver for a mapped side. Modes are Fix, Diagnose, Measure and LIVE.
+--expand moves an existing flat service or controller into its folder as init.luau."#;
 const SERVER_ENTRY: &str = r#"const ServerScriptService = game:GetService("ServerScriptService")
 const ReplicatedStorage = game:GetService("ReplicatedStorage")
 const Players = game:GetService("Players")
@@ -372,14 +353,23 @@ fn clean_name(s: &str) -> &str {
     }
     s.rsplit_once('.').map_or(s, |(n, _)| n)
 }
-fn inspect(root: &Path) -> Result<Value> {
+pub(crate) fn inspect(root: &Path, confine_place_links: bool) -> Result<Value> {
     let root = canonical(root)?;
     let mut ps = BTreeSet::new();
-    let pd = root.join("places");
-    if let Ok(entries) = fs::read_dir(pd) {
+    let place_path = |path: PathBuf| {
+        if confine_place_links {
+            path.canonicalize()
+                .ok()
+                .filter(|target| target.starts_with(&root))
+        } else {
+            Some(path)
+        }
+    };
+    if let Some(entries) = place_path(root.join("places")).and_then(|path| fs::read_dir(path).ok())
+    {
         for e in entries.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if safe(&n) && e.path().is_dir() {
+            if safe(&n) && place_path(e.path()).is_some_and(|path| path.is_dir()) {
                 ps.insert(n);
             }
         }
@@ -513,10 +503,6 @@ fn inspect(root: &Path) -> Result<Value> {
 fn project(root: &Path, args: &[String]) -> Result<i32> {
     let cmd = args.first().map(String::as_str).unwrap_or("");
     match cmd {
-        "inspect" => {
-            println!("{}", serde_json::to_string_pretty(&inspect(root)?)?);
-            Ok(0)
-        }
         "status" => {
             let state = load(root);
             let missing: Vec<_> = FIELDS
@@ -670,7 +656,7 @@ fn emit(root: &Path) -> Result<i32> {
         }
         fs::rename(&legacy, &plugins)?;
     }
-    let ins = inspect(&root)?;
+    let ins = inspect(&root, false)?;
     let snapshots = snapshot(&root, &ins)?;
     ignore(&root)?;
     for d in [
@@ -1133,25 +1119,27 @@ fn module(root: &Path, args: &[String]) -> Result<i32> {
     let mut side = None;
     let mut test = None;
     let mut expand = None;
-    let mut pos = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if i + 1 < args.len() {
-            let target = match args[i].as_str() {
-                "--place" => Some(&mut place),
-                "--side" => Some(&mut side),
-                "--test" => Some(&mut test),
-                "--expand" => Some(&mut expand),
-                _ => None,
-            };
-            if let Some(target) = target {
-                *target = Some(args[i + 1].as_str());
-                i += 2;
-                continue;
+    if args == ["--help"] || args == ["-h"] {
+        println!("{MODULE_HELP}");
+        return Ok(0);
+    }
+    let mut options = args.chunks_exact(2);
+    for pair in &mut options {
+        let target = match pair[0].as_str() {
+            "--place" => &mut place,
+            "--side" => &mut side,
+            "--test" => &mut test,
+            "--expand" => &mut expand,
+            _ => {
+                println!("{MODULE_HELP}");
+                return Ok(2);
             }
-        }
-        pos.push(args[i].as_str());
-        i += 1
+        };
+        *target = Some(pair[1].as_str());
+    }
+    if !options.remainder().is_empty() {
+        println!("{MODULE_HELP}");
+        return Ok(2);
     }
     if let Some(t) = test {
         return test_module(root, t, place, side);
@@ -1196,89 +1184,8 @@ fn module(root: &Path, args: &[String]) -> Result<i32> {
         );
         return Ok(2);
     }
-    if pos.len() != 2 {
-        println!("{}", MODULE_HELP);
-        return Ok(2);
-    }
-    let (kind, name) = (pos[0], pos[1]);
-    let (path, frame_name) = match kind {
-        "service" => ("ServerScriptService/Services", "FRAME"),
-        "controller" => (
-            "StarterPlayer/StarterPlayerScripts/Controllers",
-            "CONTROLLER_FRAME",
-        ),
-        "gui" => (
-            "StarterPlayer/StarterPlayerScripts/Controllers/Gui",
-            "GUI_FRAME",
-        ),
-        "update" => ("ServerScriptService/Services/Updates", "UPDATE_FRAME"),
-        "data-module" => ("ReplicatedStorage/Data", "DATA_FRAME"),
-        "tool-handler" => ("ServerScriptService/Services", "TOOL_FRAME"),
-        _ => {
-            println!("create_boilerplate: REFUSED\n\n{}|BC4|unknown kind|service controller gui update data-module tool-handler",kind);
-            return Ok(2);
-        }
-    };
-    if !safe(name) {
-        return Ok(refused_name(name));
-    }
-    for suffix in ["service", "controller"] {
-        if name.to_lowercase().ends_with(suffix) {
-            let original = &name[name.len() - suffix.len()..];
-            let bare = &name[..name.len() - suffix.len()];
-            println!(
-                "create_boilerplate: ADVISORY\n{}|WRIT10|{} suffix|prefer {}",
-                name,
-                original,
-                if bare.is_empty() { "the feature" } else { bare }
-            );
-            break;
-        }
-    }
-    if !name.as_bytes()[0].is_ascii_uppercase() {
-        println!("create_boilerplate: ADVISORY\n{}|WRIT10|not a PascalCase feature noun|prefer a PascalCase feature noun",name)
-    }
-    let path = if let Some(p) = place {
-        if ["data-module", "update"].contains(&kind) {
-            println!("create_boilerplate: REFUSED\n\n{}|GATE2|{} has no per-place mount|only Services and Controllers mount per place - emit without --place",name,kind);
-            return Ok(2);
-        }
-        if !existing_places(root).iter().any(|x| x == p) {
-            return Ok(refused_place(root, p));
-        }
-        format!(
-            "places/{}/src/{}",
-            p,
-            if kind == "gui" {
-                "StarterPlayer/StarterPlayerScripts/Gui"
-            } else {
-                path
-            }
-        )
-    } else {
-        format!("shared/src/{}", path)
-    };
-    let dest = root.join(path).join(format!("{}.luau", name));
-    if dest.exists() {
-        println!("create_boilerplate: REFUSED\n\n{}|BC4|target exists|edit the existing file - the emitter never overwrites",display_path(root,&dest));
-        return Ok(2);
-    }
-    let mut text = frame(BOILER, frame_name);
-    if kind == "update" {
-        text = text
-            .replace(
-                "{date}",
-                &chrono::Local::now().format("%Y-%m-%d").to_string(),
-            )
-            .replace("{{", "{")
-            .replace("}}", "}");
-    }
-    put(&dest, &text, true)?;
-    println!(
-        "create_boilerplate: EMITTED\n\n{}",
-        display_path(root, &dest)
-    );
-    Ok(0)
+    println!("{MODULE_HELP}");
+    Ok(2)
 }
 pub fn run(args: &[OsString]) -> Result<i32> {
     let family = args.first().and_then(|s| s.to_str()).unwrap_or("");

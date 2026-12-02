@@ -7,7 +7,7 @@ description: Inspect and scaffold multi-place Roblox projects with optional harn
 
 Use the current directory as `ROOT`. Follow any existing project `AGENTS.md`.
 
-1. Inspect: `harness scaffold project inspect --root ROOT`.
+1. Call `project_inspect` on the target project's `rblx_harness` MCP server to discover existing places, services and controllers. During first-time setup, inspect the target's `*.project.json` files and mapped source directories if it has no server yet.
 2. Resolve missing choices with [interview.md](references/interview.md). Record accepted fields: `harness scaffold project answer FIELD VALUE --root ROOT`.
 3. For authorized harness setup, run `harness scaffold dependency setup --root ROOT --yes`. This adds/stages the fixed public submodule and `.gitmodules`. For an existing clone missing its checkout, use `harness scaffold dependency init --root ROOT`.
 4. Emit: `harness scaffold project emit --root ROOT`. If integration fails, retain state and retry only `harness setup --project ROOT --from-state`.

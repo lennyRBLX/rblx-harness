@@ -1,3 +1,6 @@
+#[path = "support/mcp.rs"]
+mod mcp;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -208,8 +211,15 @@ fn inspection_identifies_existing_scoped_modules_without_writing() {
     );
     write(root, "Match.project.json", b"{}\n");
     write(root, "plugins/Services/Hidden.luau", b"return {}\n");
-    let result = ok(command(root, &["scaffold", "project", "inspect"]));
-    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        command(root, &["scaffold", "project", "inspect"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let result = mcp::call(root, root, "project_inspect", json!({}));
+    assert_ne!(result["isError"], true, "{result}");
+    let report = &result["structuredContent"];
     assert_eq!(report["project"], "existing");
     assert_eq!(report["places"], json!(["Match"]));
     assert!(report["services"]
@@ -232,6 +242,9 @@ fn inspection_identifies_existing_scoped_modules_without_writing() {
 fn scaffold_requires_bare_service_and_controller_names() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
+    let retired = command(root, &["scaffold", "module", "service", "Inventory"]);
+    assert_eq!(retired.status.code(), Some(2));
+    assert!(!root.join("shared").exists());
     answer(root, "places", "Lobby");
     let before = fs::read(root.join("manifest.json")).unwrap();
     for (field, value, message) in [
@@ -355,6 +368,44 @@ fn full_scaffold_links_assets_and_preserves_existing_module_bytes() {
         map["tree"]["ServerScriptService"]["PlaceServices"]["$path"],
         "places/Match/src/ServerScriptService/Services"
     );
+    let controllers = map["tree"]["StarterPlayer"]["StarterPlayerScripts"]["PlaceControllers"]
+        ["$path"]
+        .as_str()
+        .unwrap();
+    let gui = mcp::call(
+        &f.root,
+        &f.home,
+        "write_boilerplate",
+        json!({"kind":"gui","name":"Score","place":"Match"}),
+    );
+    let expected = format!("{controllers}/Gui/Score.luau");
+    assert_eq!(gui["structuredContent"]["path"], expected);
+    assert!(f.root.join(expected).is_file());
+    ok(command(
+        &f.root,
+        &[
+            "scaffold", "module", "--expand", "Round", "--place", "Match",
+        ],
+    ));
+    assert!(f
+        .root
+        .join("places/Match/src/ServerScriptService/Services/Round/init.luau")
+        .is_file());
+    ok(command(
+        &f.root,
+        &[
+            "scaffold",
+            "module",
+            "--test",
+            "Fix.Score",
+            "--place",
+            "Match",
+        ],
+    ));
+    assert!(f
+        .root
+        .join("tests/Match/server/Fix.Score.server.luau")
+        .is_file());
 }
 
 #[test]

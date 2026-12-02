@@ -8,12 +8,12 @@ use std::{
     process::Command,
 };
 
-#[derive(Clone)]
-struct Finding {
-    path: String,
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct Finding {
+    pub(crate) path: String,
     line: i64,
     col: i64,
-    id: String,
+    pub(crate) id: String,
     subject: String,
     remedy: String,
 }
@@ -217,6 +217,11 @@ fn lint(
         Ok(v) => v,
         Err(_) => return Ok(Err(format!("{stdout}{stderr}"))),
     };
+    let _ = tool;
+    Ok(Ok(lint_findings(&v, rules)?))
+}
+
+pub(crate) fn lint_findings(v: &Value, rules: &Path) -> Result<Vec<Finding>> {
     let known: HashSet<String> = std::fs::read_dir(rules)?
         .filter_map(Result::ok)
         .filter_map(|e| {
@@ -258,8 +263,7 @@ fn lint(
             });
         }
     }
-    let _ = tool;
-    Ok(Ok(findings))
+    Ok(findings)
 }
 fn report(tool: &str, root: &Path, findings: Vec<Finding>, open: bool) -> i32 {
     let mut grouped: [Vec<Finding>; 4] = Default::default();

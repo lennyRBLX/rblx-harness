@@ -1,0 +1,20 @@
+{
+  "Version": 1,
+  "Enums": [],
+  "Classes": [
+    {
+      "Name": "SmokeBase",
+      "Superclass": "<<<ROOT>>>",
+      "Members": [
+        {
+          "Name": "Locked Value/Mode",
+          "MemberType": "Property",
+          "ThreadSafety": "ReadSafe",
+          "Security": { "Read": "None", "Write": "PluginSecurity" },
+          "Tags": ["ReadOnly"]
+        }
+      ]
+    },
+    { "Name": "SmokeChild", "Superclass": "SmokeBase", "Members": [] }
+  ]
+}

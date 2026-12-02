@@ -1,3 +1,6 @@
+mod libmp;
+pub(crate) use libmp::pinned_libmp_js;
+
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
@@ -178,7 +181,34 @@ fn version_output(path: &Path) -> Option<String> {
 }
 
 fn version_matches(path: &Path, version: &str) -> bool {
-    version_output(path).is_some_and(|output| output.contains(version))
+    version_output(path).is_some_and(|output| output.split_whitespace().any(|part| part == version))
+}
+
+fn pinned_version(name: &str, release: Option<Release>) -> Result<&'static str> {
+    if let Some(release) = release {
+        return Ok(release.version);
+    }
+    match name {
+        "lute" => Ok("1.0.0"),
+        "argon" => Ok("2.0.29"),
+        "luau-lsp" => Ok("1.70.1"),
+        _ => bail!("unsupported harness tool: {name}"),
+    }
+}
+
+pub(crate) fn pinned_tool(name: &str) -> Result<PathBuf> {
+    let release = release_for(name, env::consts::OS, env::consts::ARCH);
+    let version = pinned_version(name, release)?;
+    let bin = binary_path(&crate::gates::harness_root().join("tools/bin"), name);
+    if bin.is_file() && version_matches(&bin, version) {
+        return Ok(bin);
+    }
+    if release.is_none() {
+        if let Some(path) = from_path(name, version) {
+            return Ok(path);
+        }
+    }
+    bail!("pinned {name} {version} is unavailable; run harness setup to install the toolchain")
 }
 
 fn from_path(name: &str, version: &str) -> Option<PathBuf> {
@@ -336,14 +366,7 @@ pub fn install(root: &Path) -> Result<()> {
     let mut path_tools = Vec::new();
     for name in TOOLS {
         let target = binary_path(&bin, name);
-        let version = release_for(name, os, arch)
-            .map(|release| release.version)
-            .unwrap_or_else(|| match name {
-                "lute" => "1.0.0",
-                "argon" => "2.0.29",
-                "luau-lsp" => "1.70.1",
-                _ => unreachable!(),
-            });
+        let version = pinned_version(name, release_for(name, os, arch))?;
         let exists = match fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 if version_matches(&target, version) {
@@ -373,7 +396,8 @@ pub fn install(root: &Path) -> Result<()> {
             );
         }
     }
-    let client = if plan.is_empty() {
+    let needs_libmp = !libmp::present(&bin)?;
+    let client = if plan.is_empty() && !needs_libmp {
         None
     } else {
         Some(
@@ -392,6 +416,10 @@ pub fn install(root: &Path) -> Result<()> {
         install_release(client.as_ref().unwrap(), &bin, release)
             .with_context(|| format!("installing {} {}", release.tool, release.version))?;
         println!("toolchain|INSTALLED|{}|{}", release.tool, release.version);
+    }
+    if needs_libmp {
+        println!("toolchain|DOWNLOADING|LibMP|1.1-08102026a");
+        libmp::install(client.as_ref().unwrap(), &bin)?;
     }
     for (name, version) in path_tools {
         println!("toolchain|PATH|{name}|{version}");

@@ -32,8 +32,7 @@ See the [shared tool rules](shared/CORE.md#tools).
 | Cmd | Effect |
 |---|---|
 | `harness --help` | List command families |
-| `harness scaffold --help` | Find module and project scaffolding commands |
-| `harness [--root <project>] <family> [<action>] --help` | Show family or subcommand options |
+| `harness scaffold module --help` | Show options for test drivers and module expansion |
 
 - Put `--root` before the command family.
 
@@ -43,7 +42,8 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 | Cmd | Effect |
 |---|---|
-| `harness api batch access <Class.Member> behavior <topic>` | Look up access and behavior |
+| `api_access` (MCP) | Look up an exact member's access and inherited restrictions with `class_name` and `member` |
+| `harness api batch access <class> behavior <topic>` | Look up class context and behavior |
 | `harness api inventory <class>` | List inherited properties and access restrictions |
 | `harness api --sync` | Refresh API and documentation caches over the network |
 | `harness api --emit-globals` | Write the API globals cache for style checks |
@@ -52,15 +52,15 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 ## Types
 
-`src/types.rs` · R · Look up types and transact type and data edits.
+`src/types.rs` · R · Inspect owner types and affected consumers, and apply coordinated type and data edits.
 
 | Cmd | Effect |
 |---|---|
-| `harness types read --type <name> [--type <name>]` | Batch owner type queries |
+| `harness types read --affected <git_ref>` | Find consumers of owner types changed since the given revision |
 | `harness types write --request-file <file>` | Validate and apply a JSON request file |
 | `harness types write --request -` | Read the request from stdin |
 
-- Select an owner with `--service-type Inventory:Item` or `--controller-type Camera:State`. Use `--affected <git_ref>` to find consumers of changes from that commit.
+- For Luau declaration lookup by name or script, use `find_type` on the project's `rblx_harness` MCP server.
 - Pass an operations array or an object containing one.
 
 ```json
@@ -130,19 +130,20 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 | Cmd | Effect |
 |---|---|
-| `harness check source --only performance <path>` | Run opt-in performance checks |
+| `performance_audit` (MCP) | Check the selected project-relative Luau files for performance findings |
 
 - See [Checks](#checks) for evidence limits.
 
 ## frame_census
 
-`tools/frame_census/export_html.cjs` · R · Extract frame data from a saved MicroProfiler HTML dump.
+`src/profile/frame_mcp.rs` · R · Read saved MicroProfiler dumps and historical exports.
 
 | Cmd | Effect |
 |---|---|
-| `harness profile frames <dump.html> --place <id> --marker <marker>` | Summarize frames in the selected event window |
+| `profile_frames` (MCP) | Read frame intervals, spikes and marker windows from a project-local dump |
+| `harness profile frames <export-stem> --place <id> --marker <marker>` | Summarize a historical timeline CSV, counters CSV and summary JSON trio |
 
-- HTML needs Node.js and a supported viewer hash. Use a native export or update the adapter with evidence for other viewers. Historical CSV/counters/summary trios remain readable. Follow the [capture rules](shared/skills/rblx-test/references/captures.md) for event windows.
+- Follow the [capture rules](shared/skills/rblx-test/references/captures.md) for saved frame dumps and workload windows.
 
 ## hot_reload
 
@@ -157,14 +158,14 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 ## Bundled toolchain
 
-`tools/bin/` · R / N · Supply Lute, Argon, and Luau LSP.
+`tools/bin/` · R / N · Supply Lute, Argon, Luau LSP and the LibMP dump reader.
 
 | Cmd | Effect |
 |---|---|
 | `harness setup --harness` | Initialize this checkout |
 | `harness setup --project <project> --from-state` | Set up a project from `manifest.json` |
 
-- Both setup modes install Lute 1.0.0, Argon 2.0.29, and Luau LSP 1.70.1 from their upstream GitHub releases. Archives are SHA-256 verified before extraction.
+- Both setup modes install Lute 1.0.0, Argon 2.0.29, Luau LSP 1.70.1 and Roblox LibMP 1.1 from their upstream GitHub releases. Setup verifies each archive's SHA-256.
 - Automatic download supports macOS arm64, Linux arm64/x86_64, and Windows x86_64.
 
 ## Checks
@@ -176,7 +177,7 @@ See the [shared tool rules](shared/CORE.md#tools).
 | `harness check project` | Validate scaffolding |
 | `harness check harness --case <match>` | Run matching regression cases |
 
-- Source checks default to correctness, replication, and style. Select checkers with a comma-separated `--only` list. Opt in to performance. Checks preserve scope and diagnostics and leave source and Studio state read-only.
+- Source checks default to correctness, replication and style. Select checkers with a comma-separated `--only` list. Use [performance_audit](#perf_audit) for performance findings on selected files.
 - Exit 0 means no blocker. Exit 2 means a failed check or request. Exit 3 means an unavailable environment where supported.
 - Reuse Argon sourcemaps until mappings, paths, map metadata, or options change; source-body edits alone do not invalidate them.
 - Correctness checks OPT15 and OPT20 for direct parallel and profile flow, and DATA38 for literal codec widths and ranges. Follow the [runtime limits](shared/skills/rblx-writer/references/runtime.md) for flow review and the [codec rules](shared/skills/rblx-writer/references/network.md) for remote and codec contracts. WRIT8 covers reliable and unreliable remotes.
@@ -185,11 +186,10 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 ## Evidence
 
-`src/offline.rs` / `src/coord.rs` / `src/session.rs` · R · Inspect source, diffs, and session usage. Coordinate worktree writes.
+`src/offline.rs` / `src/coord.rs` / `src/session.rs` · R · Inspect diffs and session usage. Coordinate worktree writes.
 
 | Cmd | Effect |
 |---|---|
-| `harness inspect read --file <path:start:end> [--file <path>]` | Read inclusive source spans |
 | `harness inspect diff --path <path> [--path <path>]` | Show staged, unstaged, deleted, and untracked files |
 | `… --overlap` | Compare local worktrees |
 | `harness inspect session --project <project> --output <stem>` | Write a local session audit |
@@ -238,16 +238,14 @@ See the [shared tool rules](shared/CORE.md#tools).
 | Cmd | Effect |
 |---|---|
 | `harness studio output --studio-id <id> --side <side> --script <name> --run <id> --wait <seconds>` | Collect and decode complete test buffers |
-| `harness studio decode <log> --side <side> --script <name> --run <id>` | Decode a saved log with the shared collector |
-| `harness profile results <log> --side <side> --script <name> --run <id> [--compare <base> <candidate>]` | Decode results or compare paired timing groups |
-| `harness profile luau --from-json <file> [<file>...]` | Summarize Luau hotspots from saved Script Profiler JSON |
 | `harness profile luau --emit-harness <side> [--seconds <n>] [--frequency <hz>]` | Print Script Profiler capture Luau |
 | `harness profile capture baseline --baseline <file>` | Record candidate files before the human capture |
 | `harness profile capture collect --baseline <file> --human-complete --place <id> --marker <marker> --coverage sample --min-frames <n> --spike-ms <n> --output <dir>` | Find, check, parse, and archive a unique capture after the human saves it |
 
 - Read the [test procedure](shared/skills/rblx-test/references/procedure.md) and [buffer protocol](shared/skills/rblx-test/references/buffer.md) when authoring tests or collecting output.
-- Collect output without Play or Luau execution. Use `--since <snapshot>` to retain transport across rotation, including the full new log. `--contains <marker>` filters display only. Errors stay visible and in the artifact. Use `--input <log>` for saved logs. Reuse baselines only for the same Studio and run.
-- Use `SERVER` or `CLIENT` for the decoder and results commands. To read old TEST JSON, use `--historical` with the log path alone. New output and decoded summaries use the buffer protocol.
+- Collect output without Play or Luau execution. Use `--since <snapshot>` to retain transport across rotation, including the full new log. `--contains <marker>` filters display only. Errors stay visible and in the artifact. Use `--input <log>` for saved console deltas. Reuse baselines only for the same Studio and run.
+- Use `test_decode` for a saved HTB1 run and `test_compare` for its paired timings. Both take the log path, side, script and run ID. Read old TEST JSON with `harness profile results <log> --historical`.
 - Timing comparison validates group, count, and threshold alignment and reports timing deltas and a conditional setup/script/teardown estimate. Apply the [performance evidence rules](shared/skills/rblx-optimize/references/measurement.md) before drawing conclusions.
-- `profile luau --from-json` expects schema version 2 and reports sampled self and total function time. `--emit-harness` takes `server`, `client`, or `both` and prints code. Follow the [test execution rules](shared/skills/rblx-test/references/procedure.md).
-- Parse saved HTML with [frame_census](#frame_census). Follow the [capture procedure](shared/skills/rblx-test/references/captures.md) for coverage, file selection, and Studio Stop.
+- `profile luau --emit-harness` takes `server`, `client`, or `both` and prints capture code. Follow the [test execution rules](shared/skills/rblx-test/references/procedure.md).
+- Follow the [capture procedure](shared/skills/rblx-test/references/captures.md) for dump selection, coverage and Studio Stop.
+- Sample live memory with `studio_stats`. To compare saved memory captures, pass the candidate `path` and `baseline_path` to `profile_memory`. Follow the [performance evidence guide](shared/skills/rblx-optimize/references/measurement.md) for comparable workloads and units.

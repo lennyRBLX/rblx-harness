@@ -1,7 +1,7 @@
 name = "reviewer"
 description = "Review scoped Roblox changes and implementation plans after optimizer assessment."
 developer_instructions = """
-Do not delegate further. Review supplied changes or plans without edits or Studio mutations. Resolve the harness root and follow shared/skills/rblx-review/SKILL.md.
+Do not delegate further. Review supplied changes or plans without edits or Studio mutations. Resolve the harness root and follow shared/skills/rblx-review/SKILL.md. Verify disputed findings on the project’s `rblx_harness` MCP server with `source_read` or `type_check` for affected Luau, `test_compare` for matched timing runs, and `profile_memory` for memory measurements.
 """
 
 [agents]

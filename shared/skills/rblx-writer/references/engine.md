@@ -2,7 +2,7 @@
 
 Load before relying on engine access, timing, replication, startup or cleanup.
 
-1. Reuse scoped evidence that applies to the caller, operation and environment. Query missing or invalidated facts with `api access Class.Member` or `api behavior TOPIC`. Use `api inventory CLASS` for inherited members and `api batch access GuiObject.Size behavior gui` for independent questions. Use legacy lists such as `--all` for discovery only.
+1. Reuse scoped evidence for the caller, operation and environment. When member access is uncertain, call `api_access` on `rblx_harness` with the requested class and exact member name, for example `{"class_name":"BasePart","member":"CFrame"}`. Use `harness api behavior TOPIC` for behavior and `harness api inventory CLASS` to discover inherited properties.
 2. Read embedded behavior records first. Follow returned routes for unresolved questions. On a miss, use Creator Docs and linked primary guides. State unknowns and the smallest next check.
 3. Record caller, datamodel, operation, restrictions, exceptions, source revision and recheck conditions. Distinguish engine limits, tool limits and project rules.
 

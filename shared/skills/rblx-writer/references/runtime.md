@@ -19,6 +19,6 @@ Use [engine evidence](engine.md) for streaming, signals, replication, persistenc
 - Keep persistence transforms repeatable; coordinate leave/shutdown saves. Bound retries with backoff/jitter, cancellation and deadlines; resolve ambiguous success before retrying non-idempotent work. MemoryStore is temporary; messaging is notification. Query current quotas.
 - Check EditableImage/EditableMesh permissions and budgets; handle creation failure and release resources. Reuse buffers; batch drawing when measured useful. At startup, preload only assets needed for loading or spawn and check status. Use private seeded Random streams for determinism.
 
-For changed parallel/profile scopes, run `check source --only correctness PATH...`. OPT15/OPT20 follow direct calls and structural flow, not aliases, helper effects, throws, cancellation, Actor ancestry, thread safety or correlated branch conditions. Performance-mode scope/label warnings are advisory.
+For a static audit of parallel calls or profile scopes, call `performance_audit` with the changed Luau paths. OPT15 and OPT20 check direct calls and structural flow. Review aliases, helper effects, throws, cancellation, Actor ancestry, thread safety and correlated branch conditions separately. Use the [measurement guide](../../rblx-optimize/references/measurement.md) to investigate runtime cost.
 
 Sources: [parallel](https://create.roblox.com/docs/scripting/multithreading), [profiles](https://create.roblox.com/docs/studio/microprofiler/tag-code), [lifecycle](https://create.roblox.com/docs/players).

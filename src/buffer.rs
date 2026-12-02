@@ -449,13 +449,18 @@ fn f(v: &BigRational) -> f64 {
         f64::INFINITY
     })
 }
-pub fn compare(records: &[Record], baseline: &str, candidate: &str) -> Result<String> {
+pub(crate) fn compare_evidence(
+    records: &[Record],
+    baseline: &str,
+    candidate: &str,
+) -> Result<Value> {
     token(baseline)?;
     token(candidate)?;
     if baseline == candidate {
         bail!("comparison methods must differ")
     }
-    let mut out = Vec::new();
+    let mut groups = Vec::new();
+    let mut models = Vec::new();
     for r in records {
         let v = &r.result;
         if v.status != "pass" || v.failed != 0 || v.skipped != 0 {
@@ -482,17 +487,20 @@ pub fn compare(records: &[Record], baseline: &str, candidate: &str) -> Result<St
                 bail!("comparison count/threshold mismatch")
             }
         }
-        let p = format!("{}|{}|COMPARE|{baseline}/{candidate}|", r.side, r.script);
         for ((workload, kind), b) in &before {
             let a = after[&(*workload, *kind)];
             let base = avg(b);
             let change = avg(a) - &base;
-            let percent = if base.is_zero() {
-                "NA".to_string()
-            } else {
-                format!("{:+.3}", f(&(&change / &base * BigInt::from(100))))
-            };
-            out.push(format!("{p}{workload}/{kind}|base_us={:.3}|candidate_us={:.3}|delta_us={:+.3}|delta_percent={percent}|max_delta_us={:+}|spike_delta={:+}",f(&base),a.total_us as f64/a.count as f64,f(&change),a.max_us as i64-b.max_us as i64,a.spike_count as i64-b.spike_count as i64));
+            let delta_percent =
+                (!base.is_zero()).then(|| f(&(&change / &base * BigInt::from(100))));
+            let candidate_us = f(&avg(a));
+            let max_delta_us = a.max_us as i64 - b.max_us as i64;
+            let spike_delta = a.spike_count as i64 - b.spike_count as i64;
+            groups.push(serde_json::json!({
+                "workload": workload, "kind": kind, "count": b.count, "threshold_us": b.threshold_us,
+                "base_us": f(&base), "candidate_us": candidate_us, "delta_us": f(&change),
+                "delta_percent": delta_percent, "max_delta_us": max_delta_us, "spike_delta": spike_delta,
+            }));
         }
         let workloads: std::collections::BTreeSet<_> = before.keys().map(|(w, _)| *w).collect();
         for workload in workloads {
@@ -500,7 +508,7 @@ pub fn compare(records: &[Record], baseline: &str, candidate: &str) -> Result<St
                 .iter()
                 .all(|k| before.contains_key(&(workload, *k)))
             {
-                out.push(format!("{p}{workload}|timing-model=unavailable|Require paired setup/script/teardown and production reuse"));
+                models.push(serde_json::json!({"workload":workload,"status":"unavailable","requires":"paired setup/script/teardown and production reuse"}));
                 continue;
             }
             let delta = |kind| avg(after[&(workload, kind)]) - avg(before[&(workload, kind)]);
@@ -518,14 +526,14 @@ pub fn compare(records: &[Record], baseline: &str, candidate: &str) -> Result<St
             } else {
                 "none".into()
             };
-            out.push(format!("{p}{workload}|timing-model=conditional-estimate|fixed_delta_us={:+.3}|per_use_delta_us={:+.3}|late_break_even_uses={crossover}|Require one-time setup/teardown and equal work per script sample; CPU claims also require non-yielding regions",f(&fixed),f(&per)));
+            models.push(serde_json::json!({"workload":workload,"status":"conditional-estimate","fixed_delta_us":f(&fixed),"per_use_delta_us":f(&per),"late_break_even_uses":crossover,"requires":"one-time setup/teardown and equal work per script sample; CPU claims also require non-yielding regions"}));
         }
     }
-    if out.is_empty() {
+    if groups.is_empty() {
         bail!("missing comparison results")
     }
-    out.push("COMPARE|limits|Timing arithmetic only; require equivalent results or accepted error, comparable data/environment/batching, production frequency/reuse, memory/GC, bytes, and actual consuming-path evidence before selecting a representation".into());
-    Ok(out.join("\n"))
+    let limits = "Timing arithmetic only; require equivalent results or accepted error, comparable data/environment/batching, production frequency/reuse, memory/GC, bytes, and actual consuming-path evidence before selecting a representation";
+    Ok(serde_json::json!({"groups": groups, "timing_models": models, "limits": limits}))
 }
 
 pub fn historical(text: &str) -> Result<Vec<Value>> {
@@ -569,22 +577,14 @@ pub fn historical(text: &str) -> Result<Vec<Value>> {
 }
 
 #[derive(Parser)]
-#[command(about = "HTB1 buffer transport. Shared by test, debug and optimization collection.")]
+#[command(about = "Summarize historical TEST JSON.")]
 struct Args {
     input: PathBuf,
-    #[arg(long, value_parser=["SERVER","CLIENT"])]
-    side: Option<String>,
-    #[arg(long)]
-    script: Option<String>,
-    #[arg(long)]
-    run: Option<String>,
-    #[arg(long)]
+    #[arg(long, required = true)]
     historical: bool,
-    #[arg(long, num_args=2, value_names=["BASE","CANDIDATE"])]
-    compare: Option<Vec<String>>,
 }
 pub fn run(args: &[OsString]) -> Result<i32> {
-    let mut argv = vec![OsString::from("decode")];
+    let mut argv = vec![OsString::from("harness profile results")];
     argv.extend_from_slice(args);
     let a = match Args::try_parse_from(argv) {
         Ok(a) => a,
@@ -596,53 +596,26 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     };
     let action = (|| -> Result<i32> {
         let text = fs::read_to_string(&a.input)?;
-        if a.historical {
-            if a.compare.is_some() {
-                bail!("historical results do not support paired comparisons")
-            }
-            let rows = historical(&text)?;
-            for r in &rows {
-                let repr = |key: &str| match &r[key] {
-                    Value::String(s) => s.clone(),
-                    v => v.to_string(),
-                };
-                let suffix = match r.get("reason") {
-                    Some(Value::String(s)) if !s.is_empty() => format!("|{}", reason(s)?),
-                    _ => String::new(),
-                };
-                println!(
-                    "HISTORICAL|legacy-status={}|passed={} failed={} skipped={}{}",
-                    repr("status"),
-                    repr("passed"),
-                    repr("failed"),
-                    repr("skipped"),
-                    suffix
-                );
-            }
-            return Ok(if rows.iter().all(|r| r["status"] == "pass") {
-                0
-            } else {
-                2
-            });
+        let rows = historical(&text)?;
+        for r in &rows {
+            let repr = |key: &str| match &r[key] {
+                Value::String(s) => s.clone(),
+                v => v.to_string(),
+            };
+            let suffix = match r.get("reason") {
+                Some(Value::String(s)) if !s.is_empty() => format!("|{}", reason(s)?),
+                _ => String::new(),
+            };
+            println!(
+                "HISTORICAL|legacy-status={}|passed={} failed={} skipped={}{}",
+                repr("status"),
+                repr("passed"),
+                repr("failed"),
+                repr("skipped"),
+                suffix
+            );
         }
-        let (side, script, run) = match (a.side, a.script, a.run) {
-            (Some(s), Some(p), Some(r)) if !s.is_empty() && !p.is_empty() && !r.is_empty() => {
-                (s, p, r)
-            }
-            _ => bail!("side, script and run required"),
-        };
-        let mut collector = Collector::new(Some((side, script, run)));
-        collector.feed(&text);
-        let records = collector.finish()?;
-        let comparison = match a.compare {
-            Some(c) => Some(compare(&records, &c[0], &c[1])?),
-            None => None,
-        };
-        println!("{}", summary(&records));
-        if let Some(c) = comparison {
-            println!("{c}")
-        }
-        Ok(if records.iter().all(|r| r.result.status == "pass") {
+        Ok(if rows.iter().all(|r| r["status"] == "pass") {
             0
         } else {
             2

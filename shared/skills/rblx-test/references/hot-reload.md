@@ -8,6 +8,8 @@
 
 ## Sequence
 
+Generate the source and bridge commands with `harness studio source` and `harness studio reload`. Execute the generated Luau through Roblox Studio MCP `execute_luau` on the selected `studio_id` and matching `datamodel_type`.
+
 1. Snapshot stored/editor source exactly; reconcile drafts before patching.
 2. Bootstrap; poll until `Ready`. Use a new session per playtest; recheck identity after respawn/reconnect.
 3. Read the target's `Revision`, not the root's. Serialize patches by target/side; poll the submitted `RequestId` to a terminal state.

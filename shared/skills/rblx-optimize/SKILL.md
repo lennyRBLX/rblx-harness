@@ -9,7 +9,7 @@ Follow project `AGENTS.md` and use the [shared rules](../../CORE.md) when it lac
 
 For existing code, identify the workload and affected budget. Reduce work or frequency, then batch engine calls or use an equivalent cheaper API. Tune Luau last. Stop when the workload meets its budget.
 
-Run `check source --only performance PATH...` for affected source when valid check results are missing. Report locations, applicable rules, actions, behavior risks and the smallest decisive check. Use static evidence to identify candidates. Use workload evidence for cost or gain claims. Follow the [runtime contracts](../rblx-writer/references/runtime.md) for service and controller lifetime or instrumentation changes.
+For a source review, call the project's `rblx_harness` MCP tool `performance_audit` with the affected Luau paths. Report each relevant finding's rule, location and how to measure its cost.
 
 | Work | Guidance |
 |---|---|
@@ -19,7 +19,7 @@ Run `check source --only performance PATH...` for affected source when valid che
 | Hot Luau loops, allocation, strings, native code generation | [Luau hot paths](references/luau-costs.md) |
 | Packed fields, numeric arrays, remote and storage formats | [Compact formats](references/formats.md) |
 | Lookup keys, scans, indexes, sorting, spatial hashes | [Keys and access patterns](references/keys.md) |
-| Profiler selection, benchmarks, and gain claims | [Performance evidence](references/measurement.md) |
+| Live Studio measurements, saved profiler dumps, paired timings and gain claims | [Performance evidence](references/measurement.md) |
 | Engine access and behavior | [Engine evidence](../rblx-writer/references/engine.md) |
 | Subagent assignments | [Delegation](../rblx-plan/references/delegation.md) |
 

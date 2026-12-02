@@ -1,3 +1,6 @@
+#[path = "support/mcp.rs"]
+mod mcp;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -44,13 +47,52 @@ fn api_access_evidence_preserves_restrictions() {
         ]},
         {"Name": "Child", "Superclass": "Base", "Members": []}
     ]});
+    for args in [
+        vec!["api", "access", "Child.Secret"],
+        vec![
+            "api",
+            "batch",
+            "inventory",
+            "Base",
+            "access",
+            "Child:Secret",
+        ],
+    ] {
+        let output = run(home, tmp.path(), &args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(text(&output).contains("api_access"));
+    }
+    assert_eq!(
+        run(home, tmp.path(), &["api", "describe", "Base.Secret"])
+            .status
+            .code(),
+        Some(2)
+    );
     fs::write(cache.join("API-Dump.json"), dump.to_string()).unwrap();
-    let output = run(home, tmp.path(), &["api", "access", "Child.Secret"]);
-    success(&output);
-    let records: Vec<Value> = text(&output)
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let batch = run(
+        home,
+        tmp.path(),
+        &["api", "batch", "access", "Child", "inventory", "Base"],
+    );
+    success(&batch);
+    let batch: Value = serde_json::from_slice(&batch.stdout).unwrap();
+    assert_eq!(batch["results"][0]["verb"], "access");
+    assert_eq!(batch["results"][1]["verb"], "inventory");
+
+    let lookup = |member: &str| {
+        let result = mcp::call(
+            tmp.path(),
+            home,
+            "api_access",
+            json!({"class_name":"Child", "member":member}),
+        );
+        assert_ne!(result["isError"], true, "{result}");
+        result["structuredContent"]["records"]
+            .as_array()
+            .unwrap()
+            .to_owned()
+    };
+    let records = lookup("Secret");
     assert_eq!(records.len(), 2);
     assert_eq!(records[0]["record"], "class-context");
     assert_eq!(records[0]["classes"][1]["name"], "Base");
@@ -83,23 +125,13 @@ fn api_access_evidence_preserves_restrictions() {
     assert_eq!(member["runtime"]["replication"], "unknown");
     assert_eq!(member["documentation"]["status"], "missing");
 
-    let output = run(home, tmp.path(), &["api", "access", "Child.Unknown"]);
-    success(&output);
-    let unknown: Vec<Value> = text(&output)
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let unknown = lookup("Unknown");
     assert_eq!(unknown[1]["operations"]["read"]["security"], "unknown");
     assert_eq!(
         unknown[1]["operations"]["read"]["contexts"]["game-server"],
         "unknown"
     );
-    let output = run(home, tmp.path(), &["api", "access", "Child.Locked"]);
-    success(&output);
-    let locked: Vec<Value> = text(&output)
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let locked = lookup("Locked");
     assert_eq!(
         locked[1]["operations"]["read"]["contexts"]["game-server"],
         "denied"
@@ -108,12 +140,7 @@ fn api_access_evidence_preserves_restrictions() {
         locked[1]["operations"]["read"]["ordinary_game_denial_basis"],
         json!(["NotScriptable"])
     );
-    let output = run(home, tmp.path(), &["api", "access", "Child.Missing"]);
-    success(&output);
-    let missing: Vec<Value> = text(&output)
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let missing = lookup("Missing");
     assert_eq!(missing[1]["record"], "miss");
 }
 

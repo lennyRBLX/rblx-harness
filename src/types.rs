@@ -1463,19 +1463,9 @@ fn analyze(root: &Path, paths: &[PathBuf]) -> Result<()> {
     }
     let lsp = tool("luau-lsp");
     let tmp = tempfile::tempdir()?;
-    let mut cmd = Command::new(lsp);
+    let mut cmd = crate::luau_check::analyzer_command(&lsp, &tools());
     cmd.args([
-        "analyze",
-        "--flag:LuauSolverV2=true",
         "--no-strict-dm-types",
-        "--platform",
-        "roblox",
-        "--definitions",
-    ])
-    .arg(format!("@roblox={}", definitions.display()))
-    .arg("--base-luaurc")
-    .arg(tools().join("base.luaurc"))
-    .args([
         "--ignore",
         "**/_Index/**",
         "--ignore",
@@ -1486,11 +1476,7 @@ fn analyze(root: &Path, paths: &[PathBuf]) -> Result<()> {
     let project = root.join("default.project.json");
     if project.exists() {
         let map = tmp.path().join("sourcemap.json");
-        if Command::new("argon")
-            .arg("sourcemap")
-            .arg(project)
-            .arg("-o")
-            .arg(&map)
+        if crate::luau_check::sourcemap_command(Path::new("argon"), &project, &map)
             .output()
             .is_ok_and(|x| x.status.success())
             && map.exists()

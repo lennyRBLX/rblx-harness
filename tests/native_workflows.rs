@@ -1,3 +1,6 @@
+#[path = "support/mcp.rs"]
+mod mcp;
+
 use rblx_harness::buffer::{decode, encode_records, Collector};
 use serde_json::{json, Value};
 use std::{
@@ -138,31 +141,55 @@ fn session_audit_bounded_context_and_console_deltas() {
             .sum::<u64>(),
         1
     );
-    fs::write(root.join("source.luau"), "one\ntwo\nthree\n").unwrap();
-    let bounded = cli(
+    let long_line = "a".repeat(12_001);
+    fs::write(
+        root.join("source.luau"),
+        format!("one\n{long_line}\nthree\n"),
+    )
+    .unwrap();
+    let bounded = mcp::call(
+        root,
+        root,
+        "source_read",
+        json!({"path":"source.luau","first":2,"last":2}),
+    );
+    assert_ne!(bounded["isError"], true);
+    let pack = &bounded["structuredContent"];
+    assert_eq!(pack["preview_complete"], false);
+    assert_eq!(pack["items"][0]["text"], "a".repeat(12_000));
+    assert_eq!(pack["items"][0]["omitted_chars"], 2);
+    let outside = mcp::call(root, root, "source_read", json!({"path":"../outside"}));
+    assert_eq!(outside["isError"], true);
+    assert!(!cli(root, &["inspect", "read", "--file", "source.luau"])
+        .status
+        .success());
+    git(root, &["init", "-q"]);
+    git(
         root,
         &[
-            "inspect",
-            "--max-chars",
-            "3",
-            "--no-cache",
-            "read",
-            "--file",
-            "source.luau:2:3",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+            "--allow-empty",
         ],
     );
-    let pack = response(&bounded);
-    assert_eq!(pack["preview_complete"], false);
-    assert_eq!(pack["items"][0]["text"], "two");
-    assert_eq!(
-        cli(
-            root,
-            &["inspect", "--no-cache", "read", "--file", "../outside"]
-        )
-        .status
-        .code(),
-        Some(2)
-    );
+    let diff = ["diff", "--path", "source.luau"];
+    let first_diff = response(&cli(root, &[&["inspect"][..], &diff].concat()));
+    let artifact = first_diff["artifact"].as_str().unwrap();
+    assert!(Path::new(artifact).is_file());
+    let reused = response(&cli(
+        root,
+        &[&["inspect", "--since", artifact][..], &diff].concat(),
+    ));
+    assert!(reused["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["path"] == "source.luau" && i["unchanged_from"] == artifact));
     let log = root.join("console.log");
     fs::write(&log, "old line\n").unwrap();
     let logstr = log.to_str().unwrap();
@@ -282,7 +309,7 @@ fn local_atc_overlap_concurrent_scope_leases_and_lifecycle_cleanup() {
 
 #[test]
 fn test_buffer_capture_coverage_collection_and_cleanup_boundaries() {
-    let raw = b"HTB1\nR\tcase\tpass\t1\t0\t0\t-\nM\trun\tload\tscript\t2\t15\t10\t8\t1\t0\t100\nP\trun\tload\tscript\t2\t10\n";
+    let raw = b"HTB1\nR\tcase\tpass\t1\t0\t0\t-\nM\trun\tload\tscript\t2\t15\t10\t8\t1\t0\t100\nP\trun\tload\tscript\t2\t10\nM\tcandidate\tload\tscript\t2\t10\t5\t8\t0\t0\t100\n";
     let mut large = String::from("HTB1\nR\tcase\tpass\t1\t0\t0\t-\n");
     for i in 0..20 {
         large.push_str(&format!(
@@ -323,35 +350,55 @@ fn test_buffer_capture_coverage_collection_and_cleanup_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("capture.log");
     fs::write(&log, records.join("\n")).unwrap();
-    let ok = cli(
-        dir.path(),
-        &[
-            "studio",
-            "decode",
-            log.to_str().unwrap(),
-            "--side",
-            "SERVER",
-            "--script",
-            "Test",
-            "--run",
-            "run1",
-        ],
+    let root = dir.path();
+    let mut args = json!({"path":"capture.log","side":"SERVER","script":"Test","run":"run1"});
+    let ok = mcp::call(root, root, "test_decode", args.clone());
+    assert_ne!(ok["isError"], true);
+    assert_eq!(ok["structuredContent"]["records"][0]["result"]["passed"], 1);
+    args["run"] = json!("other");
+    let missing = mcp::call(root, root, "test_decode", args);
+    assert_eq!(missing["isError"], true);
+
+    let log_path = log.to_str().unwrap();
+    let identity = ["--side", "SERVER", "--script", "Test", "--run", "run1"];
+    for cmd in [
+        vec!["studio", "decode", log_path],
+        vec!["profile", "results", log_path],
+        vec!["studio", "output", "--input", log_path],
+    ] {
+        let args = [cmd.as_slice(), &identity].concat();
+        assert!(
+            !cli(root, &args).status.success(),
+            "retired saved-log route: {args:?}"
+        );
+    }
+    let mut args = vec!["profile", "results", log_path];
+    args.extend(identity);
+    args.extend(["--compare", "run", "candidate"]);
+    assert!(!cli(root, &args).status.success());
+    let paired = mcp::call(
+        root,
+        root,
+        "test_compare",
+        json!({
+            "path": "capture.log", "side": "SERVER", "script": "Test", "run": "run1",
+            "baseline": "run", "candidate": "candidate",
+        }),
     );
-    assert!(ok.status.success(), "{}", stdout(&ok));
-    let wrong = cli(
-        dir.path(),
-        &[
-            "studio",
-            "decode",
-            log.to_str().unwrap(),
-            "--side",
-            "SERVER",
-            "--script",
-            "Test",
-            "--run",
-            "other",
-        ],
+    let group = &paired["structuredContent"]["groups"][0];
+    assert_eq!(group["base_us"], 7.5, "{paired}");
+    assert_eq!(group["candidate_us"], 5.0);
+    assert_eq!(group["delta_us"], -2.5);
+
+    fs::write(
+        &log,
+        r#"{"status":"pass","passed":1,"failed":0,"skipped":0}"#,
+    )
+    .unwrap();
+    let historical = cli(root, &["profile", "results", log_path, "--historical"]);
+    assert!(historical.status.success(), "{}", stdout(&historical));
+    assert_eq!(
+        stdout(&historical).trim(),
+        "HISTORICAL|legacy-status=pass|passed=1 failed=0 skipped=0"
     );
-    assert_eq!(wrong.status.code(), Some(2));
-    assert!(stdout(&wrong).contains("rejected"));
 }

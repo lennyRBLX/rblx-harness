@@ -1,3 +1,6 @@
+pub(crate) mod frame_mcp;
+pub(crate) mod script_mcp;
+
 use anyhow::{anyhow, Result};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -41,14 +44,8 @@ struct FramesArgs {
     marker: Vec<String>,
     #[arg(long, value_enum, default_value = "sample")]
     coverage: Coverage,
-    #[arg(long, default_value_t = 1)]
-    min_frames: i64,
-    #[arg(long)]
-    expected_frames: Option<usize>,
     #[arg(long, default_value_t = 20.0)]
     spike_ms: f64,
-    #[arg(long, default_value = "node")]
-    node: String,
 }
 #[derive(Parser)]
 struct CaptureArgs {
@@ -191,7 +188,7 @@ fn analyze(
         .collect();
     let mut selected: Vec<BTreeMap<usize, Vec<f64>>> =
         markers.iter().map(|_| BTreeMap::new()).collect();
-    let mut indices: Vec<Vec<usize>> = markers.iter().map(|_| Vec::new()).collect();
+    let mut indices: Vec<Vec<(usize, usize)>> = markers.iter().map(|_| Vec::new()).collect();
     for (index, frame) in frames.iter().enumerate() {
         if let Some(threads) = frame["tt"].as_array() {
             for (thread, types) in threads.iter().enumerate() {
@@ -260,7 +257,7 @@ fn analyze(
                         let suffix = start_name[markers[m].len()..].trim_matches('/');
                         if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
                             if let Ok(v) = suffix.parse() {
-                                indices[m].push(v);
+                                indices[m].push((index, v));
                             }
                         }
                     }
@@ -282,16 +279,29 @@ fn analyze(
         if active.len() < minimum as usize || last - first + 1 != active.len() {
             return Err(anyhow!("insufficient or discontinuous coverage"));
         }
-        let mut idx = indices[m].clone();
-        idx.sort_unstable();
-        if mode == Coverage::Full
-            && (idx.len() != expected.unwrap() || idx.iter().enumerate().any(|(i, n)| *n != i + 1))
-        {
-            return Err(anyhow!(
-                "partial capture; full measurement coverage required"
-            ));
+        if mode == Coverage::Full {
+            let expected = expected.unwrap();
+            if indices[m].len() != expected
+                || active.len() != expected
+                || indices[m].iter().zip(&active).enumerate().any(
+                    |(i, ((frame, ordinal), active_frame))| {
+                        frame != active_frame || *ordinal != i + 1
+                    },
+                )
+            {
+                return Err(anyhow!(
+                    "partial capture; full measurement requires one ordered marker index per frame"
+                ));
+            }
         }
-        if !idx.is_empty() && idx.iter().enumerate().any(|(i, n)| *n != idx[0] + i) {
+        let mut idx: Vec<_> = indices[m].iter().map(|(_, ordinal)| *ordinal).collect();
+        idx.sort_unstable();
+        if !idx.is_empty()
+            && idx
+                .iter()
+                .enumerate()
+                .any(|(i, n)| idx[0].checked_add(i) != Some(*n))
+        {
             return Err(anyhow!("duplicate or missing workload indices"));
         }
         let mut costs = Vec::new();
@@ -391,31 +401,9 @@ fn env_failure(cause: &str, remedy: impl std::fmt::Display) -> i32 {
 fn frames(a: FramesArgs) -> Result<i32> {
     let capture = a.capture.to_string_lossy();
     if capture.ends_with(".html") || capture.ends_with("viewer-data.json") {
-        if a.marker.is_empty() || a.place.is_none() {
-            return Ok(env_failure(
-                "window-required",
-                "supply --place and --marker; select sample or full coverage",
-            ));
-        }
-        let temp = tempfile::Builder::new()
-            .prefix("harness-viewer-")
-            .tempdir()?;
-        let path = if capture.ends_with(".html") {
-            export_html(&a.capture, temp.path(), &a.node, Duration::from_secs(60))?
-        } else {
-            a.capture.clone()
-        };
-        render(&analyze(
-            &read_json(&path)?,
-            a.place.as_deref().unwrap(),
-            &a.marker,
-            a.coverage,
-            a.min_frames,
-            a.expected_frames,
-            a.spike_ms,
-            None,
-        )?);
-        return Ok(0);
+        return Err(anyhow!(
+            "Use the profile_frames MCP tool to analyze a saved frame dump"
+        ));
     }
     let mut stem = capture.to_string();
     for suffix in [".csv", "_counters.csv", "_summary.json"] {
@@ -872,216 +860,6 @@ else
 	print("HOTSPOT>>")
 end
 "#;
-#[derive(Default)]
-struct HotEntry {
-    self_time: f64,
-    total: f64,
-    caller: Option<i64>,
-}
-fn walk_hotspot(
-    index: i64,
-    fid: Option<i64>,
-    caller: Option<i64>,
-    nodes: &[Value],
-    seen: &mut HashSet<i64>,
-    agg: &mut BTreeMap<i64, HotEntry>,
-) -> f64 {
-    if index < 1 || index as usize > nodes.len() || !seen.insert(index) {
-        return 0.0;
-    }
-    let node = &nodes[index as usize - 1];
-    let total = node["TotalDuration"].as_f64().unwrap_or(0.0);
-    let mut child_total = 0.0;
-    if let (Some(fids), Some(nids)) = (node["FunctionIds"].as_array(), node["NodeIds"].as_array()) {
-        for (f, n) in fids.iter().zip(nids) {
-            if let (Some(f), Some(n)) = (f.as_i64(), n.as_i64()) {
-                child_total += walk_hotspot(n, Some(f), fid, nodes, seen, agg);
-            }
-        }
-    }
-    if let Some(fid) = fid {
-        let entry = agg.entry(fid).or_default();
-        entry.self_time += (total - child_total).max(0.0);
-        entry.total += total;
-        if entry.caller.is_none() {
-            entry.caller = caller;
-        }
-    }
-    seen.remove(&index);
-    total
-}
-fn elide(source: &str) -> String {
-    let root = std::env::current_dir().unwrap_or_default();
-    let path = Path::new(source);
-    let absolute = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        root.join(path)
-    };
-    let mut path_parts = Vec::new();
-    for part in absolute.components() {
-        use std::path::Component;
-        match part {
-            Component::ParentDir => {
-                path_parts.pop();
-            }
-            Component::Normal(s) => path_parts.push(s.to_string_lossy().into_owned()),
-            _ => {}
-        }
-    }
-    let root_parts: Vec<String> = root
-        .components()
-        .filter_map(|c| {
-            if let std::path::Component::Normal(s) = c {
-                Some(s.to_string_lossy().into_owned())
-            } else {
-                None
-            }
-        })
-        .collect();
-    let common = root_parts
-        .iter()
-        .zip(&path_parts)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut parts: Vec<String> = vec!["..".into(); root_parts.len() - common];
-    parts.extend_from_slice(&path_parts[common..]);
-    if parts.first().is_some_and(|p| p == "places") && parts.len() >= 2 {
-        parts.remove(0);
-    }
-    if parts.len() <= 4 {
-        return parts.join("/");
-    }
-    let skip = parts.len() - 4;
-    format!(
-        "{}/{}/{}/{}/{}",
-        parts[0],
-        ".".repeat(skip),
-        parts[parts.len() - 3],
-        parts[parts.len() - 2],
-        parts[parts.len() - 1]
-    )
-}
-fn fn_name(fid: i64, functions: &[Value]) -> (String, String, String) {
-    if fid < 1 || fid as usize > functions.len() {
-        return (format!("anonymous#{fid}"), "void".into(), "void".into());
-    }
-    let f = &functions[fid as usize - 1];
-    let name = f["Name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("anonymous#{fid}"));
-    let mut site = "void".to_owned();
-    if truthy(&f["Source"]) {
-        let s = repr(&f["Source"]);
-        site = if s.contains('/') { elide(&s) } else { s };
-        if truthy(&f["Line"]) {
-            site.push(':');
-            site.push_str(&repr(&f["Line"]));
-        }
-    }
-    let bits = f["Flags"].as_i64().unwrap_or(0);
-    let mut flags = Vec::new();
-    if bits & 1 != 0 {
-        flags.push("native")
-    }
-    if bits & 2 != 0 {
-        flags.push("plugin")
-    }
-    (
-        name,
-        site,
-        if flags.is_empty() {
-            "void".into()
-        } else {
-            flags.join(",")
-        },
-    )
-}
-fn hotspot_file(path: &str) -> Result<i32> {
-    let text = fs::read_to_string(path)?;
-    let Some(start) = text.find('{') else {
-        return Ok(env_failure(
-            "capture-unparseable",
-            format!("{path} holds no JSON object"),
-        ));
-    };
-    let Some(end) = text.rfind('}') else {
-        return Ok(env_failure(
-            "capture-unparseable",
-            format!("{path} holds no JSON object"),
-        ));
-    };
-    if end < start {
-        return Ok(env_failure(
-            "capture-unparseable",
-            format!("{path} holds no JSON object"),
-        ));
-    }
-    let data: Value = match serde_json::from_str(&text[start..=end]) {
-        Ok(v) => v,
-        Err(e) => return Ok(env_failure("capture-unparseable", e)),
-    };
-    if data["Version"].as_i64() != Some(2) {
-        return Ok(env_failure(
-            "schema-version",
-            format!(
-                "expected Version 2, got {} - refusing to parse fiction",
-                repr(&data["Version"])
-            ),
-        ));
-    }
-    let empty = Vec::new();
-    let functions = data["Functions"].as_array().unwrap_or(&empty);
-    let nodes = data["Nodes"].as_array().unwrap_or(&empty);
-    let categories = data["Categories"].as_array().unwrap_or(&empty);
-    let mut agg = BTreeMap::new();
-    for cat in categories {
-        if let Some(id) = cat["NodeId"].as_i64() {
-            walk_hotspot(id, None, None, nodes, &mut HashSet::new(), &mut agg);
-        }
-    }
-    let mut rows = Vec::new();
-    let mut plugin = 0.0;
-    for (fid, entry) in agg {
-        let (name, site, flags) = fn_name(fid, functions);
-        if flags.contains("plugin") {
-            plugin += entry.self_time;
-            continue;
-        }
-        let caller = entry
-            .caller
-            .map(|id| fn_name(id, functions).0)
-            .unwrap_or_else(|| "void".into());
-        rows.push((
-            entry.self_time / 1000.0,
-            entry.total / 1000.0,
-            name,
-            site,
-            caller,
-            flags,
-        ));
-    }
-    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let duration = (data["SessionEndTime"].as_i64().unwrap_or(0)
-        - data["SessionStartTime"].as_i64().unwrap_or(0))
-    .max(0);
-    let label = Path::new(path)
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
-    let label = label.strip_suffix(".json").unwrap_or(&label);
-    println!(
-        "luau_hotspot: MEASURED {label} {duration}ms {} samples {:.0}ms plugin excluded\n",
-        nodes.len(),
-        plugin / 1000.0
-    );
-    for (self_ms, total, name, site, caller, flags) in rows.iter().take(25) {
-        println!("{name}|{self_ms:.1}|{total:.1}|{site}|{caller}|{flags}");
-    }
-    Ok(0)
-}
 fn hotspot(args: &[OsString]) -> Result<i32> {
     let a: Vec<String> = args
         .iter()
@@ -1142,14 +920,7 @@ fn hotspot(args: &[OsString]) -> Result<i32> {
         }
         return Ok(0);
     }
-    if a.first().is_some_and(|s| s == "--from-json") {
-        let mut code = 0;
-        for p in a.iter().skip(1).filter(|p| !p.starts_with("--")) {
-            code = code.max(hotspot_file(p)?);
-        }
-        return Ok(code);
-    }
-    println!("luau_hotspot — samples Luau call stacks through ScriptProfilerService.\n\n  luau_hotspot --emit-harness server|client|both [--seconds N] [--frequency HZ]\n  luau_hotspot --from-json FILE [FILE...]");
+    println!("Usage: harness profile luau --emit-harness server|client|both [--seconds N] [--frequency HZ]");
     Ok(if a.is_empty() { 0 } else { 2 })
 }
 pub fn run(args: &[OsString]) -> Result<i32> {
@@ -1366,7 +1137,7 @@ pub fn scope_lookup(scope: &str) -> (&'static str, &'static str, &'static str) {
             "Script",
             "Scripts",
             "script CPU",
-            "luau_hotspot names the function; OPT1's ladder",
+            "use script_hotspots to identify which functions consume sampled CPU time",
         ),
         (
             "deferredThreads",

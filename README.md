@@ -1,6 +1,6 @@
 # rblx-harness
 
-Set up this repository for Codex and Claude Code. Rust 1.82+ and Cargo, plus
+Set up this repository for Codex and Claude Code. Rust 1.89+ and Cargo, plus
 symlink support, are required.
 
 ## This checkout
@@ -16,11 +16,11 @@ The command installs skills and agents for both hosts. Codex uses `.agents/skill
 `.codex/agents`, and `AGENTS.md`. Claude Code uses `.claude/skills`,
 `.claude/agents`, and `CLAUDE.md`, which imports `AGENTS.md`.
 
-Both setup modes download pinned Lute 1.0.0, Argon 2.0.29, and Luau LSP 1.70.1
-release binaries into `tools/bin`, verifying each archive's SHA-256 before
-installation. Downloads require network access. Automatic binaries are available
-for macOS arm64, Linux arm64/x86_64, and Windows x86_64; unsupported targets use
-matching tools already on `PATH`.
+Both setup modes install pinned Lute 1.0.0, Argon 2.0.29, Luau LSP 1.70.1 and
+the Roblox LibMP 1.1 dump reader in `tools/bin`. Setup verifies each downloaded
+archive's SHA-256. MicroProfiler HTML and binary analysis uses Node.js on `PATH`.
+Automatic binaries are available for macOS arm64, Linux arm64/x86_64, and
+Windows x86_64. Other targets use matching tools already on `PATH`.
 
 ## Existing project
 

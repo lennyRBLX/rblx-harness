@@ -29,4 +29,4 @@ Each P follows its M. Identifiers: 1–96 letters/digits/underscore/dot/colon/sl
 
 ## Display
 
-Average first (total/count, ms to three decimals), spikes second. Keep metadata once in artifacts; omit dates, clocks, builds, ticks, per-case success and raw buffers. Preserve concise failure/control notices and relevant errors outside marker filters. Historical TEST JSON and native profiler exports have separate readers. New test output and normal summaries never use JSON.
+Average first (total/count, ms to three decimals), spikes second. Keep metadata once in artifacts; omit dates, clocks, builds, ticks, per-case success and raw buffers. Preserve concise failure/control notices and relevant errors outside marker filters. New drivers emit HTB1 transport. For its structured results use the [saved-log procedure](procedure.md#collect-and-finish). Read historical `TEST|` JSON with `harness profile results <log> --historical`. For native profiler exports use the [performance evidence guide](../../rblx-optimize/references/measurement.md).

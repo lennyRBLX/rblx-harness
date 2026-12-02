@@ -13,11 +13,12 @@ use std::{
 };
 
 const LIMIT: u64 = 8 * 1024 * 1024;
+const DEFAULT_MAX_CHARS: usize = 12_000;
 #[derive(Parser)]
 struct Args {
     #[arg(long, default_value = ".")]
     root: PathBuf,
-    #[arg(long, default_value_t = 12000)]
+    #[arg(long, default_value_t = DEFAULT_MAX_CHARS)]
     max_chars: usize,
     #[arg(long)]
     since: Option<PathBuf>,
@@ -28,10 +29,6 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Mode {
-    Read {
-        #[arg(long = "file", required = true)]
-        files: Vec<String>,
-    },
     Diff {
         #[arg(long = "path", required = true)]
         paths: Vec<String>,
@@ -77,15 +74,10 @@ fn resolve(path: &Path) -> Result<PathBuf> {
     }
     Ok(out)
 }
-fn within(root: &Path, name: &str) -> Result<PathBuf> {
-    let p = resolve(&root.join(name))?;
-    if !p.starts_with(root) {
+fn relative(root: &Path, name: &str) -> Result<()> {
+    if !resolve(&root.join(name))?.starts_with(root) {
         bail!("path is outside --root: {name}")
     }
-    Ok(p)
-}
-fn relative(root: &Path, name: &str) -> Result<()> {
-    within(root, name)?;
     let p = Path::new(name);
     if p.is_absolute() || p.components().any(|c| c == Component::ParentDir) {
         bail!("diff paths must be repo-relative")
@@ -174,74 +166,57 @@ fn literal(paths: &[String]) -> Vec<OsString> {
         .map(|p| OsString::from(format!(":(literal){p}")))
         .collect()
 }
-fn read_items(root: &Path, specs: &[String]) -> Result<Vec<Value>> {
-    let re = regex::Regex::new(r"^(.+):(\d+):(\d+)$")?;
-    let mut items = Vec::new();
-    for spec in specs {
-        let captures = re.captures(spec);
-        let name = captures
-            .as_ref()
-            .map_or(spec.as_str(), |m| m.get(1).unwrap().as_str());
-        let path = within(root, name)?;
-        if fs::metadata(&path)?.len() > LIMIT {
-            bail!("source exceeds 8 MiB: {name}")
-        }
-        let raw = fs::read(&path)?;
-        if raw.contains(&0) {
-            bail!("binary source: {name}")
-        }
-        let source = std::str::from_utf8(&raw)?;
-        let mut lines = Vec::new();
-        let mut start = 0;
-        let mut it = source.char_indices().peekable();
-        while let Some((pos, ch)) = it.next() {
-            if matches!(
-                ch,
-                '\n' | '\r'
-                    | '\u{b}'
-                    | '\u{c}'
-                    | '\u{1c}'
-                    | '\u{1d}'
-                    | '\u{1e}'
-                    | '\u{85}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-            ) {
-                let mut end = pos + ch.len_utf8();
-                if ch == '\r' && it.peek().is_some_and(|(_, c)| *c == '\n') {
-                    end = it.next().unwrap().0 + 1;
-                }
-                lines.push(&source[start..end]);
-                start = end;
-            }
-        }
-        if start < source.len() {
-            lines.push(&source[start..]);
-        }
-        let first = if let Some(m) = &captures {
-            m[2].parse::<usize>()?
-        } else {
-            1
-        };
-        let last = if let Some(m) = &captures {
-            m[3].parse::<usize>()?
-        } else {
-            lines.len()
-        };
-        if (first < 1 || last < first || first > lines.len() || last > lines.len())
-            && (!lines.is_empty() || captures.is_some())
-        {
-            bail!("invalid source span: {spec}")
-        }
-        let excerpt = if lines.is_empty() {
-            String::new()
-        } else {
-            lines[first - 1..last].concat()
-        };
-        items.push(json!({"path":path.strip_prefix(root)?.to_string_lossy(),"first":first,"last":last,"file_sha256":sha(&raw),"sha256":sha(excerpt.as_bytes()),"text":excerpt}));
+fn read_item(root: &Path, path: &Path, span: Option<(usize, usize)>) -> Result<Value> {
+    let name = path.strip_prefix(root)?.to_string_lossy();
+    if fs::metadata(path)?.len() > LIMIT {
+        bail!("source exceeds 8 MiB: {name}")
     }
-    Ok(items)
+    let raw = fs::read(path)?;
+    if raw.contains(&0) {
+        bail!("binary source: {name}")
+    }
+    let source = std::str::from_utf8(&raw)?;
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut it = source.char_indices().peekable();
+    while let Some((pos, ch)) = it.next() {
+        if matches!(
+            ch,
+            '\n' | '\r'
+                | '\u{b}'
+                | '\u{c}'
+                | '\u{1c}'
+                | '\u{1d}'
+                | '\u{1e}'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
+        ) {
+            let mut end = pos + ch.len_utf8();
+            if ch == '\r' && it.peek().is_some_and(|(_, c)| *c == '\n') {
+                end = it.next().unwrap().0 + 1;
+            }
+            lines.push(&source[start..end]);
+            start = end;
+        }
+    }
+    if start < source.len() {
+        lines.push(&source[start..]);
+    }
+    let (first, last) = span.unwrap_or((1, lines.len()));
+    if span.is_some() && (first == 0 || last < first || last > lines.len()) {
+        bail!("invalid source span: {name}:{first}:{last}")
+    }
+    let excerpt = if lines.is_empty() {
+        String::new()
+    } else {
+        lines[first - 1..last].concat()
+    };
+    Ok(
+        json!({"path":name,"first":first,"last":last,"file_sha256":sha(&raw),"sha256":sha(excerpt.as_bytes()),"text":excerpt}),
+    )
 }
+
 fn diff_items(root: &Path, paths: &[String], base: &str) -> Result<Vec<Value>> {
     for p in paths {
         relative(root, p)?;
@@ -723,49 +698,38 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
         bail!("--max-chars must be 1..100000")
     }
     let root = resolve(&expand(&args.root))?;
-    let root_str = root.to_string_lossy().to_string();
-    let (mode, items, overlap) = match &args.mode {
-        Mode::Read { files } => ("read", read_items(&root, files)?, None),
-        Mode::Diff {
-            paths,
-            base,
-            overlap,
-        } => {
-            let items = diff_items(&root, paths, base)?;
-            let report = if *overlap {
-                let mut r = json!({"complete":true,"state":"clear","peers":[],"limitations":[]});
-                if overlap_inner(&root, paths, base, &mut r).is_err() {
-                    r["limitations"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!("snapshotUnavailable"));
-                }
-                let limits = r["limitations"].as_array_mut().unwrap();
-                limits.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-                limits.dedup();
-                let complete = limits.is_empty();
-                let peers = r["peers"].as_array().unwrap();
-                let state = if !complete {
-                    "unknown"
-                } else if peers.iter().any(|p| p["state"] == "conflict") {
-                    "conflict"
-                } else if peers.iter().any(|p| p["state"] == "overlap") {
-                    "overlap"
-                } else {
-                    "clear"
-                };
-                r["state"] = json!(state);
-                r["complete"] = json!(complete);
-                Some(r)
-            } else {
-                None
-            };
-            ("diff", items, report)
+    let Mode::Diff {
+        paths,
+        base,
+        overlap,
+    } = &args.mode;
+    let items = diff_items(&root, paths, base)?;
+    let mut pack = context_pack(&root, "diff", items);
+    if *overlap {
+        let mut r = json!({"complete":true,"state":"clear","peers":[],"limitations":[]});
+        if overlap_inner(&root, paths, base, &mut r).is_err() {
+            r["limitations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("snapshotUnavailable"));
         }
-    };
-    let mut pack = json!({"schema":"harness-context-v1","root":root_str,"mode":mode,"items":items});
-    if let Some(report) = overlap {
-        pack["overlap"] = report;
+        let limits = r["limitations"].as_array_mut().unwrap();
+        limits.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        limits.dedup();
+        let complete = limits.is_empty();
+        let peers = r["peers"].as_array().unwrap();
+        let state = if !complete {
+            "unknown"
+        } else if peers.iter().any(|p| p["state"] == "conflict") {
+            "conflict"
+        } else if peers.iter().any(|p| p["state"] == "overlap") {
+            "overlap"
+        } else {
+            "clear"
+        };
+        r["state"] = json!(state);
+        r["complete"] = json!(complete);
+        pack["overlap"] = r;
     }
     let artifact = if args.no_cache {
         None
@@ -785,6 +749,34 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
         }
         Some(path)
     };
+    preview(
+        &pack,
+        args.max_chars,
+        artifact.as_deref(),
+        args.since.as_deref(),
+    )
+}
+
+fn context_pack(root: &Path, mode: &str, items: Vec<Value>) -> Value {
+    json!({"schema":"harness-context-v1","root":root.to_string_lossy(),"mode":mode,"items":items})
+}
+
+pub(crate) fn source_preview(
+    root: &Path,
+    path: &Path,
+    span: Option<(usize, usize)>,
+) -> Result<Value> {
+    let item = read_item(root, path, span)?;
+    let pack = context_pack(root, "read", vec![item]);
+    Ok(preview(&pack, DEFAULT_MAX_CHARS, None, None)?.0)
+}
+
+fn preview(
+    pack: &Value,
+    max_chars: usize,
+    artifact: Option<&Path>,
+    since: Option<&Path>,
+) -> Result<(Value, i32)> {
     let mut old = BTreeSet::new();
     let key = |item: &Value| {
         (
@@ -794,7 +786,7 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
             item["sha256"].to_string(),
         )
     };
-    if let Some(since) = &args.since {
+    if let Some(since) = since {
         let raw = fs::read(since)?;
         let hash = sha(&raw);
         if since.file_stem().and_then(OsStr::to_str) != Some(hash.as_str()) {
@@ -810,10 +802,9 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
     }
     let overlap = pack
         .get("overlap")
-        .map(|r| overlap_preview(r, args.max_chars / 2));
-    let mut remaining = overlap.as_ref().map_or(args.max_chars, |r| {
-        args.max_chars
-            .saturating_sub(canonical_json(r, false).chars().count())
+        .map(|r| overlap_preview(r, max_chars / 2));
+    let mut remaining = overlap.as_ref().map_or(max_chars, |r| {
+        max_chars.saturating_sub(canonical_json(r, false).chars().count())
     });
     let mut rows = Vec::new();
     let mut complete = true;
@@ -828,7 +819,7 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
         if old.contains(&key(item)) {
             row.insert(
                 "unchanged_from".into(),
-                json!(args.since.as_ref().unwrap().to_string_lossy()),
+                json!(since.unwrap().to_string_lossy()),
             );
         } else {
             let text = item["text"].as_str().unwrap();
@@ -843,7 +834,7 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
         }
         rows.push(Value::Object(row));
     }
-    let mut out = json!({"schema":"harness-context-v1","artifact":artifact.as_ref().map(|p|p.to_string_lossy().to_string()),"root":root_str,"preview_complete":complete,"items":rows});
+    let mut out = json!({"schema":"harness-context-v1","artifact":artifact.map(|p|p.to_string_lossy()),"root":pack["root"],"preview_complete":complete,"items":rows});
     let mut status = 0;
     if let Some(report) = overlap {
         if report["omitted_peers"] != 0

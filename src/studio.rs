@@ -1223,7 +1223,7 @@ fn boot(args: &[OsString]) -> Result<i32> {
 struct OutputArgs {
     #[arg(long, conflicts_with = "input")]
     studio_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["side", "script", "run"])]
     input: Option<PathBuf>,
     #[arg(long)]
     scope: Option<String>,
@@ -1439,7 +1439,7 @@ fn output(args: &[OsString]) -> Result<i32> {
                 .rev()
                 .collect::<String>();
             if !decode {
-                if !transport.is_empty() {
+                if a.studio_id.is_some() && !transport.is_empty() {
                     let mut c = crate::buffer::Collector::new(None);
                     c.feed(&transport.join("\n"));
                     println!("{}", crate::buffer::summary(&c.finish()?));
