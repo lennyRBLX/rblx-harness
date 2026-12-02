@@ -3,14 +3,23 @@ local RunService = game:GetService("RunService")
 
 local Events = ReplicatedStorage:WaitForChild("Events")
 
-local function serverCreate(f, asRemoteFunction)
-	local event = Instance.new(asRemoteFunction and "RemoteFunction" or "RemoteEvent")
-	-- Name & Parent get created in Server
+local function serverCreate(f, class)
+	local event
+	if class == "UnreliableRemoteEvent" then
+		event = Instance.new("UnreliableRemoteEvent")
+	elseif class == true or class == "RemoteFunction" then
+		event = Instance.new("RemoteFunction")
+	else
+		assert(class == nil or class == false or class == "RemoteEvent", "unknown Event class")
+		event = Instance.new("RemoteEvent")
+	end
 
-	if f and not asRemoteFunction then
-		event.OnServerEvent:Connect(f)
-	elseif f then
-		event.OnServerInvoke = f
+	if f then
+		if event:IsA("RemoteFunction") then
+			event.OnServerInvoke = f
+		else
+			event.OnServerEvent:Connect(f)
+		end
 	end
 
 	return event
