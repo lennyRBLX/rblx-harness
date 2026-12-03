@@ -7,7 +7,7 @@ description: Write or change Roblox Luau gameplay, services, controllers, and pl
 
 Follow project `AGENTS.md` and use the [shared rules](../../CORE.md) when it lacks Roblox guidance.
 
-Locate existing implementations with `find_function` and Luau declarations with `find_type`. Inspect owners and callers. Reuse same-side math, helpers, APIs and packages (WRIT20). Use `write_boilerplate` for a new script or module. Use `types write` for coordinated data and public type edits. Follow the [source style](references/style.md).
+Before writing a helper, check the project's `PACKAGES.md`, then search with `find_function` by plain words for the job, `scope` (`packages`, `modules`, `types`, `services` or `controllers`) and `detail` (`names`, `summaries` or `signatures`) before reading source. Reuse a module that does the job; a duplicate is a review finding. Locate Luau declarations with `find_type`. Inspect owners and callers. Reuse same-side math, helpers, APIs and packages (WRIT20). Use `write_boilerplate` for a new script or module. Use `types write` for coordinated data and public type edits. Follow the [source style](references/style.md).
 
 | Change | Guidance |
 |---|---|

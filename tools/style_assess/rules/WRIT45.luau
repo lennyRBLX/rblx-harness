@@ -38,8 +38,8 @@ end
 local function lint(ast, sourcepath)
 	local functions = lib.functions(ast, lib.bindings(ast))
 	local out = {}
-	local function report(location, subject, remedy)
-		table.insert(out, lib.violation(name, location, subject, remedy, sourcepath))
+	local function report(location, subject, remedy, reference)
+		table.insert(out, lib.violation(name, location, subject, remedy, sourcepath, reference or "parameters-and-returns"))
 	end
 	lib.walk(ast, {
 		visitExprFunction = function(func)
@@ -57,7 +57,7 @@ local function lint(ast, sourcepath)
 			end
 			if entry and entry.public and untyped then
 				report(entry.token and entry.token.location or func.location, "public function is missing types",
-					"annotate every parameter and the return type")
+					"annotate every parameter and the return type", "types-and-untrusted-input")
 			end
 			local expected
 			local function count(arity, location)

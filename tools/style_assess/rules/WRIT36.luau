@@ -6,7 +6,7 @@ local headings = {
 	["requires"] = true, ["types"] = true, ["constants"] = true, ["dependencies"] = true,
 	["helpers"] = true, ["state"] = true, ["configuration"] = true, ["setup"] = true,
 	["initialization"] = true, ["cleanup"] = true, ["public api"] = true, ["private methods"] = true,
-	["event handlers"] = true,
+	["event handlers"] = true, ["events"] = true,
 }
 
 local function sectionComment(text)
@@ -26,8 +26,9 @@ local function lint(ast, sourcepath)
 	local bindings = lib.bindings(ast)
 	local module = lib.module(ast, bindings)
 	local dividers = lib.dividers(ast, source)
+	dividers.events = nil
 	local seen, out = {}, {}
-	local allowed = { ["-- privates"] = true, ["-- publics"] = true, ["-- events"] = true }
+	local allowed = { ["-- privates"] = true, ["-- publics"] = true }
 	local function report(location, subject, remedy)
 		table.insert(out, lib.violation(name, location, subject, remedy, sourcepath))
 	end
@@ -41,7 +42,7 @@ local function lint(ast, sourcepath)
 				end
 				seen[text] = true
 			elseif sectionComment(text) then
-				report(comment.location, "unsupported section comment", "use -- privates, -- publics, or -- events")
+				report(comment.location, "unsupported section comment", "use only -- privates and -- publics")
 			end
 		end
 	end

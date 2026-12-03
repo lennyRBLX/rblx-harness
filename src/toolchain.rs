@@ -1,6 +1,3 @@
-mod libmp;
-pub(crate) use libmp::pinned_libmp_js;
-
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
@@ -396,8 +393,7 @@ pub fn install(root: &Path) -> Result<()> {
             );
         }
     }
-    let needs_libmp = !libmp::present(&bin)?;
-    let client = if plan.is_empty() && !needs_libmp {
+    let client = if plan.is_empty() {
         None
     } else {
         Some(
@@ -416,10 +412,6 @@ pub fn install(root: &Path) -> Result<()> {
         install_release(client.as_ref().unwrap(), &bin, release)
             .with_context(|| format!("installing {} {}", release.tool, release.version))?;
         println!("toolchain|INSTALLED|{}|{}", release.tool, release.version);
-    }
-    if needs_libmp {
-        println!("toolchain|DOWNLOADING|LibMP|1.1-08102026a");
-        libmp::install(client.as_ref().unwrap(), &bin)?;
     }
     for (name, version) in path_tools {
         println!("toolchain|PATH|{name}|{version}");

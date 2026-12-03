@@ -1,4 +1,4 @@
 interface:
   display_name: "Roblox Debug"
-  short_description: "Diagnose and fix Roblox failures from evidence"
-  default_prompt: "Use $rblx-debug to diagnose and fix this Roblox bug."
+  short_description: "Diagnose, fix, and verify Roblox failures in Play"
+  default_prompt: "Use $rblx-debug to reproduce and fix this Roblox bug, iterate with hot reload when the active playtest is authorized and the module fits, and verify the fix in fresh Play."

@@ -1,20 +1,25 @@
 {
-  "ThreadNames": ["Main", "Worker", "GPU"],
-  "ThreadGpu": [0, 0, 1],
-  "ThreadClobbered": [0, 0, 0],
-  "TimerInfo": [{"id": 10, "name": "Update"}, {"id": 11, "name": "Read"}, {"id": 12, "name": "Write"}],
+  "Format": "RobloxMicroProfiler.InitData.v1",
+  "Threads": [
+    {"Id": 1, "Name": "Main", "IsGpu": false},
+    {"Id": 2, "Name": "Worker", "IsGpu": false},
+    {"Id": 3, "Name": "GPU", "IsGpu": true}
+  ],
+  "Timers": [{"Id": 0, "Name": "Update"}, {"Id": 1, "Name": "Read"}, {"Id": 2, "Name": "Write"}],
   "Frames": [
     {
-      "framestart": 0, "frameend": 10,
-      "tt": [[1, 1, 0, 1, 0, 4], [1, 0], [1]],
-      "ti": [[10, 11, 11, 12, 12, 0], [10, 10], [10]],
-      "ts": [[1, 2, 3, 4, 6, "metadata"], [2, 4], [0]]
+      "Id": 1, "FrameStart": 0, "FrameEnd": 10,
+      "Types": [[1, 1, 0, 1, 0], [1, 0], []],
+      "TimerIds": [[0, 1, 1, 2, 2], [0, 0], []],
+      "Times": [[1, 2, 3, 4, 6], [2, 4], []],
+      "Paused": false, "Incomplete": false, "GpuIncomplete": false
     },
     {
-      "framestart": 10, "frameend": 20,
-      "tt": [[0, 1, 0, 0, 1, 1, 0], [], [0]],
-      "ti": [[10, 10, 10, 11, 10, 11, 11], [], [10]],
-      "ts": [[11, 12, 15, 15, 16, 17, 18], [], [20]]
+      "Id": 2, "FrameStart": 10, "FrameEnd": 20,
+      "Types": [[0, 1, 0, 0, 1, 1, 0], [], []],
+      "TimerIds": [[0, 0, 0, 1, 0, 1, 1], [], []],
+      "Times": [[11, 12, 15, 15, 16, 17, 18], [], []],
+      "Paused": false, "Incomplete": false, "GpuIncomplete": false
     }
   ]
 }

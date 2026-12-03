@@ -33,7 +33,7 @@ local function lint(ast, sourcepath)
 			local decl = arg and lib.binding(lib.unwrap(arg.node))
 			if decl and typed(decl.annotation) then
 				table.insert(out, lib.violation(name, node.location, "typeof assertion on typed " .. decl.name.text,
-					"check the trust boundary and use unknown for untrusted input", sourcepath))
+					"type untrusted input unknown and narrow it with t", sourcepath))
 			end
 		end
 	end

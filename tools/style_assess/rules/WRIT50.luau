@@ -12,8 +12,8 @@ local function lint(ast, sourcepath)
 	local source = lib.read(ast, sourcepath)
 	local out = {}
 	local pending = {}
-	local function report(comment, subject, remedy)
-		table.insert(out, lib.violation(name, comment.location, subject, remedy, sourcepath))
+	local function report(comment, subject, remedy, reference)
+		table.insert(out, lib.violation(name, comment.location, subject, remedy, sourcepath, reference or "unused-code"))
 	end
 	local function flush()
 		if #pending > 1 then
@@ -31,7 +31,7 @@ local function lint(ast, sourcepath)
 	for _, comment in source.comments do
 		if comment.tag == "blockcomment" then
 			flush()
-			report(comment, "block comment", "use -- line comments")
+			report(comment, "block comment", "use -- line comments", "comments")
 		else
 			local text = comment.text:match("^%-%-%s*(.*)$")
 			if text then

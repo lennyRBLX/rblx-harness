@@ -2,61 +2,40 @@
 
 ### Layout
 
-- Order a file: constants, services, requires, type requires, cyclic dependency `nil` locals, local types, `m`, `-- privates`, `-- publics`, `return m`. Order lines longest first within each group.
-- Put every constant at the top as `LOUD_SNAKE_CASE`, even when one function uses it.
-- Get services with `GetService` in the header only, Workspace included.
-- Require modules statically by absolute path, named after the module. Climb at most one `Parent`.
-- Name module tables `m` (WRIT1). Lay out a populated `m` across lines: private fields, public fields, then signals.
-- Put local functions and lowerCamelCase methods under `-- privates`, PascalCase methods under `-- publics`. These are the only section comments.
+- <a name="file-order"></a>Order a file: constants, services, requires, type requires, cyclic dependency `nil` locals, local types, `m`, `-- privates`, `-- publics`, `return m`. Put the longest line first in each group. Every constant lives there, in `LOUD_SNAKE_CASE`.
+- <a name="services-and-requires"></a>In the header, get services with `GetService`, Workspace included, and require modules statically by absolute path, each bound to its own name. Climb at most one `Parent`.
+- <a name="module-table"></a>Name module tables `m` (WRIT1), laid out across lines: `__` private fields, public fields, then signals.
+- <a name="section-comments"></a>Put local functions and lowerCamelCase methods under `-- privates`, PascalCase methods under `-- publics`. Use no other section comments.
 
 ### Whitespace
 
-- Indent with tabs. Strip trailing spaces. End files with one newline.
-- Keep lines under 100 columns and comments under 80.
-- Keep each operation together: bindings with their guards, assertions, loops, returns, and consecutive mutations.
-- Put one blank line between independent operations, after completed guards, and between functions. Never open or close a block with a blank line or stack blank lines.
-- Space binary operators, except to show precedence. Space after commas. Skip vertical alignment.
+- <a name="indent-and-line-limits"></a>Indent with tabs. Keep code under 100 columns and comments under 80, with no trailing spaces and one final newline.
+- <a name="token-spacing"></a>Space binary operators, except to show precedence, and space after commas. Skip vertical alignment.
+- <a name="blank-lines"></a>Keep each operation together: bindings with their guards, assertions, loops and returns, plus consecutive mutations. Separate operations, completed guards and functions with one blank line. Never put a blank line at a block's edge or stack two.
 
 ### Statements
 
-- Write one statement per line, with no semicolons. Keep guards, simple calls, assertions, errors and multiple assignments on one line.
-- Break long expressions at logical units. Start each continued line with its operator, indented once. Put `then` on its own line after a long flat condition. Wrap grouped conditions as `if a and (` … `) then`.
-- Keep a multiline table's opening brace on its statement line, one entry per line, with trailing commas. Put later call arguments after the closing brace.
-- Choose values with `if` expressions. Use `and`/`or` for short circuits and defaults, never `x and y or z`. Turn an `if` expression over three lines into an `if` statement.
-- Use `elseif` for guards with the same return.
-- Leave block conditions unparenthesized. Call every function with parentheses.
-- Return or continue early when the rest cannot apply. Guard only states that can occur, and trust invariants the owner keeps.
-- Iterate with generalized iteration. Keep each table list-like or dictionary-like.
+- <a name="statements-and-calls"></a>Write one statement per line, with no semicolons. Keep guards, simple calls, assertions, errors and multiple assignments on one line. Call with parentheses; leave block conditions bare.
+- <a name="expression-continuations"></a>Break long expressions at logical units, starting each continued line with its operator, indented once. Put `then` alone after a long flat condition, and wrap grouped conditions as `if a and (` … `) then`.
+- <a name="multiline-tables"></a>Give a multiline table its opening brace on the statement line, one entry per line and trailing commas. Put later call arguments after the closing brace.
+- <a name="value-choices"></a>Choose values with `if` expressions, and turn one longer than three lines into an `if` statement. Use `and`/`or` for short circuits and defaults, never `x and y or z`.
+- <a name="early-guards"></a>Return or continue early when the rest cannot apply, and join same-return guards with `elseif`. Guard only states that can occur.
 
-### Functions and API
+### Functions
 
-- Create a function only for reuse, a public API, an owner operation, or a callback. Inline the rest, with their single-use argument tables.
-- Use `:` for methods and `.` for constructors and plain functions. Keep non-member functions local.
-- Keep parameters few, with optional ones last.
-- Type public functions fully. Type locals only to add a contract. Type maps that miss keys as `{[K]: V?}`.
-- Return the same number of values from every branch.
-- Suffix yielding functions with `Async`.
-- Return `ok, result` for expected failures. Throw only for caller contract failures, with `error(message, 2)`.
-- Give `assert` a constant message. Format messages in an `if` with `error`.
-- Assert `typeof` only on untrusted input; type that input `unknown` and narrow it.
+- <a name="function-use-and-calls"></a>Create a function only for reuse, a public API, an owner operation or a callback; inline the rest, with their single-use argument tables. Keep non-member functions local. Use `:` for methods and `.` for constructors and plain functions.
+- <a name="parameters-and-returns"></a>Keep parameters few, with optional ones last. Return the same number of values from every branch.
+- <a name="types-and-untrusted-input"></a>Type public functions fully, and type locals only to add a contract. Type maps that miss keys as `{[K]: V?}`. Type untrusted input `unknown`, narrow it with `t`, and assert `typeof` nowhere else.
+- <a name="failures-and-assertions"></a>Return `ok, result` for expected failures. Throw only for caller contract failures, with `error(message, 2)`. Give `assert` a constant message, and format other messages with `if` and `error`.
 
 ### State and data
 
-- Create owned tables when first needed. Give constructors only the fields every entry uses.
-- Remove unused locals, parameters, assignments and commented-out code.
-- Copy shallowly. Mutate only state the module owns.
-- Call builtins directly instead of caching them in locals.
-- Key Roblox values by Instance only, and never in weak tables.
-- Use `const` for fixed bindings and `local` for mutable ones.
+- <a name="owned-state"></a>Create owned tables when first needed; constructors hold only the fields every entry uses. Copy shallowly, and mutate only owned state.
+- <a name="table-shapes-and-keys"></a>Keep each table list-like or dictionary-like, and iterate generically. Key Roblox values by Instance only, never in weak tables.
+- <a name="bindings-and-builtins"></a>Use `const` for fixed bindings and `local` for mutable ones. Call builtins directly.
+- <a name="unused-code"></a>Remove unused locals, parameters, assignments and commented-out code.
 
-### Naming
+### Naming and comments
 
-- Use PascalCase for public APIs, types and enums; lowerCamelCase for locals and internal methods.
-- Prefix private module fields with `__`.
-- Spell words out. Case acronyms as words, except sets such as `XYZ`.
-- Name each file after what it returns.
-
-### Comments
-
-- Explain why, in present tense. Leave out history, changelogs, authors and dates.
-- Use `--` line comments.
+- <a name="names"></a>Use PascalCase for public APIs, types and enums, and lowerCamelCase for locals and internal methods. Spell words out, and case acronyms as words except sets. Suffix yielding functions with `Async`. Name each file after its module.
+- <a name="comments"></a>Comment why, in present tense, with `--`. Leave history, changelogs, authors and dates to Git.

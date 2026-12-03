@@ -1,4 +1,7 @@
-return function(n)
+-- Comma thousands separators for numbers.
+
+-- Returns the number as a string with commas between groups of three digits.
+return function(n: any): string
 	n = tostring(tonumber(n) or 0)
 	
 	local substitutions

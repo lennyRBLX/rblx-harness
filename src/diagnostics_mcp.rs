@@ -23,14 +23,17 @@ enum Side {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TestCompare {
-    /// Project-relative UTF-8 Studio log containing one complete paired run.
+    /// Project-relative UTF-8 Studio log holding one complete paired run.
     path: String,
+    /// Side that printed the run.
     side: Side,
+    /// Test script name printed in the buffer.
     script: String,
+    /// Run ID printed in the buffer.
     run: String,
-    /// Baseline metric method recorded inside the run.
+    /// Baseline method name recorded in the run.
     baseline: String,
-    /// Candidate metric method recorded inside the same run.
+    /// Candidate method name recorded in the same run.
     candidate: String,
 }
 
@@ -39,10 +42,10 @@ pub(crate) struct TestCompare {
 pub(crate) struct DebugConsole {
     /// Project-relative UTF-8 saved Studio output or console log.
     path: String,
-    /// Earliest event start line, inclusive. Defaults to 1.
+    /// First log line to read, one-based; pass the previous page's next_line. Default 1.
     #[schemars(range(min = 1))]
     start_line: Option<usize>,
-    /// Maximum events per page (default 20).
+    /// Events per page, 1 to 100. Default 20.
     #[schemars(range(min = 1, max = 100))]
     limit: Option<usize>,
 }
@@ -50,7 +53,7 @@ pub(crate) struct DebugConsole {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PerformanceAudit {
-    /// Project-relative .lua or .luau source files, up to 32 files and 8 MiB total.
+    /// 1 to 32 project-relative .lua or .luau files, 8 MiB in total.
     #[schemars(length(min = 1, max = 32))]
     paths: Vec<String>,
 }
@@ -315,7 +318,7 @@ pub(crate) fn performance_audit(root: &Path, input: PerformanceAudit) -> Result<
         } else if let (Some(path), Some(at)) = (problem_file, parse_line.captures(line)) {
             findings.push(json!({"path":path,"line":at[1].parse::<usize>()?.saturating_add(1),
                 "col":at[2].parse::<usize>()?.saturating_add(1),"id":"GATE4","subject":clip(&at[3], 600).0,
-                "remedy":"Fix the Luau syntax and rerun the audit."}));
+                "remedy":"Fix the Luau syntax and rerun the audit.","severity":"error"}));
         } else {
             anyhow::bail!(
                 "Lute could not analyze the selected sources: {}",
@@ -350,26 +353,43 @@ pub(crate) fn performance_audit(root: &Path, input: PerformanceAudit) -> Result<
     let mut lint = checks::lint_findings(&report, &rules)?;
     let count = findings.len() + lint.len();
     let blocked = !findings.is_empty() || lint.iter().any(|f| f.id == "GATE4");
+    let is_error = |id: &str| id == "GATE4" || crate::checks::performance_error(id);
     let status = if blocked {
         "blocked"
+    } else if lint.iter().any(|f| is_error(&f.id)) {
+        "failed"
     } else if count > 0 {
         "advisory"
     } else {
         "clear"
     };
-    findings.truncate(200);
-    lint.sort_by_key(|f| f.id != "GATE4");
-    for mut row in lint.into_iter().take(200 - findings.len()) {
+    lint.sort_by_key(|f| (f.id != "GATE4", !is_error(&f.id)));
+    for mut row in lint {
         row.path = files
             .get(Path::new(&row.path))
             .context("unexpected path in the performance report")?
             .clone();
-        findings.push(serde_json::to_value(row)?);
+        let severity = if is_error(&row.id) {
+            "error"
+        } else {
+            "advisory"
+        };
+        let mut finding = serde_json::to_value(row)?;
+        finding["severity"] = json!(severity);
+        findings.push(finding);
     }
-    Ok(
-        json!({"status":status,"paths":files.values().collect::<Vec<_>>(),"findings":findings,"finding_count":count,"truncated":count>200,
-        "scope":"Static source patterns. Measure the actual workload and confirm equivalent behavior before claiming a performance gain."}),
-    )
+    let mut report = json!({"status":status,"paths":files.values().collect::<Vec<_>>(),"finding_count":count,"truncated":count>200,
+        "scope":"Static source patterns. Measure the actual workload and confirm equivalent behavior before claiming a performance gain."});
+    if count > 200 {
+        report["report_path"] = json!(crate::save_report(
+            root,
+            "performance-audit",
+            &json!(findings)
+        )?);
+        findings.truncate(200);
+    }
+    report["findings"] = json!(findings);
+    Ok(report)
 }
 
 #[cfg(test)]

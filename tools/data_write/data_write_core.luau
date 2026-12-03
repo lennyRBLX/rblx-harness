@@ -297,7 +297,7 @@ checkValue(dev, "Development")
 checkParity(default, dev, "")
 
 -- per-key aliases serve AddSetup param annotations (the TYPE10-legal typed
--- path); Typed.luau serves inference with zero annotations. script.Name is
+-- path); Typed.luau annotates only each accessor's return. script.Name is
 -- the file's own name, so the owner is statically known to the tooling even
 -- though the type system sees only `string` — the generated member name is
 -- the checkable form of the same fact.
@@ -333,7 +333,8 @@ local typedLines = {
 for _, k in topKeys do
 	if k:match("^[%u][%w]*$") then
 		table.insert(typedLines, "")
-		table.insert(typedLines, "function m." .. k .. "(player: Player)")
+		table.insert(typedLines, "-- Returns the player's " .. k .. " profile subtree.")
+		table.insert(typedLines, "function m." .. k .. "(player: Player): typeof(Default." .. k .. ")")
 		table.insert(typedLines, "\t-- generated seam: the runtime returns exactly this subtree [TYPE9]")
 		table.insert(typedLines, "\treturn PlayerData:Get(player, " .. string.format("%q", k) .. ") :: typeof(Default." .. k .. ")")
 		table.insert(typedLines, "end")

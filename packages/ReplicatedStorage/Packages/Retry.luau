@@ -1,8 +1,15 @@
+-- Retries a function with jittered exponential backoff.
 local MAX_RETRY_LENGTH = 120
 
 local Rand = Random.new()
 
-return function(maxRetries, initialDelay, f, ...)
+-- Calls f in pcall until it succeeds or retries run out; returns the last pcall results.
+return function(
+	maxRetries: number,
+	initialDelay: number?,
+	f: (...any) -> ...any,
+	...: any
+): ...any
 	local result = { false }
 	local current = initialDelay or 1
 

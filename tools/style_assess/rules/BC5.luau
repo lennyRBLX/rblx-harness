@@ -22,8 +22,8 @@ local function lint(ast, sourcepath)
 	local exportedValue = lib.resolve(returned, bindings)
 	local groups = lib.header(ast, bindings, source)
 	local out = {}
-	local function report(location, subject, remedy)
-		table.insert(out, lib.violation(name, location, subject, remedy, sourcepath))
+	local function report(location, subject, remedy, reference)
+		table.insert(out, lib.violation(name, location, subject, remedy, sourcepath, reference or "names"))
 	end
 	local function casing(token, check, remedy)
 		if not check(token.text) then
@@ -41,7 +41,7 @@ local function lint(ast, sourcepath)
 		elseif lib.pascal(key) then
 			casing(token, lib.pascal, "use PascalCase for public fields")
 		elseif not (key:match("^__") and lib.camel(key:sub(3))) then
-			report(token.location, key, "prefix private module fields with __ and use lowerCamelCase")
+			report(token.location, key, "prefix private module fields with __ and use lowerCamelCase", "module-table")
 		elseif acronym(key) then
 			report(token.location, key, "case acronyms as words")
 		end
@@ -55,7 +55,7 @@ local function lint(ast, sourcepath)
 	for i, line in source.lines do
 		local indent = line:match("^([ \t]*)%S")
 		if not source.protected[i] and indent and indent:find(" ", 1, true) then
-			report(lib.at(i, 1), "space indent", "indent with tabs")
+			report(lib.at(i, 1), "space indent", "indent with tabs", "indent-and-line-limits")
 		end
 	end
 	for decl, entry in bindings do

@@ -84,6 +84,14 @@ local CurrentCamera = workspace.CurrentCamera
 
 local Signal = require(ReplicatedStorage.Packages.Signal)
 
+type KeyCallback = (
+	input: InputObject,
+	state: Enum.UserInputState,
+	gameProcessed: boolean
+) -> ...any
+type TouchCallback = (...any) -> ()
+type MouseCallback = (input: InputObject, state: Enum.UserInputState, processed: boolean) -> ()
+
 local m = {
 	MappedInputs = {},
 	InputButtons = {},
@@ -93,7 +101,14 @@ local m = {
 	Initialized = false
 }
 
-function m:Map(name, inputs, touchInputs, mouseInputs, hasTouch)
+-- Maps an action name to key inputs and touch and mouse event names, replacing any old mapping.
+function m:Map(
+	name: string,
+	inputs: { EnumItem | string }?,
+	touchInputs: { string }?,
+	mouseInputs: { string }?,
+	hasTouch: boolean?
+): ()
 	assert(typeof(name) == "string", "Input.Map | name must be a string")
 	assert(typeof(inputs) == "table" or typeof(touchInputs) == "table" or typeof(mouseInputs) == "table", "Input.Map | inputs, touchInputs, or mouseInputs must be a table to map correctly")
 	
@@ -134,7 +149,8 @@ function m:Map(name, inputs, touchInputs, mouseInputs, hasTouch)
 	end
 end
 
-function m:Unmap(name)
+-- Unbinds and removes the action mapping.
+function m:Unmap(name: string): ()
 	assert(typeof(name) == "string", "Input.Map | name must be a string")
 	
 	self:Init()
@@ -147,7 +163,8 @@ function m:Unmap(name)
 	self.MappedInputs[name] = nil
 end
 
-function m:IsMapped(name)
+-- Returns whether the action name is mapped.
+function m:IsMapped(name: string): boolean
 	return self.MappedInputs[tostring(name)] ~= nil
 end
 
@@ -183,7 +200,8 @@ m.handleBinds = function(actionName, inputState, inputObject)
 	end
 end
 
-function m:Bind(name, f)
+-- Binds a callback to the action's key inputs; it may return true to mark the input processed.
+function m:Bind(name: string, f: KeyCallback): ()
 	assert(self:IsMapped(name), "Input.Bind | name must be mapped before binding to a function")
 	assert(typeof(f) == "function", "Input.Bind | f must be a function")
 	
@@ -208,7 +226,8 @@ function m:Bind(name, f)
 	end
 end
 
-function m:BindTouch(name, eventName, f)
+-- Binds a callback to one of the action's mapped touch events.
+function m:BindTouch(name: string, eventName: string, f: TouchCallback): ()
 	assert(self:IsMapped(name), "Input.BindTouch | name must be mapped before binding to a function")
 	assert(typeof(eventName) == "string", "Input.BindTouch | eventName must be a string")
 	assert(typeof(f) == "function", "Input.BindTouch | f must be a function")
@@ -220,7 +239,8 @@ function m:BindTouch(name, eventName, f)
 	methods[#methods + 1] = f
 end
 
-function m:BindMouse(name, eventName, f)
+-- Binds a callback to one of the action's mapped mouse events.
+function m:BindMouse(name: string, eventName: string, f: MouseCallback): ()
 	assert(self:IsMapped(name), "Input.BindMouse | name must be mapped before binding to a function")
 	assert(typeof(eventName) == "string", "Input.BindMouse | eventName must be a string")
 	assert(typeof(f) == "function", "Input.BindMouse | f must be a function")
@@ -232,7 +252,8 @@ function m:BindMouse(name, eventName, f)
 	methods[#methods + 1] = f
 end
 
-function m:Unbind(name, f)
+-- Unbinds a key callback from the action; returns whether it was bound.
+function m:Unbind(name: string, f: KeyCallback): boolean
 	assert(self:IsMapped(name), "Input.Unbind | name must be mapped before unbinding")
 	assert(typeof(f) == "function", "Input.Unbind | f must be the function to be unbinded")
 	
@@ -260,7 +281,8 @@ function m:Unbind(name, f)
 	return result
 end
 
-function m:UnbindTouch(name, f)
+-- Unbinds a touch callback from the action; returns whether it was bound.
+function m:UnbindTouch(name: string, f: TouchCallback): boolean
 	assert(self:IsMapped(name), "Input.UnbindTouch | name must be mapped before unbinding")
 	assert(typeof(f) == "function", "Input.UnbindTouch | f must be a function")
 	
@@ -288,7 +310,8 @@ function m:UnbindTouch(name, f)
 	return result
 end
 
-function m:UnbindMouse(name, f)
+-- Unbinds a mouse callback from the action; returns whether it was bound.
+function m:UnbindMouse(name: string, f: MouseCallback): boolean
 	assert(self:IsMapped(name), "Input.UnbindMouse | name must be mapped before unbinding")
 	assert(typeof(f) == "function", "Input.UnbindMouse | f must be a function")
 
@@ -316,7 +339,8 @@ function m:UnbindMouse(name, f)
 	return result
 end
 
-function m:UnbindAll(name)
+-- Removes every key, touch and mouse callback from the action.
+function m:UnbindAll(name: string): ()
 	assert(self:IsMapped(name), "Input.UnbindAll | name must be mapped before unbinding all inputs")
 	
 	local mappedInput = self.MappedInputs[name]
@@ -337,7 +361,8 @@ function m:UnbindAll(name)
 	self:UnbindAllMouse(name)
 end
 
-function m:UnbindAllTouch(name)
+-- Removes every touch callback from the action.
+function m:UnbindAllTouch(name: string): ()
 	assert(self:IsMapped(name), "Input.UnbindAllTouch | name must be mapped before unbinding all touch inputs")
 	
 	local mappedInput = self.MappedInputs[name]
@@ -350,7 +375,8 @@ function m:UnbindAllTouch(name)
 	end
 end
 
-function m:UnbindAllMouse(name)
+-- Removes every mouse callback from the action.
+function m:UnbindAllMouse(name: string): ()
 	assert(self:IsMapped(name), "Input.UnbindAllMouse | name must be mapped before unbinding all touch inputs")
 	
 	local mappedInput = self.MappedInputs[name]
@@ -363,7 +389,8 @@ function m:UnbindAllMouse(name)
 	end
 end
 
-function m:GetTouchButton(name)
+-- Returns a proxy for the action's touch button that forwards Image, Title and other fields.
+function m:GetTouchButton(name: string): { [string]: any }?
 	assert(self:IsMapped(name), "Input.GetTouchButton | name must be mapped before gathering mobile input button")
 	
 	if not ContextActionService:GetButton(name) then
@@ -405,7 +432,8 @@ function m:GetTouchButton(name)
 	return button
 end
 
-function m:GetCoreTouchElement(name)
+-- Returns the named child of the core TouchGui, if any.
+function m:GetCoreTouchElement(name: string): Instance?
 	return game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui"):WaitForChild("TouchGui"):FindFirstChild(tostring(name))
 end
 
@@ -420,7 +448,8 @@ function m:deviceChange(name)
 	end
 end
 
-function m:Init()
+-- Tracks the preferred input device and connects mouse and touch event dispatch once.
+function m:Init(): ()
 	if self.Initialized then
 		return
 	end

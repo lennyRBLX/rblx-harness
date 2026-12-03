@@ -6,8 +6,8 @@ Call these tools on the project's `rblx_harness` MCP server. File paths are rela
 
 | Tool | Inputs and use |
 |---|---|
-| `find_function` | Supply one of `name`, `description`, or `line`. Add `path` to scope a search. A line lookup requires `path` and a 1-based line and returns the innermost function. A description ranks words in names, comments and bodies. |
-| `find_type` | Use `path` to list a script's local and exported type aliases and type functions. Use `name` to search across scripts, or supply both to narrow the result. |
+| `find_function` | Supply one of `name`, `description`, or `line`. Add `path` to search one script, or `scope` (`packages`, `modules`, `types`, `services`, `controllers`) to search one region. A line lookup requires `path` and a 1-based line and returns the innermost function. A description ranks words in names, comments and bodies. `detail` returns `names`, `summaries`, `signatures` (default) or `source` (default for a line). |
+| `find_type` | Use `path` to list a script's local and exported type aliases and type functions. Use `name` to search across scripts, optionally within a `scope`, or supply both to narrow the result. `detail` works as for `find_function`. |
 | `write_boilerplate` | Supply a template `kind` and a bare `name`, such as `{"kind":"service","name":"Inventory"}`. Omit `place` for shared code. A service, controller, GUI or tool handler can target an existing place. Use the returned path. If the file already contains edits, inspect it before making changes. |
 | `type_check` | Pass the affected `.luau` or `.lua` files in `paths`. When several place mappings exist, set `project` to the intended `.project.json` path. Follow each diagnostic to its reported line and column. Report `unavailable` as an unrun check. |
 

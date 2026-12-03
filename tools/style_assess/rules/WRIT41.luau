@@ -4,12 +4,12 @@ local name = "WRIT41"
 
 local function lint(ast, sourcepath)
 	local out = {}
-	local function report(node, subject, remedy)
-		table.insert(out, lib.violation(name, node.location, subject, remedy, sourcepath))
+	local function report(node, subject, remedy, reference)
+		table.insert(out, lib.violation(name, node.location, subject, remedy, sourcepath, reference or "value-choices"))
 	end
 	local function condition(node)
 		if node.tag == "group" then
-			report(node, "parenthesized block condition", "remove the outer parentheses")
+			report(node, "parenthesized block condition", "leave block conditions bare", "statements-and-calls")
 		end
 	end
 	local function ifBranch(branch)
@@ -20,7 +20,7 @@ local function lint(ast, sourcepath)
 			and node.tag == "binary" and (node.operator.text == "and" or node.operator.text == "or")
 			and node.rhsOperand.tag ~= "group"
 			and branch.thenKeyword.location.beginLine == test.location.endLine then
-			report(branch.thenKeyword, "then shares a long flat condition's last line", "put then on its own line")
+			report(branch.thenKeyword, "then shares a long flat condition's last line", "put then on its own line", "expression-continuations")
 		end
 	end
 	lib.walk(ast, {

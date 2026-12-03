@@ -181,7 +181,7 @@ async def exercise_profiling(call, root):
     async def report(tool, args):
         return (await call(tool, args))["structuredContent"]
 
-    frames = {"path": "profiler-window.json"}
+    frames = {"path": "microprofiler-viewer-data.json"}
     frame = await report("profile_frames", frames)
     assert frame["frame_count"] == 3 and 17 < frame["frame_interval_ms"]["max"] < 18, frame
     assert any(m["name"] == "Spatial/B08/box" for m in frame["markers"]), frame
@@ -191,8 +191,8 @@ async def exercise_profiling(call, root):
 
     scopes = await report("microprofiler_scopes", {"scopes": ["worldStep", "Heartbeat", "CustomTimer"]})
     physics, container, unknown = scopes["scopes"]
-    assert physics["category"] == "Simulation" and container["container"] and not unknown["known"], scopes
-    print("PASS microprofiler_scopes: engine scope, container and unknown label")
+    assert physics["category"] == "Physics Group" and container["known"] and not unknown["known"], scopes
+    print("PASS microprofiler_scopes: vendored engine scopes and unknown label")
 
     capture = {
         "schema": "roblox-stats-memory-v1", "side": "CLIENT", "place_id": "42",
@@ -238,7 +238,7 @@ async def exercise_profiling(call, root):
     )
     snapshot = await report("profile_memory", {"path": "counters.csv", "limit": 1})
     assert snapshot["coverage"] == "snapshot" and snapshot["unit"] == "bytes", snapshot
-    assert snapshot["counter_count"] == 2 and snapshot["counters"][0]["value_bytes"] == 1024, snapshot
+    assert snapshot["counter_count"] == 1 and snapshot["counters"][0]["value_bytes"] == 256, snapshot
     print("PASS profile_memory: sampled total, tag and instance changes, plus native counter bytes")
 
     samples = {"path": "script-profiler-v2.json"}
@@ -298,7 +298,7 @@ async def main(binary, profiles):
     with tempfile.TemporaryDirectory(prefix="harness-mcp-") as tmp:
         root = Path(tmp) / "project"
         shutil.copytree(PROJECT, root)
-        for name in ["profiler-window.json", "script-profiler-v2.json"]:
+        for name in ["microprofiler-viewer-data.json", "script-profiler-v2.json"]:
             shutil.copyfile(profiles / name, root / name)
         (Path(tmp) / "fixtures").mkdir()
         shutil.copyfile(HERE / "fixtures/API-Dump.json", Path(tmp) / "fixtures/API-Dump.json")

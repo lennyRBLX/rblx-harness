@@ -1,5 +1,11 @@
+-- Grid-snapped spatial hash of numeric IDs in 2D or 3D.
 local m = {}
 m.__index = m
+
+type SpatialMap = typeof(setmetatable(
+	{} :: { Mode: "Vector2" | "Vector3", Scale: number, Nodes: { [number]: any } },
+	m
+))
 
 -- privates
 function m:normalize(position: Vector2 | Vector3)
@@ -237,7 +243,8 @@ function m:delete(position: Vector2 | Vector3, hashed: number)
 end
 
 -- functions
-function m.new(mode: "Vector2" | "Vector3" | nil, scale: number)
+-- Creates an empty map for the given vector mode and cell scale.
+function m.new(mode: "Vector2" | "Vector3" | nil, scale: number): SpatialMap
 	local self = setmetatable({}, m)
 	self.Mode = mode or "Vector3"
 	self.Scale = tonumber(scale) or 1
@@ -246,18 +253,25 @@ function m.new(mode: "Vector2" | "Vector3" | nil, scale: number)
 	return self
 end
 
-function m:Add(position: Vector2 | Vector3, hashed: number)
+-- Adds the ID to the cell at the position.
+function m:Add(position: Vector2 | Vector3, hashed: number): ()
 	local node = self:nodeFor(position)
 	if node then
 		table.insert(node, hashed)
 	end
 end
 
-function m:Remove(position: Vector2 | Vector3, idOrRange: number, asAround: boolean?)
+-- Removes the ID from the cell, or clears every cell within range when asAround is set.
+function m:Remove(position: Vector2 | Vector3, idOrRange: number, asAround: boolean?): nil
 	return (asAround and self:deleteIn(position, idOrRange)) or self:delete(position, idOrRange)
 end
 
-function m:Get(position: Vector2 | Vector3, range: number, withNeighbors: boolean?)
+-- Returns the first ID within range, or every ID within range when withNeighbors is set.
+function m:Get(
+	position: Vector2 | Vector3,
+	range: number,
+	withNeighbors: boolean?
+): ({ number } | number)?
 	return (withNeighbors and self:neighbors(position, range)) or self:first(position, range)
 end
 

@@ -13,8 +13,9 @@ Use the project’s `rblx_harness` MCP tools for saved test results, logs and pr
 
 | Task | Load |
 |---|---|
-| Test source, readiness, metrics, live collection or saved logs | [Execution](references/procedure.md) |
+| Test selection and spec writing | [Testing practice](references/practice.md) |
+| Driver readiness, metrics, live collection or saved logs | [Execution](references/procedure.md) |
 | Choose and compare CPU, frame or memory measurements | [Performance evidence](../rblx-optimize/references/measurement.md) |
-| Active-session iteration or Play/Stop | [Hot reload](references/hot-reload.md) |
+| Fix and retry during Play | [Hot reload](references/hot-reload.md) |
 | MicroProfiler capture or frame-time claim | [Captures](references/captures.md) |
 | Output format or collectors | [Buffer protocol](references/buffer.md) |

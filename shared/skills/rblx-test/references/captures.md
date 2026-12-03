@@ -1,30 +1,21 @@
-# MicroProfiler collection
+# MicroProfiler capture
 
-Load for captures or frame-time claims. Use the [test procedure](procedure.md) for runner readiness/lifecycle. Profiler files never enter the buffer decoder.
+## Prepare
 
-## Before execution
+- Name the workload, Studio side and budgets. The frame budget is `1,000 / target FPS` milliseconds. Include memory and byte limits. Wrap suspect Luau work in stable [profiler scopes](../../rblx-writer/references/runtime.md).
+- Match side, place, workload, setup, window and checkpoints across comparisons. Cover long windows with repeated captures at matched checkpoints.
+- Choose a spike threshold and coverage target before running. For a sample, require a minimum contiguous window and check actual event coverage. For a full window, require every indexed scope in sequence.
 
-For recent CPU frame intervals already held in Studio, call `microprofiler_snapshot` with the selected `studio_id`, `datamodel` (`Edit`, `Client` or `Server`) and up to 32 `frames`. Report the regular and absolute frame IDs. For scope attribution or reproducible frame analysis, save a dump.
+## Capture and save
 
-For a memory-retention test, collect `studio_stats` on the same running side and at the same workload and cleanup checkpoints in both runs. Save each run’s Stats JSON separately in the project. Call `profile_memory` once with the candidate file in `path` and the baseline file in `baseline_path` to compare matching tags, total MB and instance counts. For memory recorded in a MicroProfiler dump or a Counters CSV, follow the [measurement guide](../../rblx-optimize/references/measurement.md).
+- Capture on the selected Studio datamodel while the workload runs. For an independent window, call [`microprofiler_snapshot`](../../../../TOOLS.md#profile) with `studio_id` and `datamodel` (`Edit`, `Client` or `Server`).
+- Run one profiler at a time. Call `CaptureAsync` from a thread that may yield, with up to 256 frames. Read counters from the same result because each capture resets frame limits and counter history. Turn the profiler off and destroy the client on every exit.
+- Set `spec.capture = { seconds = 0.5, frames = 32 }` in the [test runner](procedure.md#runner-and-measurements) to capture during the workload. Use `context:scope(method, workload, index)` to label the run, test, phase and sample index.
+- Retrieve the runner window when `ProfilerState` is `available`, before stopping the playtest. Call `microprofiler_snapshot` with `studio_id`, `datamodel`, the exact driver `runner_path` from the DataModel (for example `["ServerScriptService", "Tests", "Measure.Shop"]`), and `run_id`. Leave the window limits unset.
+- Save viewer-data JSON for tools and HTML for people. Reuse saved captures whenever they cover the question. Profiler artifacts use their own collection path independent of the test buffer.
 
-When discovering a human-saved dump, record candidates with `harness profile capture baseline --baseline RUN/candidates.json`. Present required settings/focus and profiler enable/pause/save actions together. Choose coverage and spike threshold before execution:
+## Inspect
 
-- Sample: declared minimum contiguous frames and actual event coverage.
-- Full window: every indexed measurement scope, 1 through expected count.
-
-## Capture handoff
-
-At capture readiness, emit exactly `SIDE|TEST_SCRIPT_NAME|CTRL|PAUSE NOW FOR MICROPROFILER`, outside timing and before encoding or fixture destruction. `continueCapture` may run bounded representative samples while the human pauses; exclude them from completed totals. `context:scope(method, workload, index)` labels run, test, phase and sample index.
-
-`CaptureDone` means the human finished saving, not acceptance. Keep Play available through saving/retrieval; timeout does not authorize Stop while either is pending.
-
-## Retrieve and accept
-
-For an existing project-local dump, call `profile_frames` with its `path`. It accepts viewer-data JSON, supported R0FL HTML dumps, X-Ray HTML dumps and native `.gprx` files. HTML and binary decoding use Node.js. Setup installs the pinned LibMP reader for X-Ray and binary files. Inspect frame intervals, spikes and timer labels. To test a workload, pass its `marker`, the intended `place` ID and `spike_ms`. Use `minimum_frames` for a sample or `expected_frames` for the full numbered sequence. Read the returned `window` for that workload. Preserve the original if the decoder revision is unsupported. [Roblox MicroProfiler](https://create.roblox.com/docs/performance-optimization/microprofiler)
-
-To discover and archive a new supported `microprofile*.html` or `*viewer-data.json` after the human saves it, use `harness profile capture collect --baseline RUN/candidates.json --human-complete --place ID --marker MARKER --coverage sample --min-frames N --spike-ms N --output RUN/captures`. For full coverage use `--coverage full --expected-frames N`. Repeat `--root DIR` on both baseline and collection for custom dump directories.
-
-Match identity, place, markers and coverage; newest-first discovery does not select an ambiguous match. Resolve with `--select FILE`. The collector checks stable writes and retries parsing within bounds. Retain unsupported viewers for native export or an evidenced adapter update; the saved-HTML adapter runs in a separate process.
-
-Compute statistics from one selected event window; do not mix rolling aggregates, exports or captures from different windows. Partial captures support only observed samples, not full-run maxima/averages. Distinguish script duration, scheduling interval, profiler scope and engine frame interval. Frame-time claims require matching profiler evidence. Completed workload with capture pending is not unrun.
+- Call `profile_frames` with the viewer-data `path`. For a workload window, supply `marker`, `place` and `spike_ms`. Use `minimum_frames` for a sample or `expected_frames` for the full numbered sequence. Check the returned `window`.
+- Keep script duration, scheduling interval and engine frame interval distinct. Base each frame-time claim on the matching capture window. Partial captures describe observed samples only.
+- Follow the [measurement rules](../../rblx-optimize/references/measurement.md) for CPU and GPU scope attribution, memory and comparisons.

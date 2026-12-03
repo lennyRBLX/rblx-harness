@@ -1060,6 +1060,23 @@ fn install(project: &Path, manifest: &mut Value) -> Result<()> {
     }
     support(&project, false)?;
     render(&project, manifest, &places, &assets)?;
+    for (name, write) in [
+        (
+            "TOOLS.md",
+            crate::docs::write_tools as fn(&Path) -> Result<bool>,
+        ),
+        ("PACKAGES.md", crate::docs::write_packages),
+    ] {
+        match write(&project) {
+            Ok(written) => println!(
+                "docs|{}|{name}",
+                if written { "WRITTEN" } else { "CURRENT" }
+            ),
+            Err(error) => {
+                println!("docs|WAITING|{name}|{error:#}; run `harness docs` after fixing it")
+            }
+        }
+    }
     println!(
         "setup-project|READY|places={}|assets={}",
         places.join(","),

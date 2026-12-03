@@ -1,5 +1,6 @@
 --!native
 
+-- Retargets KeyframeSequence and CurveAnimation clips from one rig to another.
 local getNewTransform = function(transform: CFrame, fromJoint: Motor6D, toJoint: Motor6D, fromRoot: BasePart, toRoot: BasePart, fromLimb: BasePart, toLimb: BasePart, fromRigRoot: BasePart, toRigRoot: BasePart)
 	local fromOffset = fromRigRoot.CFrame:ToObjectSpace(fromLimb.CFrame)
 	local toOffset = toRigRoot.CFrame:ToObjectSpace(toLimb.CFrame)
@@ -577,7 +578,15 @@ curveAnimationConvert = function(curveAnimation: CurveAnimation, fromRig: Model,
 end
 
 
-return function(clip: AnimationClip, fromRig: Model, toRig: Model, converter: table, populateUnusedJoints: boolean?, merge: boolean?)
+-- Converts the clip in place from fromRig to toRig, mapping limb names through converter.
+return function(
+	clip: AnimationClip,
+	fromRig: Model,
+	toRig: Model,
+	converter: { [string]: string },
+	populateUnusedJoints: boolean?,
+	merge: boolean?
+): ()
 	if clip:IsA("KeyframeSequence") then
 		return keyframeSequenceConvert(clip, fromRig, toRig, converter, populateUnusedJoints, merge)
 	elseif clip:IsA("CurveAnimation") then

@@ -31,7 +31,7 @@ local function lint(ast, sourcepath, context)
 		if beginCall == nil then
 			table.insert(
 				out,
-				lib.violation(name, body.location, "per-frame body without standing label", "debug.profilebegin 'Module.function.Sum'", sourcepath)
+				lib.violation(name, body.location, "per-frame body without standing label", "add a Module.function.Sum profile label and inspect AnalyzeFrame script scopes for attribution", sourcepath)
 			)
 			continue
 		end
@@ -39,7 +39,7 @@ local function lint(ast, sourcepath, context)
 		if label == nil or not label:match("^[%w_]+%.[%w_]+") then
 			table.insert(
 				out,
-				lib.violation(name, beginCall.location, tostring(label), "label format is Module.function.Sum", sourcepath)
+				lib.violation(name, beginCall.location, tostring(label), "use a Module.function.Sum profile label and inspect AnalyzeFrame script scopes for attribution", sourcepath)
 			)
 		end
 	end

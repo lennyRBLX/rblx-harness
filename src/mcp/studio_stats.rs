@@ -10,14 +10,15 @@ const SAMPLER: &str = include_str!("../../tools/profile/studio_stats.luau");
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Sample {
-    /// Studio instance ID returned by the Studio connector.
+    /// Studio instance ID from the Studio MCP's studio list.
+    #[schemars(length(min = 1, max = 256))]
     studio_id: String,
-    /// Execution side of the running playtest.
+    /// Side of the running playtest to sample.
     side: Side,
-    /// Number of snapshots, from 1 to 10. Defaults to 3.
+    /// Snapshots to take, 1 to 10. Default 3.
     #[schemars(range(min = 1, max = 10))]
     samples: Option<u8>,
-    /// Wait between snapshots, in milliseconds. Defaults to 250.
+    /// Wait between snapshots in milliseconds, 100 to 1000. Default 250.
     #[schemars(range(min = 100, max = 1000))]
     interval_ms: Option<u16>,
 }

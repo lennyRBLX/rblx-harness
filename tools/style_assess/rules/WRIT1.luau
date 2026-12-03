@@ -10,8 +10,8 @@ local function lint(ast, sourcepath)
 		return {}
 	end
 	local out, methodNames = {}, {}
-	local function report(location, subject, remedy)
-		table.insert(out, lib.violation(name, location, subject, remedy, sourcepath))
+	local function report(location, subject, remedy, reference)
+		table.insert(out, lib.violation(name, location, subject, remedy, sourcepath, reference or "module-table"))
 	end
 	if not decl or decl.name.text ~= "m" then
 		report(returned.location, "exported module table", "name the module table m and return m")
@@ -36,12 +36,12 @@ local function lint(ast, sourcepath)
 			local value = lib.resolve(entry.value, bindings)
 			local kind = lib.fieldKind(key, value)
 			if kind < previousKind then
-				report(entry.location, key, "order module fields: private fields, public fields, then signals")
+				report(entry.location, key, "order module fields: __ private fields, public fields, then signals")
 			end
 			previousKind = math.max(previousKind, kind)
 			if key ~= "new" and value and value.tag == "function" and explicitSelf(value) then
 				methodNames[key] = true
-				report(entry.location, key, "declare the method with :")
+				report(entry.location, key, "declare the method with :", "function-use-and-calls")
 			end
 		end
 	end
@@ -53,11 +53,11 @@ local function lint(ast, sourcepath)
 			end
 			local colon = stat.name.accessor.text == ":"
 			if key == "new" and colon then
-				report(stat.name.location, key, "declare constructors with .")
+				report(stat.name.location, key, "declare constructors with .", "function-use-and-calls")
 			elseif key ~= "new" and (colon or explicitSelf(stat.func)) then
 				methodNames[key] = true
 				if not colon then
-					report(stat.name.location, key, "declare the method with :")
+					report(stat.name.location, key, "declare the method with :", "function-use-and-calls")
 				end
 			end
 		end,
@@ -66,9 +66,9 @@ local function lint(ast, sourcepath)
 		visitExprCall = function(call)
 			local key = member(call.func)
 			if key and methodNames[key] and not call.self then
-				report(call.func.location, key, "call the method with :")
+				report(call.func.location, key, "call the method with :", "function-use-and-calls")
 			elseif key == "new" and call.self then
-				report(call.func.location, key, "call the constructor with .")
+				report(call.func.location, key, "call the constructor with .", "function-use-and-calls")
 			end
 		end,
 	})

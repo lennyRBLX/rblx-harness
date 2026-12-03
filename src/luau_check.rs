@@ -170,9 +170,6 @@ fn analyze(root: &Path, files: &[PathBuf], project: Option<&Path>) -> Result<Val
             continue;
         };
         count += 1;
-        if diagnostics.len() == 100 {
-            continue;
-        }
         let path = module_path(&captures[1], dir, root)?;
         diagnostics.push(json!({
             "path": path,
@@ -195,12 +192,17 @@ fn analyze(root: &Path, files: &[PathBuf], project: Option<&Path>) -> Result<Val
                 .collect::<String>()
         );
     }
-    Ok(json!({
+    let mut report = json!({
         "status": if count == 0 { "clean" } else { "diagnostics" },
-        "diagnostics": diagnostics,
         "diagnostic_count": count,
         "truncated": count > 100,
-    }))
+    });
+    if count > 100 {
+        report["report_path"] = json!(crate::save_report(root, "type-check", &json!(diagnostics))?);
+        diagnostics.truncate(100);
+    }
+    report["diagnostics"] = json!(diagnostics);
+    Ok(report)
 }
 
 pub(crate) fn check(root: &Path, paths: &[String], project: Option<&str>) -> Result<Value> {

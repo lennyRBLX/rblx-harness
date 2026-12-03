@@ -12,7 +12,8 @@ local CurrentCamera = workspace.CurrentCamera
 
 local m = {}
 
-function m:Visualize(from, to)
+-- Draws a neon cylinder along the ray for debugging.
+function m:Visualize(from: CFrame, to: number | Vector3): ()
 	assert(typeof(from) == "CFrame", "Raycast.Visualize | from must be a matrix")
 	assert(type(to) == "number" or typeof(to) == "Vector3", "Raycast.Visuaize | to must be a number, representing distance, or a vector")
 
@@ -38,7 +39,8 @@ function m:Visualize(from, to)
 	--task.delay(5, new.Destroy, new)
 end
 
-function m:Cast(from, to, params)
+-- Casts from the CFrame forward a distance, or toward a point.
+function m:Cast(from: CFrame, to: number | Vector3, params: RaycastParams): RaycastResult?
 	assert(typeof(from) == "CFrame", "Raycast.Cast | from must be a matrix")
 	assert(type(to) == "number" or typeof(to) == "Vector3", "Raycast.Cast | to must be a number, representing distance, or a vector")
 	assert(typeof(params) == "RaycastParams", "Raycast.Cast | params must be raycast parameters")
@@ -54,7 +56,8 @@ function m:Cast(from, to, params)
 	return workspace:Raycast(from.Position, direction, params)
 end
 
-function m:CastTowards(from, direction, params)
+-- Casts from the CFrame's position along a direction vector.
+function m:CastTowards(from: CFrame, direction: Vector3, params: RaycastParams): RaycastResult?
 	assert(typeof(from) == "CFrame", "Raycast.CastTowards | from must be a matrix")
 	assert(typeof(direction) == "Vector3", "Raycast.CastTowards | direction must be a vector")
 	assert(typeof(params) == "RaycastParams", "Raycast.CastTowards | params must be raycast parameters")
@@ -62,7 +65,8 @@ function m:CastTowards(from, direction, params)
 	return workspace:Raycast(from.Position, direction, params)
 end
 
-function m:CastAtMouse(params, distance)
+-- Casts from the camera through the mouse position.
+function m:CastAtMouse(params: RaycastParams, distance: number?): RaycastResult?
 	assert(typeof(params) == "RaycastParams", "Raycast.CastTowards | params must be raycast parameters")
 	
 	distance = tonumber(distance) or DEFAULT_DISTANCE
@@ -73,7 +77,12 @@ function m:CastAtMouse(params, distance)
 	return workspace:Raycast(ray.Origin, ray.Direction * distance, params)
 end
 
-function m:CastWithIgnoreList(from, to, ignored)
+-- Casts like Cast while excluding the given instances.
+function m:CastWithIgnoreList(
+	from: CFrame,
+	to: number | Vector3,
+	ignored: { Instance }
+): RaycastResult?
 	assert(typeof(from) == "CFrame", "Raycast.CastWithIgnoreList | from must be a matrix")
 	assert(type(to) == "number" or typeof(to) == "Vector3", "Raycast.CastWithIgnoreList | to must be a number, representing distance, or a vector")
 	assert(typeof(ignored) == "table", "Raycast.CastWithIgnoreList | ignored must be a table")
@@ -85,7 +94,12 @@ function m:CastWithIgnoreList(from, to, ignored)
 	return self:Cast(from, to, params)
 end
 
-function m:CastWithWhiteList(from, to, whitelist)
+-- Casts like Cast against only the given instances.
+function m:CastWithWhiteList(
+	from: CFrame,
+	to: number | Vector3,
+	whitelist: { Instance }
+): RaycastResult?
 	assert(typeof(from) == "CFrame", "Raycast.CastWithWhiteList | from must be a matrix")
 	assert(type(to) == "number" or typeof(to) == "Vector3", "Raycast.CastWithWhiteList | to must be a number, representing distance, or a vector")
 	assert(typeof(whitelist) == "table", "Raycast.CastWithWhiteList | whitelist must be a table")
@@ -97,7 +111,12 @@ function m:CastWithWhiteList(from, to, whitelist)
 	return self:Cast(from, to, params)
 end
 
-function m:CastTowardsWithIgnoreList(from, direction, ignored)
+-- Casts like CastTowards while excluding the given instances.
+function m:CastTowardsWithIgnoreList(
+	from: CFrame,
+	direction: Vector3,
+	ignored: { Instance }
+): RaycastResult?
 	assert(typeof(from) == "CFrame", "Raycast.CastTowardsWithIgnoreList | from must be a matrix")
 	assert(typeof(direction) == "Vector3", "Raycast.CastTowardsWithIgnoreList | direction must be a vector")
 	assert(typeof(ignored) == "table", "Raycast.CastTowardsWithIgnoreList | ignored must be a table")
@@ -109,7 +128,12 @@ function m:CastTowardsWithIgnoreList(from, direction, ignored)
 	return self:CastTowards(from, direction, params)
 end
 
-function m:CastTowardsWithWhiteList(from, direction, whitelist)
+-- Casts like CastTowards against only the given instances.
+function m:CastTowardsWithWhiteList(
+	from: CFrame,
+	direction: Vector3,
+	whitelist: { Instance }
+): RaycastResult?
 	assert(typeof(from) == "CFrame", "Raycast.CastWithWhiteList | from must be a matrix")
 	assert(typeof(direction) == "Vector3", "Raycast.CastWithWhiteList | direction must be a vector")
 	assert(typeof(whitelist) == "table", "Raycast.CastWithWhiteList | whitelist must be a table")

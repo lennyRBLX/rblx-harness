@@ -1,5 +1,6 @@
 --!strict
 
+-- Voxel grid of objects bucketed by cell and ClassName.
 local VectorMap = {}
 VectorMap.__index = VectorMap
 
@@ -13,7 +14,8 @@ export type Class = typeof(setmetatable({} :: {
 	},
 }, VectorMap))
 
-function VectorMap.new(voxelSize: number?)
+-- Creates an empty map with the given voxel size, 50 studs by default.
+function VectorMap.new(voxelSize: number?): Class
 	return setmetatable({
 		_voxelSize = voxelSize or 50,
 		_voxels = {},
@@ -38,7 +40,8 @@ function VectorMap._debugDrawVoxel(self: Class, voxelKey: Vector3)
 	task.delay(1 / 30, box.Destroy, box)
 end
 
-function VectorMap.AddObject(self: Class, position: Vector3, object: any)
+-- Adds the object to the voxel containing the position; returns the voxel key.
+function VectorMap.AddObject(self: Class, position: Vector3, object: any): Vector3
 	local className = object.ClassName
 	local voxelSize = self._voxelSize
 
@@ -63,7 +66,8 @@ function VectorMap.AddObject(self: Class, position: Vector3, object: any)
 	return voxelKey
 end
 
-function VectorMap.RemoveObject(self: Class, voxelKey: Vector3, object: any)
+-- Removes the object from the voxel, dropping empty buckets.
+function VectorMap.RemoveObject(self: Class, voxelKey: Vector3, object: any): ()
 	local voxel = self._voxels[voxelKey]
 
 	if voxel == nil then
@@ -97,11 +101,18 @@ function VectorMap.RemoveObject(self: Class, voxelKey: Vector3, object: any)
 	end
 end
 
-function VectorMap.GetVoxel(self: Class, voxelKey: Vector3)
+-- Returns the voxel's objects by ClassName, if any.
+function VectorMap.GetVoxel(self: Class, voxelKey: Vector3): { [string]: { any } }?
 	return self._voxels[voxelKey]
 end
 
-function VectorMap.ForEachObjectInRegion(self: Class, top: Vector3, bottom: Vector3, callback: (string, any) -> ())
+-- Calls back with each object in the voxels spanning the two corners.
+function VectorMap.ForEachObjectInRegion(
+	self: Class,
+	top: Vector3,
+	bottom: Vector3,
+	callback: (string, any) -> ()
+): ()
 	local voxelSize = self._voxelSize
 	local xMin, yMin, zMin = math.min(bottom.X, top.X), math.min(bottom.Y, top.Y), math.min(bottom.Z, top.Z)
 	local xMax, yMax, zMax = math.max(bottom.X, top.X), math.max(bottom.Y, top.Y), math.max(bottom.Z, top.Z)
@@ -124,7 +135,13 @@ function VectorMap.ForEachObjectInRegion(self: Class, top: Vector3, bottom: Vect
 	end
 end
 
-function VectorMap.ForEachObjectInView(self: Class, camera: Camera, distance: number, callback: (string, any) -> ())
+-- Calls back with each object in voxels inside the camera frustum up to the distance.
+function VectorMap.ForEachObjectInView(
+	self: Class,
+	camera: Camera,
+	distance: number,
+	callback: (string, any) -> ()
+): ()
 	local voxelSize = self._voxelSize
 	local cameraCFrame = camera.CFrame
 	local cameraPos = cameraCFrame.Position
@@ -245,7 +262,8 @@ function VectorMap.ForEachObjectInView(self: Class, camera: Camera, distance: nu
 	end
 end
 
-function VectorMap.ClearAll(self: Class)
+-- Removes every object from the map.
+function VectorMap.ClearAll(self: Class): ()
 	table.clear(self._voxels)
 end
 

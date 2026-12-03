@@ -7,7 +7,7 @@ description: Assess Roblox performance in source, plans, or profiler captures. U
 
 Follow project `AGENTS.md` and use the [shared rules](../../CORE.md) when it lacks Roblox guidance.
 
-For existing code, identify the workload and affected budget. Reduce work or frequency, then batch engine calls or use an equivalent cheaper API. Tune Luau last. Stop when the workload meets its budget.
+Assess source, plans and runtime evidence. You may capture profiling evidence in the selected Studio datamodel. Keep source and place read-only.
 
 For a source review, call the project's `rblx_harness` MCP tool `performance_audit` with the affected Luau paths. Report each relevant finding's rule, location and how to measure its cost.
 
@@ -19,7 +19,9 @@ For a source review, call the project's `rblx_harness` MCP tool `performance_aud
 | Hot Luau loops, allocation, strings, native code generation | [Luau hot paths](references/luau-costs.md) |
 | Packed fields, numeric arrays, remote and storage formats | [Compact formats](references/formats.md) |
 | Lookup keys, scans, indexes, sorting, spatial hashes | [Keys and access patterns](references/keys.md) |
-| Live Studio measurements, saved profiler dumps, paired timings and gain claims | [Performance evidence](references/measurement.md) |
+| Frame intervals, spikes and scope time | Capture with `microprofiler_snapshot`. Reuse viewer-data with `profile_frames` and `profile_flamegraph`. [Performance evidence](references/measurement.md) |
+| Memory by category, retention and long trends | Read capture counters or saved Stats with `profile_memory`. Use `studio_stats` for long trends. [Performance evidence](references/measurement.md) |
+| Paired timings and gain claims | [Performance evidence](references/measurement.md) |
 | Engine access and behavior | [Engine evidence](../rblx-writer/references/engine.md) |
 | Subagent assignments | [Delegation](../rblx-plan/references/delegation.md) |
 

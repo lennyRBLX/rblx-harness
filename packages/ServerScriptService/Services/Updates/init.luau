@@ -86,11 +86,13 @@ function m:update()
 end
 
 -- functions
-function m:IsActive(name)
+-- Returns whether the named update is active.
+function m:IsActive(name: string): boolean
 	return self.Active[name] == true
 end
 
-function m:Start()
+-- Loads update modules, replicates their state and runs the activation loop.
+function m:Start(): ()
 	stateFolder = ReplicatedStorage:FindFirstChild("Updates") or Instance.new("Folder")
 	if not stateFolder.Parent then
 		stateFolder.Name = "Updates"

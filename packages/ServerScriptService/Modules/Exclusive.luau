@@ -10,7 +10,8 @@ local HttpService = game:GetService("HttpService")
 local m = {}
 
 -- functions
-function m:GetFolder(player: Player, generate: boolean?)
+-- Returns the player's private replicated folder, creating it unless generate is false.
+function m:GetFolder(player: Player, generate: boolean?): Instance?
 	assert(typeof(player) == "Instance" and player:IsA("Player"), "Exclusive.GetFolder | player must be an instance and a player")
 
 	generate = generate == nil and true or generate
@@ -27,7 +28,11 @@ function m:GetFolder(player: Player, generate: boolean?)
 end
 
 -- NOTE: Once 'name' is instantiated the 'value' type is permanent until 'name' is removed via :Remove
-function m:Set(player: Player, name: string, value: { [any] : any } | string | number | boolean | nil)
+function m:Set(
+	player: Player,
+	name: string,
+	value: { [any] : any } | string | number | boolean | nil
+): boolean
 	assert(typeof(player) == "Instance" and player:IsA("Player"), "Exclusive.Set | player must be an instance and a player")
 	assert(type(name) == "string", "Exclusive.Set | name must be a string")
 	assert(type(value) == "table" or type(value) == "string" or type(value) == "number" or type(value) == "boolean" or value == nil, "Exclusive.Set | value must be a JSON-safe table or a string or a number or a boolean or nil")
@@ -78,7 +83,8 @@ function m:Set(player: Player, name: string, value: { [any] : any } | string | n
 	return true
 end
 
-function m:Remove(player: Player, name: string)
+-- Removes the named private value; returns whether it succeeded.
+function m:Remove(player: Player, name: string): boolean
 	assert(typeof(player) == "Instance" and player:IsA("Player"), "Exclusive.Remove | player must be an instance and a player")
 	assert(type(name) == "string", "Exclusive.Remove | name must be a string")
 

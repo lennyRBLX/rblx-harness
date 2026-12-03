@@ -1,3 +1,4 @@
+-- Cycling rainbow colors for instances and callbacks.
 local DEFAULT_PROPERTIES = {
 	BasePart = { "Color" },
 	ImageLabel = { "ImageColor3" },
@@ -9,6 +10,15 @@ local DEFAULT_PROPERTIES = {
 
 local RunService = game:GetService("RunService")
 
+type Target =
+	BasePart
+	| ImageLabel
+	| ImageButton
+	| TextLabel
+	| TextButton
+	| Frame
+	| (color: Color3) -> nil
+
 local m = {
 	Initialized = false,
 	Testers = {},
@@ -16,7 +26,13 @@ local m = {
 }
 
 -- functions
-function m:Get(speed: number?, saturation: number?, value: number?, syncedToServer: boolean?)
+-- Returns the current rainbow color for the given cycle speed, saturation and value.
+function m:Get(
+	speed: number?,
+	saturation: number?,
+	value: number?,
+	syncedToServer: boolean?
+): Color3
 	speed = speed or 10
 	saturation = saturation or 1
 	value = value or 1
@@ -25,7 +41,8 @@ function m:Get(speed: number?, saturation: number?, value: number?, syncedToServ
 	return Color3.fromHSV((t % speed) / speed, saturation, value)
 end
 
-function m:Remove(object: BasePart | ImageLabel | ImageButton | TextLabel | TextButton | Frame | (color: Color3) -> nil, resetProperties: boolean?)
+-- Stops cycling the target, optionally restoring its original colors.
+function m:Remove(object: Target, resetProperties: boolean?): ()
 	local info = self.List[object]
 	if not info then
 		return
@@ -44,7 +61,15 @@ function m:Remove(object: BasePart | ImageLabel | ImageButton | TextLabel | Text
 	end
 end
 
-function m:Add(object: BasePart | ImageLabel | ImageButton | TextLabel | TextButton | Frame | (color: Color3) -> nil, properties: { [number]: string }?, speed: number?, saturation: number?, value: number?, syncedToServer: boolean?)
+-- Cycles the target's color properties, or calls it with each color; returns false on failure.
+function m:Add(
+	object: Target,
+	properties: { [number]: string }?,
+	speed: number?,
+	saturation: number?,
+	value: number?,
+	syncedToServer: boolean?
+): ...boolean
 	local defaults, destroying = nil, nil
 	if typeof(object) == "function" then
 		if not pcall(function() object(Color3.new()) end) then
@@ -92,7 +117,8 @@ function m:Add(object: BasePart | ImageLabel | ImageButton | TextLabel | TextBut
 	}
 end
 
-function m:Init()
+-- Creates property testers and binds the render-step color loop; returns the module.
+function m:Init(): typeof(m)
 	if self.Initialized then
 		return self
 	end

@@ -1,3 +1,4 @@
+-- Cached parts of the local player's character.
 local Players = game:GetService("Players")
 local Player = Players.LocalPlayer
 
@@ -25,7 +26,8 @@ local function characterAdded(character)
 	end
 end
 
-return function()
+-- Returns the live character, its Humanoid, HumanoidRootPart and Head.
+return function(): (Model?, Humanoid?, BasePart?, BasePart?)
 	if not Initialized then
 		Initialized = true
 		

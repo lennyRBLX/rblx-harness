@@ -42,7 +42,8 @@ function m:getEffect(name: string)
 end
 
 -- functions
-function m:HideCharacter(model: Model)
+-- Hides the model's parts and decals and keeps them hidden until shown again.
+function m:HideCharacter(model: Model): ()
 	if self.__hidden[model] then
 		return
 	end
@@ -79,7 +80,8 @@ function m:HideCharacter(model: Model)
 	_t:Connect(model.DescendantAdded, hide)
 end
 
-function m:ShowCharacter(model: Model)
+-- Stops hiding the model and makes its parts and decals visible.
+function m:ShowCharacter(model: Model): ()
 	local _t = self.__hidden[model]
 	if not _t then
 		return
@@ -96,7 +98,8 @@ function m:ShowCharacter(model: Model)
 	end
 end
 
-function m:Play(model: Model, name: string, ...)
+-- Plays the named one-shot effect on the model; returns whether a handler ran.
+function m:Play(model: Model, name: string, ...: any): boolean
 	local effect = self:getEffect(name)
 	if not effect or not effect.Play then
 		return false
@@ -106,7 +109,8 @@ function m:Play(model: Model, name: string, ...)
 	return true
 end
 
-function m:Activate(model: Model, name: string, ...)
+-- Starts the named sustained effect on the model; returns whether a handler ran.
+function m:Activate(model: Model, name: string, ...: any): boolean
 	local effect = self:getEffect(name)
 	if not effect or not effect.Activate then
 		return false
@@ -116,7 +120,8 @@ function m:Activate(model: Model, name: string, ...)
 	return true
 end
 
-function m:Deactivate(model: Model, name: string, ...)
+-- Stops the named sustained effect on the model; returns whether a handler ran.
+function m:Deactivate(model: Model, name: string, ...: any): boolean
 	local effect = self:getEffect(name)
 	if not effect or not effect.Deactivate then
 		return false
@@ -126,7 +131,8 @@ function m:Deactivate(model: Model, name: string, ...)
 	return true
 end
 
-function m:Resize(fx: Instance | { Instance }, multiplier: number)
+-- Scales the size of every ParticleEmitter in the effects by the multiplier.
+function m:Resize(fx: Instance | { Instance }, multiplier: number): ()
 	local effects = {}
 
 	if typeof(fx) == "Instance" then
@@ -163,7 +169,8 @@ function m:Resize(fx: Instance | { Instance }, multiplier: number)
 	end
 end
 
-function m:Start()
+-- Preloads child effect modules and dispatches server effect commands.
+function m:Start(): ()
 	-- preload all child effects
 	for _, child in script:GetChildren() do
 		task.spawn(function()

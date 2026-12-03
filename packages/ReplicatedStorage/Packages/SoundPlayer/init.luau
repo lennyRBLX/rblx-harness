@@ -26,6 +26,9 @@ local Setup = IS_SERVER and Instance.new("RemoteFunction") or ReplicatedStorage:
 
 local Player = Players.LocalPlayer
 
+type Key = string | number
+type Properties = { [string]: any }
+
 local m = {
 	Cache = {},
 	
@@ -55,7 +58,8 @@ function m:getParent(model)
 end
 
 -- functions
-function m:Attach(matrix)
+-- Creates an Attachment at the CFrame under Terrain to play sounds from.
+function m:Attach(matrix: CFrame): Attachment
 	assert(typeof(matrix) == "CFrame", "SoundPlayer.Attach | matrix must be a matrix")
 
 	local result = Instance.new("Attachment")
@@ -65,13 +69,15 @@ function m:Attach(matrix)
 	return result
 end
 
-function m:IsValid(key)
+-- Returns whether the key names a sound in Strings.
+function m:IsValid(key: Key): boolean
 	assert(type(key) == "string" or type(key) == "number", "SoundPlayer.IsValid | key must be a string or number")
 
 	return not not Strings[key]
 end
 
-function m:WaitForName(model, key, maxWait)
+-- Waits up to maxWait seconds for the keyed sound to appear under the model.
+function m:WaitForName(model: Instance, key: Key, maxWait: number): Sound?
 	assert(type(key) == "string" or type(key) == "number", "SoundPlayer.WaitForName | key must be a string or number")
 	assert(type(maxWait) == "number", "SoundPlayer.WaitForName | maxWait must be a number")
 
@@ -125,7 +131,8 @@ function m:WaitForName(model, key, maxWait)
 	return result
 end
 
-function m:GetFromName(model, name)
+-- Returns the running sounds with the given name under the model.
+function m:GetFromName(model: Instance?, name: string): { Sound }
 	assert(type(name) == "string", "SoundPlayer.GetFromName | name must be a string")
 
 	local parent = self:getParent(model)
@@ -142,7 +149,8 @@ function m:GetFromName(model, name)
 	return sounds
 end
 
-function m:Get(model, key)
+-- Returns a running sound for the key under the model, if any.
+function m:Get(model: Instance?, key: Key): Sound?
 	assert(type(key) == "string" or type(key) == "number", "SoundPlayer.Get | key must be a string or number")
 	
 	local map = Strings[key]
@@ -162,7 +170,8 @@ function m:Get(model, key)
 	return nil
 end
 
-function m:Play(model, key, properties)
+-- Plays the keyed sound with a property table or preset name, or forwards it to clients.
+function m:Play(model: Instance?, key: Key, properties: any): Sound?
 	assert(type(key) == "string" or type(key) == "number", "SoundPlayer.Play | key must be a string or number")
 	assert(type(properties) == "table" or type(properties) == "string" or properties == nil, "SoundPlayer.Play | properties must be a table or a string or nil")
 
@@ -284,7 +293,8 @@ function m:Play(model, key, properties)
 	return result
 end
 
-function m:Preload(model, key)
+-- Loads the keyed sound without playing it.
+function m:Preload(model: Instance?, key: Key): boolean
 	assert(type(key) == "string" or type(key) == "number", "SoundPlayer.Preload | key must be a string or a number")
 
 	self:Play(model, key, {
@@ -294,7 +304,8 @@ function m:Preload(model, key)
 	return true
 end
 
-function m:PreloadAll(ids)
+-- Preloads the given sound IDs, or every cached sound that is not loaded yet.
+function m:PreloadAll(ids: { number }?): ()
 	if IS_CLIENT and ids then
 		local character = Player.Character or Player.CharacterAdded:Wait()
 		local strings = table.clone(Strings)
@@ -348,13 +359,15 @@ function m:PreloadAll(ids)
 	end
 end
 
-function m:End(sound)
+-- Stops the sound.
+function m:End(sound: Sound): ()
 	assert(typeof(sound) == "Instance" and sound:IsA("Sound"), "SoundPlayer.End | sound must be an Sound") 
 	
 	sound:Stop()
 end
 
-function m:Modify(sound, properties)
+-- Applies matching properties and a SoundGroup name to the sound.
+function m:Modify(sound: Sound, properties: Properties): ()
 	assert(typeof(sound) == "Instance" and sound:IsA("Sound"), "SoundPlayer.Modify | sound must be an Sound")
 	assert(type(properties) == "table", "SoundPlayer.Modify | properties must be a table")
 
@@ -383,7 +396,8 @@ function m:Modify(sound, properties)
 	table.clear(properties)
 end
 
-function m:Freeze(sound, position, isPercentage)
+-- Pauses the sound, optionally at a time or percentage position.
+function m:Freeze(sound: Sound, position: number?, isPercentage: boolean?): ()
 	assert(typeof(sound) == "Instance" and sound:IsA("Sound"), "SoundPlayer.Freeze | sound must be an Sound")
 	
 	if typeof(position) == "number" then

@@ -44,6 +44,11 @@ type Config = {
 local AStar = {}
 AStar.__index = AStar
 
+type Grid = typeof(setmetatable(
+	{} :: { __gridSize: number, __cells: { [string]: Cell }, __walkHeight: number },
+	AStar
+))
+
 -- privates
 local function gk(gx: number, gz: number): string
 	return string.format("%d_%d", gx, gz)
@@ -319,7 +324,8 @@ function AStar:simplifyPath(path: { Vector3 }): { Vector3 }
 end
 
 -- functions
-function AStar.new(config: Config)
+-- Creates a grid and builds its walkable cells from the configured floors.
+function AStar.new(config: Config): Grid
 	local self = setmetatable({}, AStar)
 	self.__gridSize = config.GridSize or DEFAULT_GRID_SIZE
 	self.__cells = {}
@@ -337,6 +343,7 @@ function AStar.newFromCells(cells: { [string]: Cell }, gridSize: number)
 	return self
 end
 
+-- Returns simplified waypoints from start to goal, or nil when no path exists.
 function AStar:FindPath(startPos: Vector3, goalPos: Vector3): { Vector3 }?
 	local startCell = self:snapToWalkable(startPos)
 	local goalCell = self:snapToWalkable(goalPos)
@@ -402,12 +409,14 @@ function AStar:FindPath(startPos: Vector3, goalPos: Vector3): { Vector3 }?
 	return nil
 end
 
+-- Returns whether the cell at the position is walkable.
 function AStar:IsWalkable(worldPos: Vector3): boolean
 	local gx, gz = self:worldToGrid(worldPos)
 	local cell = self.__cells[gk(gx, gz)]
 	return cell ~= nil and cell.Walkable
 end
 
+-- Returns the waypoint at the center of the cell at the position, if any.
 function AStar:GetCellCenter(worldPos: Vector3): Vector3?
 	local gx, gz = self:worldToGrid(worldPos)
 	local cell = self.__cells[gk(gx, gz)]
@@ -417,6 +426,7 @@ function AStar:GetCellCenter(worldPos: Vector3): Vector3?
 	return self:gridToWorld(cell)
 end
 
+-- Returns every cell as an array.
 function AStar:GetAllCells(): { Cell }
 	local result = {}
 	for _, cell in self.__cells do
@@ -425,19 +435,23 @@ function AStar:GetAllCells(): { Cell }
 	return result
 end
 
-function AStar:GetCellsTable()
+-- Returns the cells keyed by grid coordinate.
+function AStar:GetCellsTable(): { [string]: Cell }
 	return self.__cells
 end
 
+-- Returns the cell size in studs.
 function AStar:GetGridSize(): number
 	return self.__gridSize
 end
 
-function AStar:Rebuild(floors: { BasePart })
+-- Rebuilds the grid from the given floors.
+function AStar:Rebuild(floors: { BasePart }): ()
 	self:buildGrid(floors)
 end
 
-function AStar:Destroy()
+-- Clears the cells and detaches the grid from the module.
+function AStar:Destroy(): ()
 	table.clear(self.__cells)
 	setmetatable(self, nil)
 end

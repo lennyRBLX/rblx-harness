@@ -12,6 +12,8 @@ local Animate = StarterPlayer.StarterCharacterScripts:FindFirstChild("Animate")
 local Player = Players.LocalPlayer
 local CombatAnimations = {}
 
+type Properties = { [string]: any }
+
 local m = {
 	Filter = {},
 	Cache = {}
@@ -23,7 +25,13 @@ local function isPast(current, timeOfKeyframe, reversed)
 end
 
 -- functions
-function m:WaitForName(rig, name, maxWait, onlyPlaying)
+-- Waits up to maxWait seconds for a track of the animation ID to play on the rig.
+function m:WaitForName(
+	rig: Model?,
+	name: number,
+	maxWait: number,
+	onlyPlaying: boolean?
+): AnimationTrack?
 	assert(type(name) == "number", "AnimationPlayer.WaitForName | name must be a number")
 	assert(type(maxWait) == "number", "AnimationPlayer.WaitForName | maxWait must be a number")
 
@@ -78,13 +86,15 @@ function m:WaitForName(rig, name, maxWait, onlyPlaying)
 	return result
 end
 
-function m:AddToFilter(id)
+-- Excludes the animation ID from prioritized stops.
+function m:AddToFilter(id: string | number): ()
 	assert(type(id) == "string" or type(id) == "number", "AnimationPlayer.GetFromName | id must be a string or number")
 
 	self.Filter[tostring(id)] = true
 end
 
-function m:GetFromName(rig, name)
+-- Returns the rig's cached tracks with the given name.
+function m:GetFromName(rig: Model?, name: string): { AnimationTrack }
 	assert(type(name) == "string", "AnimationPlayer.GetFromName | name must be a string")
 
 	rig = typeof(rig) == "Instance" and rig:IsA("Model") and rig or Player.Character
@@ -106,7 +116,8 @@ function m:GetFromName(rig, name)
 	return animations
 end
 
-function m:Get(rig, key)
+-- Returns the rig's cached track for the animation ID, if loaded.
+function m:Get(rig: Model?, key: number): AnimationTrack?
 	assert(type(key) == "number", "AnimationPlayer.Get | key must be a number")
 	
 	rig = typeof(rig) == "Instance" and rig:IsA("Model") and rig or Player.Character
@@ -124,7 +135,8 @@ function m:Get(rig, key)
 	return nil
 end
 
-function m:Play(rig, key, properties)
+-- Loads and plays the animation on the rig with the given track properties.
+function m:Play(rig: Model?, key: number | Animation, properties: Properties): AnimationTrack?
 	assert(type(key) == "number" or (typeof(key) == "Instance" and key:IsA("Animation")), "AnimationPlayer.Play | key must be a number or an Animation")
 	assert(typeof(properties) == "table", "AnimationPlayer.Play | properties must be a table")
 	
@@ -257,7 +269,8 @@ function m:Play(rig, key, properties)
 	return result
 end
 
-function m:Destroy(animation)
+-- Removes the track from the cache and destroys it.
+function m:Destroy(animation: AnimationTrack): ()
 	assert(typeof(animation) == "Instance" and animation:IsA("AnimationTrack"), "AnimationPlayer.Destroy | animation must be an AnimationTrack")
 
 	for _, info in pairs(self.Cache) do
@@ -278,7 +291,8 @@ function m:Destroy(animation)
 	pcall(animation.Destroy, animation)
 end
 
-function m:Preload(rig, key, async)
+-- Loads the animation on the rig without playing it; yields for the track when async is set.
+function m:Preload(rig: Model?, key: number, async: boolean?): (boolean, AnimationTrack?)
 	assert(type(key) == "number", "AnimationPlayer.Preload | key must be a number")
 
 	rig = typeof(rig) == "Instance" and rig:IsA("Model") and rig or Player.Character
@@ -302,7 +316,8 @@ function m:Preload(rig, key, async)
 	return true, animation
 end
 
-function m:PreloadAll()
+-- Preloads every cached animation that is not loaded yet.
+function m:PreloadAll(): ()
 	local animations = {}
 	for key, info in pairs(self.Cache) do
 		local animation = info.Animation
@@ -326,7 +341,12 @@ function m:PreloadAll()
 	end
 end
 
-function m:WaitForKey(animation, key, reversed)
+-- Waits until the track passes the keyframe or stops; returns whether it waited and reached it.
+function m:WaitForKey(
+	animation: AnimationTrack,
+	key: string,
+	reversed: boolean?
+): (boolean, boolean?)
 	if not animation.IsPlaying then
 		return false, false
 	end
@@ -379,7 +399,12 @@ function m:WaitForKey(animation, key, reversed)
 	return true, keyReached == key
 end
 
-function m:WaitForMarker(animation, marker, unsafe)
+-- Waits until the track reaches the marker or stops; returns whether it waited and reached it.
+function m:WaitForMarker(
+	animation: AnimationTrack,
+	marker: string,
+	unsafe: boolean?
+): (boolean, boolean)
 	if not animation.IsPlaying then
 		return false, false
 	end
@@ -426,14 +451,16 @@ function m:WaitForMarker(animation, marker, unsafe)
 	return true, markerReached
 end
 
-function m:Stop(animation)
+-- Stops the track immediately.
+function m:Stop(animation: AnimationTrack): ()
 	assert(typeof(animation) == "Instance" and animation:IsA("AnimationTrack"), "AnimationPlayer.Stop | animation must be an AnimationTrack") 
 	
 	animation:Stop(0)
 	animation.Parent = nil
 end
 
-function m:Modify(animation, properties)
+-- Applies speed, weight, length and matching properties to the track.
+function m:Modify(animation: AnimationTrack, properties: Properties): ()
 	assert(typeof(animation) == "Instance" and animation:IsA("AnimationTrack"), "AnimationPlayer.Modify | animation must be an AnimationTrack")
 	assert(typeof(properties) == "table", "AnimationPlayer.Modify | properties must be a table")
 	
@@ -470,7 +497,8 @@ function m:Modify(animation, properties)
 	table.clear(propertiesClone)
 end
 
-function m:Freeze(animation, position, isPercentage)
+-- Freezes the track, optionally at a time or percentage position.
+function m:Freeze(animation: AnimationTrack, position: number?, isPercentage: boolean?): ()
 	assert(typeof(animation) == "Instance" and animation:IsA("AnimationTrack"), "AnimationPlayer.Freeze | animation must be an AnimationTrack")
 	
 	self:Modify(animation, {

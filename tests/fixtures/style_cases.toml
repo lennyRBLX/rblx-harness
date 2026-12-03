@@ -1297,3 +1297,278 @@ end
 
 return m
 '''
+
+[[case]]
+id = "WRIT36"
+name = "obsolete_events_divider"
+pass = """
+-- This comment describes why the listener runs.
+listen()
+"""
+fail = """
+-- events
+listen()
+"""
+
+[[case]]
+id = "WRIT59"
+name = "remote_payload_before_guard"
+pass = '''
+const t = require(script.Parent.t)
+
+const check = t.interface({ Name = t.string })
+
+remote.OnServerEvent:Connect(function(player, payload: unknown)
+	if not check(payload) then return end
+
+	apply(player, payload.Name)
+end)
+'''
+fail = '''
+const t = require(script.Parent.t)
+
+const check = t.interface({ Name = t.string })
+
+remote.OnServerEvent:Connect(function(player, payload: unknown)
+	apply(player, payload.Name)
+
+	if not check(payload) then return end
+end)
+'''
+
+[[case]]
+id = "WRIT59"
+name = "remote_payload_callback_scope"
+pass = '''
+const t = require(script.Parent.t)
+
+-- privates
+
+local function handle(player: Player, payload: unknown): ()
+	if t.string(payload) then
+		apply(player, payload)
+	end
+end
+
+remote.OnServerInvoke = handle
+'''
+fail = '''
+const t = require(script.Parent.t)
+
+-- privates
+
+local function handle(player: Player, payload: unknown): ()
+	if t.string(payload) then
+		log(player)
+	end
+	apply(player, payload)
+end
+
+remote.OnServerInvoke = handle
+'''
+
+[[case]]
+id = "WRIT59"
+name = "remote_payload_ignored_validator_result"
+pass = '''
+const t = require(script.Parent.t)
+
+remote.OnClientEvent:Connect(function(payload: unknown)
+	assert(t.string(payload), "Expected a string")
+	apply(payload)
+end)
+'''
+fail = '''
+const t = require(script.Parent.t)
+
+remote.OnClientEvent:Connect(function(payload: unknown)
+	t.string(payload)
+	apply(payload)
+end)
+'''
+
+[[case]]
+id = "WRIT60"
+name = "jest_implicit_globals"
+path = "tests/TestPlace/server/Subject.spec.luau"
+pass = '''
+const JestGlobals = require(script.Parent.JestGlobals)
+
+const expect = JestGlobals.expect
+
+expect(actual).toBe(expected)
+'''
+fail = '''
+expect(actual).toBe(expected)
+'''
+
+[[case]]
+id = "WRIT61"
+name = "jest_not_member"
+path = "tests/TestPlace/server/Subject.spec.luau"
+pass = '''
+const JestGlobals = require(script.Parent.JestGlobals)
+
+const expect = JestGlobals.expect
+
+expect(actual).never.toBe(expected)
+'''
+fail = '''
+const JestGlobals = require(script.Parent.JestGlobals)
+
+const expect = JestGlobals.expect
+
+expect(actual).not.toBe(expected)
+'''
+
+[[case]]
+id = "WRIT61"
+name = "jest_not_index"
+path = "Subject.spec.luau"
+pass = '''
+const JestGlobals = require(script.Parent.JestGlobals)
+
+const expect = JestGlobals.expect
+
+expect(actual).never.toBe(expected)
+'''
+fail = '''
+const JestGlobals = require(script.Parent.JestGlobals)
+
+const expect = JestGlobals.expect
+
+expect(actual)["not"].toBe(expected)
+'''
+
+[[case]]
+id = "WRIT62"
+name = "jest_real_wait"
+path = "Subject.spec.luau"
+pass = '''
+const JestGlobals = require(script.Parent.JestGlobals)
+
+const jest = JestGlobals.jest
+
+jest.useFakeTimers()
+jest.advanceTimersByTime(duration)
+'''
+fail = '''
+task.wait(duration)
+'''
+
+[[case]]
+id = "WRIT63"
+name = "jest_mock_subject"
+path = "Subject.spec.luau"
+pass = '''
+const JestGlobals = require(script.Parent.JestGlobals)
+
+const jest = JestGlobals.jest
+
+jest.mock(script.Parent.Transport, factory)
+'''
+fail = '''
+const JestGlobals = require(script.Parent.JestGlobals)
+
+const jest = JestGlobals.jest
+
+jest.mock(script.Parent.Subject, factory)
+'''
+
+[[case]]
+id = "WRIT63"
+name = "jest_spy_subject"
+path = "Subject.spec.luau"
+pass = '''
+const JestGlobals = require(script.Parent.JestGlobals)
+const Transport = require(script.Parent.Transport)
+
+const jest = JestGlobals.jest
+
+jest.spyOn(Transport, "Call")
+'''
+fail = '''
+const JestGlobals = require(script.Parent.JestGlobals)
+const Subject = require(script.Parent.Subject)
+
+const jest = JestGlobals.jest
+
+jest.spyOn(Subject, "Call")
+'''
+
+[[case]]
+id = "WRIT59"
+name = "remote_payload_event_adapter"
+pass = '''
+const Event = require(script.Parent.Event)
+const t = require(script.Parent.t)
+
+const check = t.strict(t.interface({ Name = t.string }))
+
+Event(function(player, payload: unknown)
+	check(payload)
+	apply(player, payload.Name)
+end)
+'''
+fail = '''
+const Event = require(script.Parent.Event)
+const t = require(script.Parent.t)
+
+Event(function(player, payload: unknown)
+	if t.interface(payload) then
+		apply(player, payload.Name)
+	end
+end)
+'''
+
+[[case]]
+id = "WRIT59"
+name = "remote_payload_reassigned"
+pass = '''
+const t = require(script.Parent.t)
+
+remote.OnClientEvent:Once(function(payload: unknown)
+	payload = replacement
+	if not t.string(payload) then return end
+
+	apply(payload)
+end)
+'''
+fail = '''
+const t = require(script.Parent.t)
+
+remote.OnClientEvent:Once(function(payload: unknown)
+	if not t.string(payload) then return end
+
+	payload = replacement
+	apply(payload)
+end)
+'''
+
+[[case]]
+id = "WRIT59"
+name = "remote_payload_elseif"
+pass = '''
+const t = require(script.Parent.t)
+
+remote.OnClientEvent:Connect(function(payload: unknown)
+	if not t.string(payload) then
+		reject()
+	elseif enabled() then
+		apply(payload)
+	else
+		log(payload)
+	end
+end)
+'''
+fail = '''
+const t = require(script.Parent.t)
+
+remote.OnClientEvent:Connect(function(payload: unknown)
+	if t.string(payload) then
+		apply(payload)
+	elseif enabled() then
+		log(payload)
+	end
+end)
+'''

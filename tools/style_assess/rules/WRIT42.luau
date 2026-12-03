@@ -8,13 +8,13 @@ local function lint(ast, sourcepath)
 		visitExprCall = function(call)
 			if not call.openParens then
 				table.insert(out, lib.violation(name, call.location, "string or table call syntax",
-					"put the argument in parentheses", sourcepath))
+					"put the argument in parentheses", sourcepath, "statements-and-calls"))
 			end
 		end,
 		visitStatFunction = function(stat)
 			if stat.name.tag == "global" then
 				table.insert(out, lib.violation(name, stat.name.location, "global function declaration",
-					"keep non-member functions local", sourcepath))
+					"keep non-member functions local", sourcepath, "function-use-and-calls"))
 			end
 		end,
 	})

@@ -1,3 +1,4 @@
+-- Client reader for player-private replicated values.
 local NAME = "Replicated"
 
 local HttpService = game:GetService("HttpService")
@@ -13,7 +14,8 @@ local Player = Players.LocalPlayer
 -- against the persistent PlayerGui on each call instead.
 local PlayerGui = Player:WaitForChild("PlayerGui")
 
-return function(name: string, get: boolean?, find: boolean?)
+-- Returns the named value object, or its decoded value when get is set.
+return function(name: string, get: boolean?, find: boolean?): any
 	local Replicated
 	if find then
 		Replicated = PlayerGui:FindFirstChild(NAME)

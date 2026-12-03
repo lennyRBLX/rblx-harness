@@ -111,6 +111,7 @@ const Warned: { [string]: boolean } = {}
 const m = {}
 
 -- functions
+-- Returns the location for an airport code, if known.
 function m:Get(code: string): Location?
 	return Airports[string.upper(code)]
 end

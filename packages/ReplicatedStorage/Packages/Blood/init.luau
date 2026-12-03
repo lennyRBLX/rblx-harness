@@ -1,6 +1,8 @@
 --!optimize 2
 --!strict
 
+-- Simulated blood droplets with floor splatters and splash sounds.
+
 -- 05/13/26
 -- @t003z
 
@@ -193,13 +195,7 @@ Module._splatCount = 0
 Module._lastUpdate = time()
 Module._sweepNext = 0
 
---[[
-	Creates a new blood drop.
-	-----------------------------------------------
-	<strong># Position: </strong> <em>The origin of the blood.</em>
-	<strong># Direction: </strong> <em>The direction of the blood.</em>
-	<strong># Force: </strong> <em>The speed of the blood.</em>
-]]
+-- Spawns a blood drop at Position flying along Direction at speed Force.
 function Module.new(Position: Vector3, Direction: Vector3, Force: number, Options: BloodOptions?): ()
 
 	if #Module._activeParticles >= MAX_ACTIVE_PARTICLES then
@@ -229,9 +225,7 @@ function Module.new(Position: Vector3, Direction: Vector3, Force: number, Option
 	})
 end
 
---[[
-	Destroys all the blood.
-]]
+-- Expires every active droplet and splatter.
 function Module.Clean(): ()
 	for _, data in Module._activeParticles do
 		data.Lifetime = 0
@@ -241,12 +235,10 @@ function Module.Clean(): ()
 	end
 end
 
---[[
-	Replaces the droplet raycast ignore list. Live — affects every droplet from the next frame on.
-	rayParams.ExcludeInstances is captured once at load, so the array must be reassigned on the
-	RaycastParams (mutating Settings.IgnoreInstances in place does nothing). Pass {} to clear.
-]]
+-- Replaces the droplet raycast ignore list from the next frame on; pass {} to clear it.
 function Module.SetIgnore(Instances: { Instance }): ()
+	-- rayParams.ExcludeInstances is captured once at load, so the array must be reassigned on the
+	-- RaycastParams (mutating Settings.IgnoreInstances in place does nothing).
 	Settings.IgnoreInstances = Instances
 	rayParams.ExcludeInstances = Instances
 end

@@ -1,3 +1,4 @@
+-- Abbreviated number text such as 1.5k, and its parsing.
 local ACRONYMS = {
 	"K","M","B","T","Qa","Qi","Sx","Sp","Oc","No",
 	"Dd","Ud","Dd","Td","Qad","Qid","Sxd","Spd","Ocd","Nod",
@@ -7,7 +8,8 @@ local ACRONYMS = {
 local POWERS, MULTIPLIERS = table.create(#ACRONYMS), {}
 local Initialized = false
 
-return function(value, asAbbreviation)
+-- Abbreviates a number, or parses an abbreviation back to a number when asAbbreviation is set.
+return function(value: number | string, asAbbreviation: boolean?): (number | string)?
 	if not Initialized then
 		Initialized = true
 		

@@ -1,3 +1,5 @@
+-- Tuning values and the workspace container for blood effects.
+
 -- Container
 local container = Instance.new("Folder")
 container.Name = "Blood"

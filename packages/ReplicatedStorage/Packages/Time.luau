@@ -16,60 +16,73 @@ local TIME_UNIT_COMPACT_SUFFIXES = {
 	["Second"] = "s", ["Seconds"] = "s"
 }
 
+type TimeUnit = { Type: string, Value: number?, Occupies: number, Overwrite: boolean? }
+
 local m = {}
 
 -- functions
-function m:GetSecondsBetween(a, b)
+-- Returns the difference between two timestamps divided by 60.
+function m:GetSecondsBetween(a: number, b: number): number
 	assert(typeof(a) == "number" and typeof(b) == "number", "Time.GetSecondsBetween | a and b must be a number")
 	return (a - b) / 60
 end
 
-function m:GetMinutesBetween(a, b)
+-- Returns the minutes between two timestamps in seconds.
+function m:GetMinutesBetween(a: number, b: number): number
 	assert(typeof(a) == "number" and typeof(b) == "number", "Time.GetMinutesBetween | a and b must be a number")
 	return (a - b) / 60
 end
 
-function m:GetHoursBetween(a, b)
+-- Returns the hours between two timestamps in seconds.
+function m:GetHoursBetween(a: number, b: number): number
 	assert(typeof(a) == "number" and typeof(b) == "number", "Time.GetHoursBetween | a and b must be a number")
 	return self:GetMinutesBetween(a, b) / 60
 end
 
-function m:GetDaysBetween(a, b)
+-- Returns the days between two timestamps in seconds.
+function m:GetDaysBetween(a: number, b: number): number
 	assert(typeof(a) == "number" and typeof(b) == "number", "Time.GetDaysBetween | a and b must be a number")
 	return self:GetHoursBetween(a, b) / 24
 end
 
-function m:MinutesToSeconds(amount)
+-- Converts minutes to seconds.
+function m:MinutesToSeconds(amount: number): number
 	assert(typeof(amount) == "number", "Time.MinutesToSeconds | amount must be a number")
 	return amount * 60
 end
 
-function m:HoursToSeconds(amount)
+-- Converts hours to seconds.
+function m:HoursToSeconds(amount: number): number
 	assert(typeof(amount) == "number", "Time.HoursToSeconds | amount must be a number")
 	return self:MinutesToSeconds(amount * 60)
 end
 
-function m:DaysToSeconds(amount)
+-- Converts days to seconds.
+function m:DaysToSeconds(amount: number): number
 	assert(typeof(amount) == "number", "Time.DaysToSeconds | amount must be a number")
 	return self:HoursToSeconds(amount * 24)
 end
 
-function m:SecondsToMinutes(amount)
+-- Converts seconds to minutes.
+function m:SecondsToMinutes(amount: number): number
 	assert(typeof(amount) == "number", "Time.SecondsToMinutes | amount must be a number")
 	return amount / 60
 end
 
-function m:SecondsToHours(amount)
+-- Converts seconds to hours.
+function m:SecondsToHours(amount: number): number
 	assert(typeof(amount) == "number", "Time.SecondsToHours | amount must be a number")
 	return self:SecondsToMinutes(amount / 60)
 end
 
-function m:SecondsToDays(amount)
+-- Converts seconds to days.
+function m:SecondsToDays(amount: number): number
 	assert(typeof(amount) == "number", "Time.SecondsToDays | amount must be a number")
 	return self:SecondsToHours(amount / 24)
 end
 
-function m:SecondsToTable(seconds)
+-- Splits seconds into time units from eons down to seconds.
+function m:SecondsToTable(seconds: number): { TimeUnit }
 	local minutes = math.floor(seconds / 60)
 	local remainingSeconds = seconds % 60
 
@@ -120,7 +133,8 @@ function m:SecondsToTable(seconds)
 	return result
 end
 
-function m:SecondsToPrettyText(seconds, includeAfter: boolean?)
+-- Formats seconds as words, such as "1 Hour and 5 Seconds".
+function m:SecondsToPrettyText(seconds: number, includeAfter: boolean?): string
 	local units = self:SecondsToTable(seconds)
 	local result, count, skipping = "", 0, true
 
@@ -147,7 +161,8 @@ function m:SecondsToPrettyText(seconds, includeAfter: boolean?)
 	return (count ~= 1 and result) or result:gsub(" and ", ""):gsub(", $", "")
 end
 
-function m:SecondsToCompactText(seconds, maxUnits, includeAfter: boolean?)
+-- Formats seconds as short units, such as "1h 5s", up to maxUnits units.
+function m:SecondsToCompactText(seconds: number, maxUnits: number?, includeAfter: boolean?): string
 	local units = self:SecondsToTable(seconds)
 	local result = {}
 
@@ -179,7 +194,8 @@ function m:SecondsToCompactText(seconds, maxUnits, includeAfter: boolean?)
 	return #result > 0 and table.concat(result, " ") or "0s"
 end
 
-function m:SecondsToColonText(seconds, minUnits)
+-- Formats seconds as colon-separated text, such as "1:05", showing at least minUnits units.
+function m:SecondsToColonText(seconds: number, minUnits: number?): string
 	minUnits = minUnits or 1
 	
 	local units = self:SecondsToTable(seconds)

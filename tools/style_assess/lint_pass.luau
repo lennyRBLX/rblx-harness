@@ -5,6 +5,7 @@ local luau = require("@std/luau")
 local path = require("@std/path")
 local syntax = require("@std/syntax")
 local lib = require("./stylelib")
+local specNegation = require("./rules/WRIT61")
 
 local args = { ... }
 local directory = path.dirname(path.parse(args[1]))
@@ -37,16 +38,26 @@ end
 
 local function lint(file)
 	local text = fs.readFileToString(file)
+	local sourcepath = path.parse(file)
 	local ok, parsed = pcall(syntax.parse, text)
 	if not ok then
-		local line, column = tostring(parsed):match("%((%d+), (%d+)%)")
-		local message = tostring(parsed):match(":%s*\n[^\n]*:%s*([^\n]+)") or "invalid Luau syntax"
-		return { diagnostic("parse", message:gsub("|", "/"), lib.at((tonumber(line) or 0) + 1, (tonumber(column) or 0) + 1)) }
+		local message = tostring(parsed)
+		local findings, other = specNegation.parseFailures(message, text, sourcepath)
+		local diagnostics = {}
+		for _, finding in findings do
+			table.insert(diagnostics, diagnostic(finding.lintname, finding.message, finding.location))
+		end
+		if other then
+			local line, column = message:match("%((%d+), (%d+)%)")
+			local reason = message:match(":%s*\n[^\n]*:%s*([^\n]+)") or "invalid Luau syntax"
+			table.insert(diagnostics, diagnostic("parse", reason:gsub("|", "/"),
+				lib.at((tonumber(line) or 0) + 1, (tonumber(column) or 0) + 1)))
+		end
+		return diagnostics
 	end
 
 	local root = parsed.root
 	lib.remember(root, lib.source(text, root, parsed.eof))
-	local sourcepath = path.parse(file)
 	local findings = {}
 	for _, rule in rules do
 		local settings = (config.ruleconfigs or {})[rule.name] or {}

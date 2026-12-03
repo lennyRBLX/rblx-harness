@@ -16,9 +16,8 @@ The command installs skills and agents for both hosts. Codex uses `.agents/skill
 `.codex/agents`, and `AGENTS.md`. Claude Code uses `.claude/skills`,
 `.claude/agents`, and `CLAUDE.md`, which imports `AGENTS.md`.
 
-Both setup modes install pinned Lute 1.0.0, Argon 2.0.29, Luau LSP 1.70.1 and
-the Roblox LibMP 1.1 dump reader in `tools/bin`. Setup verifies each downloaded
-archive's SHA-256. MicroProfiler HTML and binary analysis uses Node.js on `PATH`.
+Both setup modes install pinned Lute 1.0.0, Argon 2.0.29 and Luau LSP 1.70.1
+in `tools/bin`. Setup verifies each downloaded archive's SHA-256.
 Automatic binaries are available for macOS arm64, Linux arm64/x86_64, and
 Windows x86_64. Other targets use matching tools already on `PATH`.
 
@@ -34,6 +33,9 @@ harness setup --project . --from-state
 
 Setup refreshes the shared rules in `AGENTS.md` and creates a project `TOOLS.md`
 if missing. Claude Code imports the same rules.
+
+The `packages` asset installs MicroProfiler at `ReplicatedStorage.Packages.MicroProfiler`.
+See the [profile tools](TOOLS.md#profile) for capture and analysis.
 
 ## Build cleanup
 

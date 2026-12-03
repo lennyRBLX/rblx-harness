@@ -1,4 +1,5 @@
 --!strict
+-- Bit-packed wire encoding for destruction maps, state captures and poses.
 type Capture = { MapId: number, Epoch: number, CaptureId: number, Seq: number }
 
 type BakedData<M, P, G, L, R> = {
@@ -204,6 +205,7 @@ local function finite(value: number)
 	end
 end
 
+-- Returns a cursor over the buffer starting at the given bit offset.
 local function cursor(b: buffer, bit: number?): Cursor
 	local limit = buffer.len(b) * 8
 	local offset = bit or 0
@@ -229,7 +231,8 @@ local function checkWidth(c: Cursor, width: number)
 	end
 end
 
-local function put(w: Cursor, width: number, value: number)
+-- Writes an unsigned value in the given bit width, growing the buffer when allowed.
+local function put(w: Cursor, width: number, value: number): ()
 	checkWidth(w, width)
 	integer(value, 0, 2 ^ width - 1)
 	local nextBit = w.Bit + width
@@ -245,6 +248,7 @@ local function put(w: Cursor, width: number, value: number)
 	w.Bit = nextBit
 end
 
+-- Reads an unsigned value of the given bit width.
 local function get(r: Cursor, width: number): number
 	checkWidth(r, width)
 	local value = if width == 0 then 0 else buffer.readbits(r.Data, r.Bit, width)
@@ -252,7 +256,8 @@ local function get(r: Cursor, width: number): number
 	return value
 end
 
-local function finish(r: Cursor)
+-- Fails unless only zero padding remains before the end of the buffer.
+local function finish(r: Cursor): ()
 	local padding = (8 - r.Bit % 8) % 8
 	if r.Bit + padding ~= r.Limit or get(r, padding) ~= 0 then
 		failCursor(r, "trailing bytes or nonzero padding")
@@ -271,12 +276,14 @@ m.ReadBits = get
 m.WriteBits = put
 m.Finish = finish
 
-function m.WriteRange(w: Cursor, minimum: number, maximum: number, value: number)
+-- Writes an integer in an inclusive range using the fewest bits for that range.
+function m.WriteRange(w: Cursor, minimum: number, maximum: number, value: number): ()
 	local width = rangeWidth(minimum, maximum)
 	integer(value, minimum, maximum)
 	put(w, width, value - minimum)
 end
 
+-- Reads an integer written by WriteRange with the same range.
 function m.ReadRange(r: Cursor, minimum: number, maximum: number): number
 	local value = minimum + get(r, rangeWidth(minimum, maximum))
 	if value > maximum then
@@ -285,6 +292,7 @@ function m.ReadRange(r: Cursor, minimum: number, maximum: number): number
 	return value
 end
 
+-- Returns whether a 16-bit sequence is newer than the previous one, with wraparound.
 function m.IsNewer(seq: number, previous: number): boolean
 	integer(seq, 0, 65535)
 	integer(previous, 0, 65535)
@@ -292,6 +300,7 @@ function m.IsNewer(seq: number, previous: number): boolean
 	return distance > 0 and distance < 32768
 end
 
+-- Quantizes health against its start value to 0-255, keeping any nonzero health above 0.
 function m.QuantizeHealth(health: number, start: number): number
 	finite(start)
 	if not (start > 0 and health >= 0 and health <= start) then
@@ -300,6 +309,7 @@ function m.QuantizeHealth(health: number, start: number): number
 	return if health == 0 then 0 else math.max(1, math.ceil((health / start) * 255))
 end
 
+-- Quantizes seconds to a wrapping 24-bit millisecond count.
 function m.QuantizeTime(seconds: number): number
 	finite(seconds)
 	return math.floor((seconds % 16777.216) * 1000 + 0.5) % 16777216
@@ -329,7 +339,8 @@ local function component(value: number): number
 	return math.round(math.clamp((value * ROOT_TWO + 1) * 0.5, 0, 1) * 1023)
 end
 
-function m.QuantizePose(bounds: Bounds, position: Vector3, rotation: CFrame, out: Pose)
+-- Quantizes the position within the bounds and the rotation into out.
+function m.QuantizePose(bounds: Bounds, position: Vector3, rotation: CFrame, out: Pose): ()
 	local x = quantizeAxis(position.X, bounds.Min.X, bounds.Max.X)
 	local y = quantizeAxis(position.Y, bounds.Min.Y, bounds.Max.Y)
 	local z = quantizeAxis(position.Z, bounds.Min.Z, bounds.Max.Z)
@@ -379,12 +390,14 @@ local function checkPose(p: Pose)
 	rotationTail(p.A, p.B, p.C)
 end
 
+-- Returns the world coordinates of a quantized pose's position.
 function m.DequantizePosition(bounds: Bounds, p: Pose): (number, number, number)
 	return dequantizeAxis(p.X, bounds.Min.X, bounds.Max.X),
 		dequantizeAxis(p.Y, bounds.Min.Y, bounds.Max.Y),
 		dequantizeAxis(p.Z, bounds.Min.Z, bounds.Max.Z)
 end
 
+-- Returns the world position and rotation of a quantized pose.
 function m.DequantizePose(bounds: Bounds, p: Pose): (Vector3, CFrame)
 	integer(p.Index, 0, 3)
 	local pos = Vector3.new(m.DequantizePosition(bounds, p))
@@ -505,6 +518,7 @@ local function messageWriter(kind: number, mapId: number, epoch: number): Cursor
 	return w
 end
 
+-- Encodes a client message.
 function m.EncodeClient(message: ClientMessage): buffer
 	local kind = message.Kind
 	integer(kind, m.Kind.Hello, m.Kind.NeedFull)
@@ -559,10 +573,12 @@ local function readClient(b: buffer, context: MapContext?): ClientMessage
 	return result
 end
 
+-- Decodes a client message, checked against the map context when given; returns ok and the result.
 function m.DecodeClient(b: buffer, context: MapContext?): (boolean, ClientMessage | string)
 	return pcall(readClient, b, context)
 end
 
+-- Encodes a map-added announcement.
 function m.EncodeMapAdded(mapId: number, epoch: number, hash: number, pieceCount: number): buffer
 	integer(pieceCount, 0, 6000)
 	local w = messageWriter(m.Kind.MapAdded, mapId, epoch)
@@ -571,6 +587,7 @@ function m.EncodeMapAdded(mapId: number, epoch: number, hash: number, pieceCount
 	return w.Data
 end
 
+-- Encodes a map-removed announcement.
 function m.EncodeMapRemoved(mapId: number, epoch: number): buffer
 	return messageWriter(m.Kind.MapRemoved, mapId, epoch).Data
 end
@@ -587,6 +604,7 @@ local function readAnnouncement(b: buffer): MapAnnouncement
 	return { Kind = kind, MapId = mapId, Epoch = epoch, Hash = hash, PieceCount = pieceCount }
 end
 
+-- Decodes a map-added or map-removed announcement; returns ok and the result.
 function m.DecodeAnnouncement(b: buffer): (boolean, MapAnnouncement | string)
 	return pcall(readAnnouncement, b)
 end
@@ -617,6 +635,7 @@ local function blobCRC(b: buffer, offset: number, slice: (() -> ())?): number
 	return bit32.bnot(crc)
 end
 
+-- Returns the CRC-32 of the buffer, excluding a shared blob's stored identity.
 function m.Hash(b: buffer): number
 	-- The stored identity is excluded from its own checksum.
 	if buffer.len(b) >= 72 and buffer.readu8(b, 0) == SHARED_BLOB and buffer.readu8(b, 1) == m.Version then
@@ -1062,6 +1081,7 @@ local function blobKind(s: BlobStream, kind: number)
 	blobUInt(s, m.Version, 1, m.Version, m.Version)
 end
 
+-- Encodes map data into its shared and server blobs.
 function m.EncodeMap(data: MapData): (buffer, buffer)
 	const shared, server = blobWriter(), blobWriter()
 	blobKind(shared, SHARED_BLOB)
@@ -1105,10 +1125,12 @@ local function blobDecode(shared: buffer, server: buffer?, slice: (() -> ())?): 
 	return data
 end
 
+-- Decodes the shared map blob; returns ok and the result.
 function m.DecodeShared(shared: buffer, slice: (() -> ())?): (boolean, SharedData | string)
 	return pcall(blobDecode, shared, nil, slice)
 end
 
+-- Decodes the shared and server blobs into map data; returns ok and the result.
 function m.DecodeMap(shared: buffer, server: buffer): (boolean, MapData | string)
 	if typeof(server) ~= "buffer" then
 		return false, "missing server map blob"
@@ -1253,6 +1275,7 @@ local function membership(alive: { boolean }, groups: { number }, owned: { [numb
 	end
 end
 
+-- Encodes a full capture as chunk datagrams of at most chunkBytes each.
 function m.EncodeFull(full: Full, chunkBytes: number): { buffer }
 	integer(chunkBytes, CHUNK_HEADER + 1, m.MaxFullChunkBytes)
 	local pieces = checked(#full.PieceAlive, 0, 6000)
@@ -1350,6 +1373,7 @@ local function readChunk(b: buffer): FullChunk
 	return { MapId = mapId, Epoch = epoch, CaptureId = capture, Seq = seq, Index = index, Count = count, Total = total }
 end
 
+-- Decodes one full-capture chunk header; returns ok and the result.
 function m.DecodeFullChunk(b: buffer): (boolean, FullChunk | string)
 	return pcall(readChunk, b)
 end
@@ -1446,6 +1470,7 @@ local function readFull(b: buffer, pieces: number, links: number): FullState
 	}
 end
 
+-- Decodes a joined full-capture payload; returns ok and the result.
 function m.DecodeFull(joined: buffer, pieceCount: number, linkCount: number): (boolean, FullState | string)
 	return pcall(readFull, joined, pieceCount, linkCount)
 end
@@ -1492,6 +1517,7 @@ local function assembleFull(chunks: { buffer }, pieces: number, links: number): 
 	return full
 end
 
+-- Validates, orders and decodes the chunks of one full capture; returns ok and the result.
 function m.AssembleFull(chunks: { buffer }, pieceCount: number, linkCount: number): (boolean, Full | string)
 	return pcall(assembleFull, chunks, pieceCount, linkCount)
 end
@@ -1652,10 +1678,12 @@ local function readDelta(b: buffer, pieces: number, links: number): Delta
 	return { MapId = mapId, Epoch = epoch, Seq = seq, Time = time, Ops = ops, Lists = lists, Poses = poses, Swinging = swinging }
 end
 
+-- Decodes a delta datagram; returns ok and the result.
 function m.DecodeDelta(b: buffer, pieceCount: number, linkCount: number): (boolean, Delta | string)
 	return pcall(readDelta, b, pieceCount, linkCount)
 end
 
+-- Writes the pose packet header at the start of the target buffer.
 function m.EncodePoseHeader(
 	target: buffer,
 	mapId: number,
@@ -1664,7 +1692,7 @@ function m.EncodePoseHeader(
 	poseSeq: number,
 	time: number,
 	blocks: number
-)
+): ()
 	local w = cursor(target)
 	stateHeader(w, m.Kind.Pose, mapId, epoch)
 	put(w, 16, relSeq)
@@ -1738,6 +1766,7 @@ local function readPosePacket(b: buffer): PosePacket
 	}
 end
 
+-- Decodes a pose packet; returns ok and the result.
 function m.DecodePose(b: buffer): (boolean, PosePacket | string)
 	return pcall(readPosePacket, b)
 end

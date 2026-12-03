@@ -10,7 +10,8 @@ Gui:
 local m = {}
 
 -- functions
-function m:Start()
+-- Requires each child GUI module and starts it in its own thread.
+function m:Start(): ()
 	for _, module in script:GetChildren() do
 		if not module:IsA("ModuleScript") then
 			continue

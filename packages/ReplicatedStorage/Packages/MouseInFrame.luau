@@ -1,3 +1,4 @@
+-- Hit test of GUI objects under the mouse.
 local MAX_CACHE = 100
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -11,7 +12,8 @@ local Input = require(ReplicatedStorage.Packages.Input)
 local PlayerGui = Player:WaitForChild("PlayerGui")
 local Initialized, Cache = false, table.create(MAX_CACHE)
 
-return function(frame, getCache: boolean?)
+-- Returns whether the frame is under the mouse, or the cached GUI objects when getCache is set.
+return function(frame: GuiObject?, getCache: boolean?): boolean | { GuiObject }
 	if not Initialized then
 		Initialized = true
 		task.defer(function()

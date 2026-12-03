@@ -800,28 +800,36 @@ const function getParts(
 end
 
 const Collisions: API = {
+	-- Applies the configuration over the current one.
 	Configure = function(config: Config): ()
 		configuration = resolveConfig(config, configuration)
 	end,
+	-- Registers the part as Static or Dynamic.
 	Register = function(part: Part, motion: Motion): ()
 		register(registry, part, motion)
 	end,
+	-- Removes the part from the registry.
 	Unregister = function(part: Part): ()
 		validatePartInstance(part)
 		unregister(registry, part)
 	end,
+	-- Moves a registered part between Static and Dynamic.
 	SetMotion = function(part: Part, motion: Motion): ()
 		setMotion(registry, part, motion)
 	end,
+	-- Updates the retained snapshot of a static part after it changes.
 	Refresh = function(part: Part): ()
 		refresh(registry, part)
 	end,
+	-- Returns the registered static parts overlapping the box.
 	StaticGetPartsIn = function(cframe: CFrame, size: Vector3, overlapParams: OverlapParams?): {Part}
 		return getParts(registry, configuration, "Static", cframe, size, overlapParams)
 	end,
+	-- Returns the registered dynamic parts overlapping the box.
 	DynamicGetPartsIn = function(cframe: CFrame, size: Vector3, overlapParams: OverlapParams?): {Part}
 		return getParts(registry, configuration, "Dynamic", cframe, size, overlapParams)
 	end,
+	-- Releases every registration and connection, keeping the configuration.
 	Clear = function(): ()
 		clear(registry)
 	end,

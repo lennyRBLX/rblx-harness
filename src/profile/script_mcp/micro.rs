@@ -1,5 +1,5 @@
 use super::{clip, render_flamegraph, FlameBar};
-use crate::profile::frame_mcp::{captured, interval, load};
+use crate::profile::frame_mcp::{captured, interval, load_viewer};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::Path};
@@ -146,18 +146,10 @@ fn event_table<'a>(frame: &'a Value, key: &str) -> Result<&'a Vec<Value>> {
 }
 
 fn lane_kind(data: &Value, lane: usize) -> Result<&'static str> {
-    match data.get("ThreadGpu").and_then(|v| v.get(lane)) {
-        Some(value) if value.as_bool() == Some(true) || value.as_u64() == Some(1) => Ok("gpu"),
-        Some(value) if value.as_bool() == Some(false) || value.as_u64() == Some(0) => Ok("cpu"),
-        None if data["ThreadNames"]
-            .get(lane)
-            .and_then(Value::as_str)
-            .is_some_and(|name| name.trim().eq_ignore_ascii_case("GPU")) =>
-        {
-            Ok("gpu")
-        }
-        None => Ok("unknown"),
-        _ => anyhow::bail!("invalid ThreadGpu flag for thread {lane}"),
+    match data["ThreadGpu"][lane].as_bool() {
+        Some(true) => Ok("gpu"),
+        Some(false) => Ok("cpu"),
+        None => anyhow::bail!("invalid viewer GPU flag for thread {lane}"),
     }
 }
 
@@ -203,9 +195,16 @@ fn decode(data: &Value) -> Result<Vec<Lane>> {
     }
     for (index, frame) in captured(data)?.iter().enumerate() {
         let (start, end) = interval(frame, index)?;
+        if frame["cpu_partial"] == true || frame["incomplete"] == true || frame["paused"] == true {
+            for lane in &mut lanes {
+                lane.flush(&mut paths_left)?;
+            }
+            last_end = None;
+            continue;
+        }
         let id = frame_id(frame, "frame_id")?;
         let absolute = frame_id(frame, "absolute_frame_id")?;
-        // LibMP can stitch discontinuous absolute frames into a continuous clock.
+        // A continuous timeline alone doesn't establish adjacent frames.
         if last_end.is_some_and(|last: f64| {
             (start - last).abs() > 0.000_001
                 || !consecutive(last_frame, id)
@@ -307,7 +306,7 @@ pub(crate) fn microprofiler_flamegraph(
     path: &str,
     thread: Option<usize>,
 ) -> Result<(Value, Vec<u8>)> {
-    let data = load(root, path, "frames")?;
+    let data = load_viewer(root, path)?;
     let lanes = decode(&data)?;
     let mut ranked = Vec::new();
     for (i, lane) in lanes.iter().enumerate() {
@@ -328,7 +327,7 @@ pub(crate) fn microprofiler_flamegraph(
         None => {
             ranked
                 .first()
-                .context("capture contains no CPU or unclassified threads")?
+                .context("capture contains no observed CPU threads")?
                 .0
         }
     };
@@ -394,7 +393,11 @@ pub(crate) fn microprofiler_flamegraph(
         "covered_ms":lane.covered_ms,"completed_scope_count":lane.calls,"partial_scopes":lane.partial(),
         "top_scopes":ranked_paths(lane,&timers),"omitted_scope_paths":lane.nodes.len().saturating_sub(MAX_ROWS),
         "threads":threads,"omitted_thread_summaries":ranked.len().saturating_sub(MAX_ROWS),
-        "excluded_gpu_threads":lanes.len()-ranked.len(),"image":image});
+        "excluded_gpu_threads":lanes.len()-ranked.len(),
+        "excluded_frames":captured(&data)?.iter().filter(|frame|
+            frame["cpu_partial"] == true || frame["incomplete"] == true || frame["paused"] == true
+        ).count(),
+        "image":image});
     Ok((meta, png))
 }
 
@@ -427,14 +430,14 @@ mod tests {
         assert_eq!(parent["self_ms"], 10.);
         assert_eq!(
             nodes[1]["path"],
-            json!([{"timer_id":10,"name":"Update"},{"timer_id":12,"name":"Write"}])
+            json!([{"timer_id":0,"name":"Update"},{"timer_id":2,"name":"Write"}])
         );
         assert_eq!(nodes[1]["inclusive_ms"], 2.);
         assert_eq!(
             nodes[2]["path"],
-            json!([{"timer_id":10,"name":"Update"},{"timer_id":11,"name":"Read"}])
+            json!([{"timer_id":0,"name":"Update"},{"timer_id":1,"name":"Read"}])
         );
-        assert_eq!(nodes[3]["path"], json!([{"timer_id":11,"name":"Read"}]));
+        assert_eq!(nodes[3]["path"], json!([{"timer_id":1,"name":"Read"}]));
         assert_eq!(meta["image"]["drawn_nodes"], 5);
         let mut reader = png::Decoder::new(Cursor::new(&png)).read_info().unwrap();
         let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
@@ -450,7 +453,9 @@ mod tests {
 
     #[test]
     fn stitched_frames_omit_the_unobserved_scope_interval() {
-        let mut data: Value = serde_json::from_str(FIXTURE).unwrap();
+        let mut data =
+            crate::profile::frame_mcp::normalize_viewer(serde_json::from_str(FIXTURE).unwrap())
+                .unwrap();
         data["Frames"][0]["frame_id"] = json!(1);
         data["Frames"][1]["frame_id"] = json!(2);
         data["Frames"][0]["absolute_frame_id"] = json!(500);
@@ -468,17 +473,19 @@ mod tests {
     }
 
     #[test]
-    fn gap_and_clobber_cannot_manufacture_scope_time() {
-        let mut data: Value = serde_json::from_str(FIXTURE).unwrap();
+    fn gaps_and_partial_frames_cannot_manufacture_scope_time() {
+        let mut data =
+            crate::profile::frame_mcp::normalize_viewer(serde_json::from_str(FIXTURE).unwrap())
+                .unwrap();
         data["Frames"][1]["framestart"] = json!(10.5);
         let lane = &decode(&data).unwrap()[0];
         assert_eq!(lane.covered_ms, 7.);
         assert_eq!(lane.incomplete_entries, 2);
         assert_eq!(lane.unmatched_exits, 2);
-        data.as_object_mut().unwrap().remove("ThreadGpu");
-        assert_eq!(lane_kind(&data, 0).unwrap(), "unknown");
-        assert_eq!(lane_kind(&data, 2).unwrap(), "gpu");
-        data["ThreadClobbered"][0] = json!(true);
-        assert!(decode(&data).is_err());
+        data["Frames"][1]["cpu_partial"] = json!(true);
+        let lane = &decode(&data).unwrap()[0];
+        assert_eq!(lane.covered_ms, 3.);
+        assert_eq!(lane.incomplete_entries, 1);
+        assert_eq!(lane.unmatched_exits, 0);
     }
 }

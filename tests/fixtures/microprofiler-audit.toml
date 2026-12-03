@@ -1,0 +1,194 @@
+[[cases]]
+name = "all_exits"
+rules = []
+source = '''
+local MP = require(ReplicatedStorage.Packages.MicroProfiler)
+local client = MP.new()
+local ok, capture = pcall(client.CaptureAsync, client, 0.5, 30)
+pcall(client.EnableProfiler, client, false)
+client:Destroy()
+if not ok then error(capture) end
+return capture
+'''
+
+[[cases]]
+name = "protected_closure"
+rules = []
+source = '''
+local client = MicroProfiler.new()
+local alias = client
+local ok, result = pcall(function()
+    return alias:CaptureAsync(0.25, 12)
+end)
+pcall(function()
+    assert(alias:EnableProfiler(false).Accepted, "disable")
+end)
+alias:Destroy()
+return ok, result
+'''
+
+[[cases]]
+name = "required_package_by_instance"
+rules = ["OPT24"]
+source = '''
+local module = assert(Packages:FindFirstChild("MicroProfiler"), "missing package")
+local Profiler = require(module)
+local client = Profiler.new()
+'''
+
+[[cases]]
+name = "early_return"
+rules = ["OPT24"]
+source = '''
+local client = MicroProfiler.new()
+if unavailable then return end
+client:Destroy()
+'''
+
+[[cases]]
+name = "no_destroy_at_fallthrough"
+rules = ["OPT24"]
+source = '''
+local client
+client = MicroProfiler.new()
+'''
+
+[[cases]]
+name = "explicit_error"
+rules = ["OPT24"]
+source = '''
+local client = MicroProfiler.new()
+if unavailable then error("unavailable") end
+client:Destroy()
+'''
+
+[[cases]]
+name = "partial_disable"
+rules = ["OPT26"]
+source = '''
+local client = MicroProfiler.new()
+pcall(client.CaptureAsync, client, 0.5, 30)
+if success then client:EnableProfiler(false) end
+client:Destroy()
+'''
+
+[[cases]]
+name = "destroy_keeps_profiler_enabled"
+rules = ["OPT26"]
+source = '''
+local client = MicroProfiler.new()
+pcall(client.CaptureAsync, client, 0.5, 30)
+client:Destroy()
+'''
+
+[[cases]]
+name = "capture_throws_before_cleanup"
+rules = ["OPT24", "OPT26"]
+source = '''
+local client = MicroProfiler.new()
+client:CaptureAsync(0.5, 30)
+client:EnableProfiler(false)
+client:Destroy()
+'''
+
+[[cases]]
+name = "conditional_expression_cleanup"
+rules = ["OPT24"]
+source = '''
+local client = MicroProfiler.new()
+return if canClean then client:Destroy() else nil
+'''
+
+[[cases]]
+name = "shadowed_receiver"
+rules = ["OPT24"]
+source = '''
+local client = MicroProfiler.new()
+do
+    local client = Instance.new("Part")
+    client:Destroy()
+end
+'''
+
+[[cases]]
+name = "per_frame"
+rules = ["OPT25"]
+source = '''
+RunService.Heartbeat:Connect(function()
+    debug.profilebegin("Harness.heartbeat.Sum")
+    pcall(client.CaptureAsync, client, 0.5, 30)
+    debug.profileend()
+end)
+'''
+
+[[cases]]
+name = "named_render_callback"
+rules = ["OPT25"]
+source = '''
+local function capture()
+    client:CaptureAsync(0.5, 30)
+end
+RunService:BindToRenderStep("Harness", 1, capture)
+'''
+
+[[cases]]
+name = "non_yielding_callback"
+rules = ["OPT25"]
+source = '''
+local function compare(a, b)
+    client:CaptureAsync(0.5, 30)
+    return a < b
+end
+table.sort(values, compare)
+'''
+
+[[cases]]
+name = "non_yielding_metamethod"
+rules = ["OPT25"]
+source = '''
+return setmetatable({}, {
+    __index = function()
+        return client:CaptureAsync(0.5, 30)
+    end,
+})
+'''
+
+[[cases]]
+name = "parallel"
+rules = ["OPT25"]
+source = '''
+event:ConnectParallel(function()
+    client:CaptureAsync(0.5, 30)
+end)
+'''
+
+[[cases]]
+name = "synchronized"
+rules = []
+source = '''
+event:ConnectParallel(function()
+    task.synchronize()
+    client:CaptureAsync(0.5, 30)
+end)
+'''
+
+[[cases]]
+name = "scheduled_outside_frame"
+rules = []
+source = '''
+RunService.Heartbeat:Connect(function()
+    debug.profilebegin("Harness.heartbeat.Sum")
+    task.defer(function()
+        client:CaptureAsync(0.5, 30)
+    end)
+    debug.profileend()
+end)
+'''
+
+[[cases]]
+name = "unrelated_instance"
+rules = []
+source = '''
+local instance = Instance.new("Part")
+return instance
+'''

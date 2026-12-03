@@ -1,3 +1,4 @@
+-- Cached PolicyService policy info per player.
 local IS_CLIENT = game:GetService("RunService"):IsClient()
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -16,7 +17,8 @@ local m = {
 }
 
 -- functions
-function m:Get(player: Player | nil)
+-- Returns the player's policy info, fetching and caching it once; the local player on the client.
+function m:Get(player: Player | nil): { [string]: any }?
 	player = (IS_CLIENT and Player) or player
 
 	while self.__fetching[player] and player.Parent do

@@ -32,10 +32,11 @@ fn disposition(id: &str) -> u8 {
         "BC1", "BC7", "DATA1", "DATA5", "DATA8", "DATA17", "DATA21", "DATA23", "DATA29", "DATA30",
         "DATA31", "DATA32", "DATA33", "DATA35", "DATA36", "DATA37", "DEBUG2", "DEBUG11", "DES2",
         "GATE1", "GATE2", "GATE3", "GATE4", "GATE5", "GATE6", "GATE7", "OPT8", "OPT12", "OPT15",
-        "OPT20", "OPT16", "OPT17", "OUT1", "REV4", "REV10", "TYPE1", "TYPE7", "TYPE8", "TYPE9",
-        "BC5", "WRIT1", "WRIT8", "WRIT18", "WRIT19", "WRIT23", "WRIT25", "WRIT29", "WRIT30",
-        "WRIT31", "WRIT33", "WRIT34", "WRIT35", "WRIT38", "WRIT39", "WRIT41", "WRIT42", "WRIT44",
-        "WRIT45", "WRIT46", "WRIT47", "WRIT48", "WRIT49", "WRIT50", "WRIT51", "WRIT58",
+        "OPT20", "OPT16", "OPT17", "OPT24", "OPT25", "OUT1", "REV4", "REV10", "TYPE1", "TYPE7",
+        "TYPE8", "TYPE9", "BC5", "WRIT1", "WRIT8", "WRIT18", "WRIT19", "WRIT23", "WRIT25",
+        "WRIT29", "WRIT30", "WRIT31", "WRIT33", "WRIT34", "WRIT35", "WRIT38", "WRIT39", "WRIT41",
+        "WRIT42", "WRIT44", "WRIT45", "WRIT46", "WRIT47", "WRIT48", "WRIT49", "WRIT50", "WRIT51",
+        "WRIT58",
     ]
     .contains(&id)
     {
@@ -273,6 +274,9 @@ pub(crate) fn lint_findings(v: &Value, rules: &Path) -> Result<Vec<Finding>> {
     }
     Ok(findings)
 }
+pub(crate) fn performance_error(id: &str) -> bool {
+    matches!(id, "OPT24" | "OPT25")
+}
 fn report(tool: &str, root: &Path, findings: Vec<Finding>, open: bool) -> i32 {
     let mut grouped: [Vec<Finding>; 4] = Default::default();
     for f in findings {
@@ -291,9 +295,17 @@ fn report(tool: &str, root: &Path, findings: Vec<Finding>, open: bool) -> i32 {
         }
     }
     if open {
-        let all: Vec<_> = grouped[..3].iter().flatten().cloned().collect();
-        if !all.is_empty() {
-            print!("{tool}: NOTED\n\n{}", render(tool, &all, root, false));
+        let (errors, advisory): (Vec<_>, Vec<_>) = grouped[..3]
+            .iter()
+            .flatten()
+            .cloned()
+            .partition(|finding| performance_error(&finding.id));
+        if !advisory.is_empty() {
+            print!("{tool}: NOTED\n\n{}", render(tool, &advisory, root, false));
+        }
+        if !errors.is_empty() {
+            eprint!("{}", render(tool, &errors, root, true));
+            return 2;
         }
         return 0;
     }
@@ -311,6 +323,21 @@ fn report(tool: &str, root: &Path, findings: Vec<Finding>, open: bool) -> i32 {
         0
     }
 }
+fn style_path(path: &Path, root: &Path) -> bool {
+    if path
+        .ancestors()
+        .any(|dir| dir.ends_with("ReplicatedStorage/Packages/MicroProfiler"))
+    {
+        return false;
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".spec.luau"))
+        || !relative(path, root)
+            .components()
+            .any(|part| part.as_os_str() == "tests")
+}
+
 fn scan(name: &str, root: &Path, files: &[PathBuf]) -> Result<i32> {
     let tool = match name {
         "correctness" => "deny_scan",
@@ -340,7 +367,7 @@ fn scan(name: &str, root: &Path, files: &[PathBuf]) -> Result<i32> {
     }
     let filtered: Vec<_> = files
         .iter()
-        .filter(|p| name != "style" || !p.components().any(|c| c.as_os_str() == "tests"))
+        .filter(|p| name != "style" || style_path(p, root))
         .cloned()
         .collect();
     if filtered.is_empty() {
@@ -491,7 +518,7 @@ fn reuse_filtered(
                     id: "WRIT20".into(),
                     subject: "duplicate function".into(),
                     remedy: format!(
-                        "reuse {}:{}; check state and API ownership",
+                        "reuse {}:{}; check state and API ownership (style.md#function-use-and-calls)",
                         relative(&owner.0, root).display(),
                         owner.1
                     ),
@@ -893,9 +920,7 @@ pub fn run_style(args: &[OsString]) -> Result<i32> {
         };
         files.extend(collect(&path));
     }
-    files.retain(|p| {
-        !is_ignored(p, &root, &ignores) && !p.components().any(|c| c.as_os_str() == "tests")
-    });
+    files.retain(|p| !is_ignored(p, &root, &ignores) && style_path(p, &root));
     if files.is_empty() {
         return Ok(0);
     }

@@ -13,6 +13,10 @@ function lib.pathString(sourcepath)
 	return (path.format(sourcepath):gsub("\\", "/"))
 end
 
+function lib.specSubject(sourcepath)
+	return lib.pathString(sourcepath):match("([^/]+)%.spec%.luau$")
+end
+
 function lib.inPaths(sourcepath, paths)
 	if paths == nil or #paths == 0 then
 		return true
@@ -26,7 +30,52 @@ function lib.inPaths(sourcepath, paths)
 	return false
 end
 
-function lib.violation(name, location, subject, remedy, sourcepath)
+local styleReferences = {
+	WRIT10 = "names",
+	WRIT12 = "blank-lines",
+	WRIT14 = "multiline-tables",
+	WRIT15 = "token-spacing",
+	WRIT19 = "file-order",
+	WRIT20 = "function-use-and-calls",
+	WRIT25 = "services-and-requires",
+	WRIT34 = "file-order",
+	WRIT35 = "services-and-requires",
+	WRIT36 = "section-comments",
+	WRIT37 = "indent-and-line-limits",
+	WRIT38 = "indent-and-line-limits",
+	WRIT40 = "statements-and-calls",
+	WRIT43 = "table-shapes-and-keys",
+	WRIT44 = "table-shapes-and-keys",
+	WRIT46 = "names",
+	WRIT47 = "failures-and-assertions",
+	WRIT48 = "unused-code",
+	WRIT49 = "bindings-and-builtins",
+	WRIT51 = "table-shapes-and-keys",
+	WRIT52 = "early-guards",
+	WRIT53 = "owned-state",
+	WRIT54 = "early-guards",
+	WRIT55 = "function-use-and-calls",
+	WRIT56 = "types-and-untrusted-input",
+	WRIT57 = "comments",
+	WRIT58 = "bindings-and-builtins",
+	WRIT59 = "types-and-untrusted-input",
+}
+
+local practiceReferences = {
+	WRIT60 = "build-a-test",
+	WRIT61 = "jest-in-luau",
+	WRIT62 = "build-a-test",
+	WRIT63 = "build-a-test",
+}
+
+function lib.violation(name, location, subject, remedy, sourcepath, styleReference)
+	local anchor = styleReference or styleReferences[name]
+	local practice = practiceReferences[name]
+	if anchor then
+		remedy ..= " (style.md#" .. anchor .. ")"
+	elseif practice then
+		remedy ..= " (practice.md#" .. practice .. ")"
+	end
 	return {
 		lintname = name,
 		location = location,

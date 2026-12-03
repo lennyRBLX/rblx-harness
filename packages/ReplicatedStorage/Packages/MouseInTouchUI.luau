@@ -1,3 +1,4 @@
+-- Touch-control hit test for the mouse position.
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
 
@@ -7,7 +8,8 @@ local Input = require(ReplicatedStorage.Packages.Input)
 local Player = Players.LocalPlayer
 local PlayerGui = Player:WaitForChild("PlayerGui")
 
-return function()
+-- Returns whether the pointer is over a core touch control button.
+return function(): boolean
 	local result = false
 	if Input.InputType ~= "Touch" then
 		return result

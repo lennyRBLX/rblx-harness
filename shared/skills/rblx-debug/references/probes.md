@@ -1,6 +1,6 @@
 # Engine probes
 
-Use after [engine evidence](../../rblx-writer/references/engine.md) leaves a fix-relevant question unresolved. Use the [test procedure](../../rblx-test/references/procedure.md) to run and collect a new probe.
+Use a probe after [engine evidence](../../rblx-writer/references/engine.md) leaves a fix-relevant engine question unresolved. Run and collect probes with the [test procedure](../../rblx-test/references/procedure.md). For gameplay reproductions, follow [testing practice](../../rblx-test/references/practice.md).
 
 ## Setup and observations
 

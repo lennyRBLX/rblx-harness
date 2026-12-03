@@ -50,7 +50,8 @@ function m.remove(obj)
 end
 
 -- functions
-function m:Get()
+-- Returns the cached ground objects, initializing the cache on first use.
+function m:Get(): { Instance }
 	if not self.Initialized then
 		self:Init()
 	end
@@ -58,7 +59,8 @@ function m:Get()
 	return CACHE
 end
 
-function m:Init()
+-- Fills the cache from the Map and starts tracking Map changes; returns the module.
+function m:Init(): typeof(m)
 	if self.Initialized then
 		return self
 	end
@@ -85,7 +87,8 @@ function m:Init()
 	return self
 end
 
-function m:Refresh()
+-- Clears and rebuilds the ground cache.
+function m:Refresh(): ()
 	table.clear(self.Cache)
 	
 	self.Initialized = false

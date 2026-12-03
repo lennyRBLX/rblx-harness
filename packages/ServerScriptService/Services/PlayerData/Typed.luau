@@ -8,27 +8,32 @@ const Default = require(script.Parent.Default)
 const m = {}
 
 -- functions
-function m:Gifts(player: Player)
+-- Returns the player's Gifts profile subtree.
+function m:Gifts(player: Player): typeof(Default.Gifts)
 	-- generated seam: the runtime returns exactly this subtree [TYPE9]
 	return PlayerData:Get(player, "Gifts") :: typeof(Default.Gifts)
 end
 
-function m:Loadout(player: Player)
+-- Returns the player's Loadout profile subtree.
+function m:Loadout(player: Player): typeof(Default.Loadout)
 	-- generated seam: the runtime returns exactly this subtree [TYPE9]
 	return PlayerData:Get(player, "Loadout") :: typeof(Default.Loadout)
 end
 
-function m:Match(player: Player)
+-- Returns the player's Match profile subtree.
+function m:Match(player: Player): typeof(Default.Match)
 	-- generated seam: the runtime returns exactly this subtree [TYPE9]
 	return PlayerData:Get(player, "Match") :: typeof(Default.Match)
 end
 
-function m:Matchmaking(player: Player)
+-- Returns the player's Matchmaking profile subtree.
+function m:Matchmaking(player: Player): typeof(Default.Matchmaking)
 	-- generated seam: the runtime returns exactly this subtree [TYPE9]
 	return PlayerData:Get(player, "Matchmaking") :: typeof(Default.Matchmaking)
 end
 
-function m:Payments(player: Player)
+-- Returns the player's Payments profile subtree.
+function m:Payments(player: Player): typeof(Default.Payments)
 	-- generated seam: the runtime returns exactly this subtree [TYPE9]
 	return PlayerData:Get(player, "Payments") :: typeof(Default.Payments)
 end

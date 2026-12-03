@@ -1,22 +1,26 @@
 # Hot reload
 
-## Bridge fit
+## Fit
 
-- Use only for pure modules whose consumers read a mutable flat export table. Use project adapters for private state, cached functions/callbacks, copied exports, running coroutines, old instances or closure/`self` identity assumptions.
-- Audit both versions, cloned children and callers for require-time side effects. Check own-name/identity lookups, folder/tag/attribute discovery, omitted non-Archivable descendants and clone size.
-- Order changed dependencies and owners explicitly: sibling caches survive; cloned child modules load fresh.
+- The bridge runs in Studio playtests and requires a renamed candidate clone beside the live module. It replaces the live export table's contents in place so callers holding that table see the new values.
+- Both modules must return mutable flat tables with string keys and no metatable. Supported values are functions, strings, booleans, numbers excluding NaN, Vector2, Vector3, CFrame, Color3, EnumItem, UDim, UDim2 and NumberRange. Use a project adapter for frozen, metatable or nested-table exports.
+- Use a project adapter when callers cache functions or copy exports, loops or threads retain old closures, or state lives in module locals, `self` or old Instances. The candidate starts with fresh locals.
+- Audit both versions, cloned children and callers. The candidate runs top-level code again, including connections, Instance creation, registrations and name or tag lookups. The target must be Archivable and the clone must contain no `BaseScript` descendants. Check for omitted non-Archivable descendants. When required, cloned child modules load fresh and unchanged sibling modules keep their cached state. Patch changed dependencies before their owners.
+- The 8-second watchdog covers the whole patch or undo request, including any target and candidate requires. If the watchdog fires while the request is pending, it faults the bridge for the rest of the playtest. A non-yielding module can block the watchdog.
 
-## Sequence
+## Loop
 
-Generate the source and bridge commands with `harness studio source` and `harness studio reload`. Execute the generated Luau through Roblox Studio MCP `execute_luau` on the selected `studio_id` and matching `datamodel_type`.
+Generate Luau with `harness studio source` and `harness studio reload <action> --side <Server|Client> --session <id> --output <file>`. Run it through Roblox Studio MCP `execute_luau` on the selected `studio_id` and matching `datamodel_type`.
 
-1. Snapshot stored/editor source exactly; reconcile drafts before patching.
-2. Bootstrap; poll until `Ready`. Use a new session per playtest; recheck identity after respawn/reconnect.
-3. Read the target's `Revision`, not the root's. Serialize patches by target/side; poll the submitted `RequestId` to a terminal state.
-4. After `Applied`, exercise the retained game caller on each affected side/client.
-5. If behavior fails, undo at the current revision and verify the old caller. Account for action effects and disk edits separately.
-6. Stop on `TimedOut` or the candidate cap. Retain bridge/candidates, including failed evaluations, until Play ends: closures may still reference `script`.
+1. Snapshot the target's stored and editor source. Reconcile any draft so both match the file passed as `--expected`. Pass `--audited` after auditing the module and its callers.
+2. Bootstrap a bridge in each affected datamodel once per playtest and poll until `Ready`. Use a new session ID per playtest with 1–48 ASCII letters, digits, underscores or hyphens. The folder is `__HarnessHotReload_<id>` under `ServerScriptService` on the server or the local player's `PlayerScripts` on the client. Bootstrap for a new player and recheck the bridge after reconnecting.
+3. Read the target's `Revision` and `CanUndo` with `status`. Submit a patch at that revision. Run one mutation request at a time per bridge and poll its `RequestId` until `Applied`, `Failed` or `TimedOut`.
+4. After `Applied`, exercise the failing behavior through its game caller on each affected side and client, then rerun the reproduction.
+5. On a pass, keep the accepted source for stopped Edit. If behavior fails, undo at the current target revision and confirm the old behavior before revising and patching again. Undo restores one step of exports, advances the target revision and clears `CanUndo`. Module state and prior effects still need separate handling. After a `Failed` patch, the bridge leaves the exports and revision unchanged. Check for candidate side effects or external changes before retrying at the same revision.
+6. End the reload loop at `TimedOut` or 24 retained candidates per bridge, including failed evaluations. Keep the bridge and candidates until Play ends because live closures can reference them. Continue any remaining work in stopped Edit and start fresh Play.
 
-## Persistence
+## Persist
 
-Keep intended source on disk; runtime target Source stays unchanged. Keep bridge/candidates out of persistent source. Defer persistence until Edit without stopping Play solely to save. Use fresh Edit stored/editor snapshots; reconcile conflicts before retrying. Reapply runtime properties to their Edit templates.
+- The runtime target's source stays unchanged. Keep the bridge and candidates out of persistent source.
+- Let the playtest finish before writing the accepted source to disk in stopped Edit. Take fresh stored and editor snapshots, reconcile conflicts, then write. Copy accepted runtime property changes to their Edit templates.
+- Close the fix with one fresh-Play run of the reproduction and affected specs to cover startup and fresh state.

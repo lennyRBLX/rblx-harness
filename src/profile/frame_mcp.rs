@@ -1,52 +1,52 @@
 mod memory_comparison;
 use memory_comparison::Readings;
 
-use super::{analyze, truthy, Coverage, LIMIT};
+use super::{analyze, Coverage, LIMIT};
 use anyhow::{bail, ensure, Context, Result};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    env, fs,
-    io::{Read, Seek},
+    fs,
+    io::Read,
     path::Path,
-    process::Command,
-    time::{Duration, Instant},
 };
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FrameArgs {
-    /// Project-relative MicroProfiler viewer-data JSON, R0FL HTML, or LibMP .x.html/.gprx capture.
+    /// Project-relative viewer-data JSON, such as microprofiler_snapshot's viewer_data_path.
     pub path: String,
-    /// Exact timed scope or prefix followed by a slash. Omit to inspect all recorded frames.
+    /// Exact timed scope, or a prefix ending in `/`, that bounds the workload window. Omit to
+    /// read every frame.
     pub marker: Option<String>,
-    /// Optional expected Roblox PlaceId.
+    /// Roblox PlaceId the capture must come from, as decimal digits.
     pub place: Option<String>,
-    /// Require a complete numbered marker sequence /1 through /N, one index per frame.
-    #[schemars(range(min = 1, max = 100000))]
+    /// Require markers /1 through /N, one per frame; 1 to 256.
+    #[schemars(range(min = 1, max = 256))]
     pub expected_frames: Option<usize>,
-    /// Minimum captured frames in the selected interval; default 1.
-    #[schemars(range(min = 1, max = 100000))]
+    /// Fewest captured frames the window may hold, 1 to 256. Default 1.
+    #[schemars(range(min = 1, max = 256))]
     pub minimum_frames: Option<usize>,
-    /// Frame interval threshold in milliseconds, default 20.
+    /// Frame interval in milliseconds above which a frame is a spike. Default 20.
     pub spike_ms: Option<f64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemoryArgs {
-    /// Project-relative studio_stats/viewer JSON, R0FL HTML, LibMP .x.html/.gprx, or Counters CSV.
+    /// Project-relative studio_stats JSON, MicroProfiler viewer-data JSON or archived Counters CSV.
     pub path: String,
-    /// Optional project-relative baseline of the same source and unit. Compare last observed values.
+    /// Project-relative baseline of the same source and unit; compares the last values of each.
     pub baseline_path: Option<String>,
-    /// Maximum tags or counters. Comparisons rank signed growth. Defaults to 32.
+    /// Tags or counters to return, 1 to 128; comparisons rank by signed growth. Default 32.
     #[schemars(range(min = 1, max = 128))]
     pub limit: Option<usize>,
 }
 
-const MAX_FRAMES: usize = 100000;
+const MAX_FRAMES: usize = 256;
+const VIEWER_FORMAT: &str = "RobloxMicroProfiler.InitData.v1";
 const MAX_MARKERS: usize = 64;
 const MAX_SAMPLES: usize = 10000;
 
@@ -60,86 +60,119 @@ fn read_json(mut input: fs::File) -> Result<Value> {
     serde_json::from_slice(&bytes).context("invalid profile JSON")
 }
 
-pub(super) fn load(root: &Path, name: &str, mode: &str) -> Result<Value> {
-    let (path, mut file) = crate::open_project_file(root, name, LIMIT)?;
-    match path
-        .extension()
-        .and_then(|v| v.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("json") => read_json(file),
-        Some(ext @ ("html" | "htm" | "gprx")) => {
-            let mut prefix = Vec::new();
-            file.by_ref().take(16).read_to_end(&mut prefix)?;
-            file.rewind()?;
-            let libmp = ext == "gprx" || prefix.starts_with(b"<!--A0BF");
-            let temp = tempfile::tempdir()?;
-            let adapter = temp.path().join("decode.cjs");
-            let script = if libmp {
-                fs::write(
-                    temp.path().join("LibMP.cjs"),
-                    crate::toolchain::pinned_libmp_js()?,
-                )?;
-                include_str!("../../tools/frame_census/decode_libmp.cjs")
-            } else {
-                include_str!("../../tools/frame_census/decode_mcp.cjs")
-            };
-            fs::write(&adapter, script)?;
-            let node_name = if cfg!(windows) { "node.exe" } else { "node" };
-            let node = env::var_os("PATH").as_deref().and_then(|path| {
-                env::split_paths(path).filter(|dir| dir.is_absolute())
-                    .filter_map(|dir| dir.join(node_name).canonicalize().ok())
-                    .find(|exe| !exe.starts_with(root) && exe.is_file())
-            }).context("Node.js is required for MicroProfiler HTML/GPRX decoding; supply viewer-data JSON or install Node.js on PATH")?;
-            let mut output = tempfile::tempfile()?;
-            let mut errors = tempfile::tempfile()?;
-            let mut command = Command::new(node);
-            command.env_clear();
-            #[cfg(windows)]
-            if let Some(windows) = env::var_os("SystemRoot") {
-                command.env("SystemRoot", windows);
-            }
-            let mut child = command
-                .args(["--max-old-space-size=512", "--wasm-max-mem-pages=8192"])
-                .arg(&adapter)
-                .arg(mode)
-                .current_dir(temp.path())
-                .stdin(file)
-                .stdout(output.try_clone()?)
-                .stderr(errors.try_clone()?)
-                .spawn()
-                .context("could not start MicroProfiler decoder")?;
-            let start = Instant::now();
-            let status = loop {
-                if let Some(status) = child.try_wait()? {
-                    break status;
-                }
-                if start.elapsed() >= Duration::from_secs(45) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!("MicroProfiler decoding timed out");
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            if !status.success() {
-                errors.rewind()?;
-                let mut message = String::new();
-                errors.take(512).read_to_string(&mut message)?;
-                bail!(
-                    "MicroProfiler decoding failed: {}",
-                    message.lines().next().unwrap_or("decoder exited")
-                );
-            }
-            output.rewind()?;
-            read_json(output)
+fn load_json(root: &Path, name: &str) -> Result<Value> {
+    let (path, file) = crate::open_project_file(root, name, LIMIT)?;
+    ensure!(
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
+        "expected a project-relative profile JSON file"
+    );
+    read_json(file)
+}
+
+pub(super) fn load_viewer(root: &Path, name: &str) -> Result<Value> {
+    normalize_viewer(load_json(root, name)?)
+}
+
+pub(super) fn normalize_viewer(mut data: Value) -> Result<Value> {
+    ensure!(
+        data["Format"] == VIEWER_FORMAT,
+        "expected package viewer-data JSON"
+    );
+    let timers = data["Timers"]
+        .as_array()
+        .context("missing viewer timer table")?;
+    data["TimerInfo"] = json!(timers
+        .iter()
+        .map(|timer| json!({"id":timer["Id"], "name":timer["Name"]}))
+        .collect::<Vec<_>>());
+    let threads = data["Threads"]
+        .as_array()
+        .context("missing viewer thread table")?;
+    ensure!(
+        threads
+            .iter()
+            .all(|thread| thread["Name"].is_string() && thread["IsGpu"].is_boolean()),
+        "invalid viewer thread descriptor"
+    );
+    let thread_count = threads.len();
+    let names = json!(threads
+        .iter()
+        .map(|thread| &thread["Name"])
+        .collect::<Vec<_>>());
+    let gpu = json!(threads
+        .iter()
+        .map(|thread| &thread["IsGpu"])
+        .collect::<Vec<_>>());
+    data["ThreadNames"] = names;
+    data["ThreadGpu"] = gpu;
+    data["GeneralInfo"] = json!({"PlaceId": data["PlaceId"]});
+    let metadata = data["Harness"]["Frames"].clone();
+    let frames = data["Frames"]
+        .as_array_mut()
+        .context("missing viewer frame table")?;
+    ensure!(
+        (1..=MAX_FRAMES).contains(&frames.len()),
+        "expected 1..256 captured frames"
+    );
+    ensure!(
+        metadata.is_null()
+            || metadata
+                .as_array()
+                .is_some_and(|rows| rows.len() == frames.len()),
+        "inconsistent viewer frame metadata"
+    );
+    for (index, frame) in frames.iter_mut().enumerate() {
+        let meta = &metadata[index];
+        let fields = frame.as_object_mut().context("invalid viewer frame")?;
+        for (source, target) in [
+            ("Id", "frame_id"),
+            ("FrameStart", "framestart"),
+            ("FrameEnd", "frameend"),
+            ("Types", "tt"),
+            ("TimerIds", "ti"),
+            ("Times", "ts"),
+            ("Paused", "paused"),
+        ] {
+            let value = fields
+                .remove(source)
+                .with_context(|| format!("missing viewer frame {source}"))?;
+            fields.insert(target.into(), value);
         }
-        _ => bail!("expected a project-relative .json, .html or .gprx profile"),
+        ensure!(
+            frame["frame_id"].is_u64()
+                && frame["paused"].is_boolean()
+                && frame["Incomplete"].is_boolean()
+                && frame["GpuIncomplete"].is_boolean()
+                && ["tt", "ti", "ts"].iter().all(|key| {
+                    frame[*key]
+                        .as_array()
+                        .is_some_and(|rows| rows.len() == thread_count)
+                }),
+            "invalid viewer frame fields"
+        );
+        if !metadata.is_null() {
+            ensure!(
+                meta["AbsoluteFrameId"].is_u64()
+                    && meta["CpuPartial"].is_boolean()
+                    && meta["GpuPartial"].is_boolean(),
+                "invalid viewer frame coverage metadata"
+            );
+            frame["absolute_frame_id"] = meta["AbsoluteFrameId"].clone();
+        }
+        frame["incomplete"] = json!(meta["Incomplete"]
+            .as_bool()
+            .unwrap_or_else(|| { frame["Incomplete"] == true && frame["GpuIncomplete"] == false }));
+        frame["cpu_partial"] = meta["CpuPartial"].clone();
+        frame["gpu_partial"] = json!(frame["GpuIncomplete"] == true || meta["GpuPartial"] == true);
+        frame["cpu_unmatched_scopes"] = meta["CpuUnmatchedScopes"].clone();
+        frame["cpu_open_scopes"] = meta["CpuOpenScopes"].clone();
     }
+    Ok(data)
 }
 
 fn place(data: &Value) -> Option<String> {
-    match &data["GeneralInfo"]["PlaceId"] {
+    match &data["PlaceId"] {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         v => v.as_u64().map(|n| n.to_string()),
     }
@@ -151,24 +184,16 @@ pub(super) fn captured(data: &Value) -> Result<&Vec<Value>> {
         .context("missing MicroProfiler viewer Frames array")?;
     ensure!(
         (1..=MAX_FRAMES).contains(&frames.len()),
-        "expected 1..100000 captured frames"
+        "expected 1..256 captured frames"
     );
-    if let Some(status) = data.get("ThreadClobbered") {
-        let flags = status.as_array().context("invalid ThreadClobbered table")?;
-        ensure!(!flags.iter().any(truthy), "clobbered MicroProfiler capture");
-    }
     Ok(frames)
 }
 
 pub(super) fn interval(frame: &Value, index: usize) -> Result<(f64, f64)> {
-    ensure!(
-        !truthy(&frame["incomplete"]) && !truthy(&frame["paused"]),
-        "incomplete or paused frame {index}"
-    );
     let start = super::num(&frame["framestart"])?;
     let end = super::num(&frame["frameend"])?;
     ensure!(
-        end > start && (end - start).is_finite(),
+        end >= start && (end - start).is_finite(),
         "invalid interval for frame {index}"
     );
     Ok((start, end))
@@ -182,61 +207,89 @@ struct Marker {
     max_ms: f64,
 }
 
+#[derive(Default)]
+struct Edges {
+    unmatched: usize,
+    open: usize,
+}
+
 fn observe(
     frame: &Value,
+    gpu_flags: &[Value],
     timers: &HashMap<u64, &str>,
-    markers: &mut BTreeMap<String, Marker>,
-) -> Result<()> {
-    let [kinds, ids, times] = ["tt", "ti", "ts"].map(|k| frame.get(k).and_then(Value::as_array));
-    match (kinds, ids, times) {
-        (None, None, None) if ["tt", "ti", "ts"].iter().all(|k| frame.get(k).is_none()) => {
-            return Ok(())
+    cpu_markers: &mut BTreeMap<String, Marker>,
+    gpu_markers: &mut BTreeMap<String, Marker>,
+) -> Result<Edges> {
+    let [kinds, ids, times] = ["tt", "ti", "ts"].map(|key| frame[key].as_array().unwrap());
+    let mut edges = Edges::default();
+    for (i, ((kinds, ids), times)) in kinds.iter().zip(ids).zip(times).enumerate() {
+        let gpu = gpu_flags[i] == true;
+        let (kinds, ids, times) = (
+            kinds.as_array().context("invalid event kinds")?,
+            ids.as_array().context("invalid event IDs")?,
+            times.as_array().context("invalid event times")?,
+        );
+        ensure!(
+            kinds.len() == ids.len() && kinds.len() == times.len(),
+            "incomplete frame event arrays"
+        );
+        let partial = frame[if gpu { "gpu_partial" } else { "cpu_partial" }] == true;
+        if frame["incomplete"] == true || frame["paused"] == true || partial {
+            continue;
         }
-        (Some(kinds), Some(ids), Some(times))
-            if kinds.len() == ids.len() && kinds.len() == times.len() =>
-        {
-            for ((kinds, ids), times) in kinds.iter().zip(ids).zip(times) {
-                let (kinds, ids, times) = (
-                    kinds.as_array().context("invalid event kinds")?,
-                    ids.as_array().context("invalid event IDs")?,
-                    times.as_array().context("invalid event times")?,
-                );
-                ensure!(
-                    kinds.len() == ids.len() && kinds.len() == times.len(),
-                    "incomplete frame event arrays"
-                );
-                let mut stack = Vec::new();
-                for ((kind, id), time) in kinds.iter().zip(ids).zip(times) {
-                    let kind = kind.as_u64().context("invalid event kind")?;
-                    if kind > 1 {
-                        continue;
-                    }
-                    let id = id.as_u64().context("invalid timer ID")?;
-                    let time = super::num(time)?;
-                    let name = timers
-                        .get(&id)
-                        .context("frame event references unknown timer")?;
-                    if kind == 1 {
-                        markers.entry((*name).to_owned()).or_default().starts += 1;
-                        stack.push((id, time));
-                    } else if let Some((begin_id, begin)) = stack.pop() {
-                        if begin_id != id {
-                            // A frame boundary can split the profiler's per-thread event stack.
-                            stack.clear();
-                        } else {
-                            ensure!(time >= begin, "invalid timer interval");
-                            let scope = markers.get_mut(*name).context("missing timer entry")?;
-                            scope.completed += 1;
-                            scope.inclusive_ms += time - begin;
-                            scope.max_ms = scope.max_ms.max(time - begin);
-                        }
-                    }
+        let markers = if gpu {
+            &mut *gpu_markers
+        } else {
+            &mut *cpu_markers
+        };
+        let mut stack = Vec::new();
+        for ((kind, id), time) in kinds.iter().zip(ids).zip(times) {
+            let kind = kind.as_u64().context("invalid event kind")?;
+            if kind > 1 {
+                continue;
+            }
+            let id = id.as_u64().context("invalid timer ID")?;
+            let time = super::num(time)?;
+            let name = timers
+                .get(&id)
+                .context("frame event references unknown timer")?;
+            if kind == 1 {
+                markers.entry((*name).to_owned()).or_default().starts += 1;
+                stack.push((id, time));
+            } else if let Some(&(_, begin)) = stack.last().filter(|(begin_id, _)| *begin_id == id) {
+                stack.pop();
+                ensure!(time >= begin, "invalid timer interval");
+                let scope = markers.get_mut(*name).context("missing timer entry")?;
+                scope.completed += 1;
+                scope.inclusive_ms += time - begin;
+                scope.max_ms = scope.max_ms.max(time - begin);
+            } else {
+                if !gpu {
+                    edges.unmatched += 1;
+                    edges.open += stack.len();
                 }
+                stack.clear();
             }
         }
-        _ => bail!("incomplete frame event tables"),
+        if !gpu {
+            edges.open += stack.len();
+        }
     }
-    Ok(())
+    Ok(edges)
+}
+
+fn rank_markers(markers: BTreeMap<String, Marker>) -> (usize, Vec<Value>) {
+    let mut sorted: Vec<_> = markers.into_iter().collect();
+    sorted.sort_by(|(na, a), (nb, b)| {
+        b.inclusive_ms
+            .total_cmp(&a.inclusive_ms)
+            .then_with(|| na.cmp(nb))
+    });
+    let count = sorted.len();
+    let rows = sorted.into_iter().take(MAX_MARKERS).map(|(name,m)| json!({
+        "name": name, "entered": m.starts, "completed":m.completed, "inclusive_total_ms":m.inclusive_ms, "max_completed_ms":m.max_ms
+    })).collect();
+    (count, rows)
 }
 
 pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
@@ -255,9 +308,9 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
     ensure!(
         args.expected_frames
             .is_none_or(|n| (1..=MAX_FRAMES).contains(&n) && args.marker.is_some()),
-        "expected_frames requires a numbered marker and a count in 1..100000"
+        "expected_frames requires a numbered marker and a count in 1..256"
     );
-    let data = load(root, &args.path, "frames")?;
+    let data = load_viewer(root, &args.path)?;
     let place_id = place(&data);
     ensure!(
         args.place.is_none() || args.place == place_id,
@@ -276,9 +329,12 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
             .context("invalid timer name")?;
         ensure!(timers.insert(id, name).is_none(), "duplicate timer ID");
     }
-    let mut markers = BTreeMap::new();
+    let mut cpu_markers = BTreeMap::new();
+    let mut gpu_markers = BTreeMap::new();
+    let gpu_flags = data["ThreadGpu"].as_array().unwrap();
     let mut periods = Vec::new();
     let mut spikes = Vec::new();
+    let mut intervals = Vec::new();
     let mut previous_start = None;
     let mut spike_count = 0;
     for (index, frame) in frames.iter().enumerate() {
@@ -289,32 +345,43 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
         );
         previous_start = Some(start);
         let period = end - start;
-        periods.push(period);
-        if period > spike {
-            spike_count += 1;
-            if spikes.len() < 128 {
-                let mut entry = json!({"index":index,"interval_ms":period});
-                for key in ["frame_id", "absolute_frame_id"] {
-                    if let Some(id) = frame.get(key) {
-                        entry[key] = json!(id.as_u64().context("invalid native frame ID")?);
-                    }
+        let timing_usable = frame["incomplete"] == false && frame["paused"] == false && period > 0.;
+        let edges = observe(
+            frame,
+            gpu_flags,
+            &timers,
+            &mut cpu_markers,
+            &mut gpu_markers,
+        )?;
+        let entry = json!({
+            "index":index, "interval_ms":period,
+            "frame_id":frame["frame_id"], "absolute_frame_id":frame["absolute_frame_id"],
+            "paused":frame["paused"], "incomplete":frame["incomplete"],
+            "cpu_partial":frame["cpu_partial"], "gpu_partial":frame["gpu_partial"],
+            "cpu_unmatched_scopes":frame["cpu_unmatched_scopes"].as_u64().or_else(|| {
+                (frame["cpu_partial"] != true).then_some(edges.unmatched as u64)
+            }),
+            "cpu_open_scopes":frame["cpu_open_scopes"].as_u64().or_else(|| {
+                (frame["cpu_partial"] != true).then_some(edges.open as u64)
+            }),
+        });
+        if timing_usable {
+            periods.push(period);
+            if period > spike {
+                spike_count += 1;
+                if spikes.len() < 128 {
+                    spikes.push(entry.clone());
                 }
-                spikes.push(entry);
             }
         }
-        observe(frame, &timers, &mut markers)?;
+        intervals.push(entry);
     }
-    ensure!(periods.len() >= minimum, "insufficient observed frames");
-    let mut sorted: Vec<_> = markers.into_iter().collect();
-    sorted.sort_by(|(na, a), (nb, b)| {
-        b.inclusive_ms
-            .total_cmp(&a.inclusive_ms)
-            .then_with(|| na.cmp(nb))
-    });
-    let marker_count = sorted.len();
-    let markers: Vec<_> = sorted.into_iter().take(MAX_MARKERS).map(|(name,m)| json!({
-        "name": name, "entered": m.starts, "completed":m.completed, "inclusive_total_ms":m.inclusive_ms, "max_completed_ms":m.max_ms
-    })).collect();
+    ensure!(
+        periods.len() >= minimum,
+        "insufficient usable frame intervals"
+    );
+    let (marker_count, markers) = rank_markers(cpu_markers);
+    let (gpu_marker_count, gpu_markers) = rank_markers(gpu_markers);
     periods.sort_by(f64::total_cmp);
     let percentile = |p: usize| periods[(periods.len() * p).div_ceil(100) - 1];
     let window = if let Some(marker) = &args.marker {
@@ -355,11 +422,12 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
         None
     };
     Ok(json!({
-        "path":args.path, "source":"microprofiler","place_id":place_id,"coverage":"sample","frame_count":periods.len(),
+        "path":args.path, "source":"microprofiler","place_id":place_id,"side":data["Harness"]["Side"],"coverage":"sample","frame_count":frames.len(),
+        "usable_timing_frames":periods.len(),"frames":intervals,
         "frame_interval_ms":{"mean":periods.iter().sum::<f64>()/periods.len() as f64,"p50":percentile(50),"p95":percentile(95),"max":periods.last()},
         "spike_threshold_ms":spike,"spike_count":spike_count,"spikes":spikes,
         "marker_metric":"Inclusive durations of matching enter/leave events within one thread and frame",
-        "marker_count":marker_count,"markers":markers,"window":window,
+        "marker_count":marker_count,"markers":markers,"gpu_marker_count":gpu_marker_count,"gpu_markers":gpu_markers,"window":window,
     }))
 }
 
@@ -510,108 +578,217 @@ fn stats_memory(data: &Value, limit: usize, readings: Option<&mut Readings>) -> 
     )
 }
 
-fn frame_memory(data: &Value, limit: usize, readings: Option<&mut Readings>) -> Result<Value> {
-    let frames = captured(data)?;
-    let len = frames.len();
-    let modern = data["LibMP"] == true;
-    let mut used = Series::default();
-    let mut free = Series::default();
-    let mut first_start = 0.;
-    let mut last_end = 0.;
-    for (i, frame) in frames.iter().enumerate() {
-        let (start, end) = interval(frame, i)?;
-        if i == 0 {
-            first_start = start;
+fn viewer_counter_path(counter: &Value, by_id: &HashMap<u64, &Value>) -> Result<String> {
+    let mut parts = Vec::new();
+    let mut current = counter;
+    while parts.len() < 64 {
+        let name = current["Name"]
+            .as_str()
+            .context("invalid viewer counter name")?;
+        if name.starts_with('/') {
+            parts.push(name.trim_start_matches('/'));
+            break;
         }
-        ensure!(end >= last_end || i == 0, "frames are out of order");
-        last_end = end;
-        let keys = if modern {
-            ["used_memory_bytes", "free_memory_bytes"]
-        } else {
-            ["usedmemorymb", "freememorymb"]
-        };
-        for (key, series) in keys.into_iter().zip([&mut used, &mut free]) {
-            if let Some(raw) = frame.get(key).filter(|v| !v.is_null()) {
-                series.observe(i, len, raw)?;
-            }
+        parts.push(name);
+        let parent = current["Parent"]
+            .as_i64()
+            .context("invalid counter parent ID")?;
+        if parent == -1 {
+            break;
         }
+        current = by_id
+            .get(&(u64::try_from(parent)?))
+            .copied()
+            .context("missing counter parent")?;
     }
-    let mut readings = readings;
-    if let Some(capture) = readings.as_deref_mut() {
-        capture.metrics.insert(
-            if modern { "used_bytes" } else { "used_mb" },
-            used.last_observed.clone(),
-        );
-        capture.metrics.insert(
-            if modern { "free_bytes" } else { "free_mb" },
-            free.last_observed.clone(),
-        );
-    }
-    if modern {
-        let counters = data["LibMPCounters"]
-            .as_array()
-            .context("missing LibMP memory counters")?;
+    ensure!(parts.len() < 64, "invalid counter ancestry");
+    parts.reverse();
+    let path = format!(
+        "/{}",
+        parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("/")
+    );
+    ensure!(path.len() <= 2048, "memory counter path exceeds limit");
+    Ok(path)
+}
+
+fn viewer_memory_history(
+    data: &Value,
+    frame_count: usize,
+) -> Result<BTreeMap<String, BTreeMap<usize, u64>>> {
+    let counters = data["Counters"]
+        .as_array()
+        .context("missing viewer counter table")?;
+    ensure!(counters.len() <= 65535, "too many viewer counters");
+    let mut by_id = HashMap::new();
+    for counter in counters {
+        let id = counter["Id"]
+            .as_u64()
+            .context("invalid viewer counter ID")?;
         ensure!(
-            used.samples > 0 || !counters.is_empty(),
-            "no recorded LibMP memory samples"
+            by_id.insert(id, counter).is_none(),
+            "duplicate viewer counter ID"
         );
-        ensure!(counters.len() <= 100000, "too many LibMP memory counters");
-        let mut values = Vec::with_capacity(counters.len());
-        let mut observation_frames = std::collections::BTreeSet::new();
-        for counter in counters {
-            let name = counter["name"]
-                .as_str()
-                .filter(|s| s.starts_with("/memory/") && s.len() <= 2048)
-                .context("invalid LibMP memory counter name")?;
-            let bytes = counter["value_bytes"]
-                .as_u64()
-                .context("invalid LibMP memory counter bytes")?;
-            let frame = counter["frame_id"]
+    }
+    let mut result = BTreeMap::new();
+    for counter in counters {
+        if counter["FirstChild"] != -1 {
+            continue;
+        }
+        let name = viewer_counter_path(counter, &by_id)?;
+        if !name.starts_with("/memory/") {
+            continue;
+        }
+        let minimum = counter["MinimumValue"]
+            .as_u64()
+            .context("invalid counter minimum")?;
+        let values = counter["HistoryData"]
+            .as_array()
+            .context("missing counter history")?;
+        ensure!(
+            values.len() == frame_count,
+            "counter history does not match viewer frames"
+        );
+        let series = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let offset = value.as_u64().context("invalid counter history value")?;
+                Ok((
+                    index,
+                    minimum
+                        .checked_add(offset)
+                        .context("counter value overflow")?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        ensure!(
+            result.insert(name, series).is_none(),
+            "duplicate memory counter path"
+        );
+    }
+    Ok(result)
+}
+
+fn observed_memory_history(
+    recorded: &[Value],
+    frame_ids: &HashMap<u64, usize>,
+) -> Result<BTreeMap<String, BTreeMap<usize, u64>>> {
+    ensure!(recorded.len() <= 65535, "too many memory counters");
+    let mut counters = BTreeMap::new();
+    for counter in recorded {
+        let name = counter["Name"]
+            .as_str()
+            .filter(|name| name.starts_with("/memory/") && name.len() > 8 && name.len() <= 2048)
+            .context("invalid memory counter path")?;
+        let samples = counter["Samples"]
+            .as_array()
+            .context("missing memory counter samples")?;
+        ensure!(
+            samples.len() <= frame_ids.len(),
+            "too many samples for a memory counter"
+        );
+        let mut series = BTreeMap::new();
+        for sample in samples {
+            let id = sample["FrameId"]
                 .as_u64()
                 .context("invalid counter frame ID")?;
-            values.push((name, bytes, frame));
-            observation_frames.insert(frame);
+            let index = *frame_ids
+                .get(&id)
+                .context("counter refers to an absent frame")?;
+            let bytes = sample["Value"]
+                .as_u64()
+                .context("invalid memory counter bytes")?;
+            ensure!(
+                series.insert(index, bytes).is_none(),
+                "duplicate counter sample"
+            );
         }
-        if let Some(capture) = readings {
-            // Use the latest sample of each full counter path, irrespective of input order.
-            values.sort_unstable_by_key(|&(name, _, frame)| (name, frame));
-            for rows in values.windows(2) {
-                let [(name, bytes, frame), (other, value, at)] = rows else {
-                    unreachable!()
-                };
-                ensure!(
-                    name != other || frame != at || bytes == value,
-                    "conflicting LibMP counter samples"
-                );
-            }
-            for &(name, bytes, _) in &values {
-                capture.categories.insert(name.to_owned(), bytes.into());
-            }
+        if !series.is_empty() {
+            ensure!(
+                counters.insert(name.to_owned(), series).is_none(),
+                "duplicate memory counter path"
+            );
         }
-        values.sort_by(|(na, a, _), (nb, b, _)| b.cmp(a).then_with(|| na.cmp(nb)));
-        let count = values.len();
-        let selected: Vec<_> = values
-            .into_iter()
-            .take(limit)
-            .map(|(name, bytes, frame)| json!({"name":name,"value_bytes":bytes,"frame_id":frame}))
-            .collect();
-        let (coverage, sample_count) = if used.samples == 0 {
-            ("counter_samples", observation_frames.len())
-        } else {
-            ("sample", used.samples)
-        };
-        return Ok(
-            json!({"source":"libmp","coverage":coverage,"unit":"bytes","place_id":place(data),
-            "frame_count":len,"sample_count":sample_count,"elapsed_s":(last_end-first_start)/1000.,
-            "used_bytes":used.json(),"free_bytes":free.json(),"counter_count":count,
-            "counter_coverage":"last recorded sample per counter","counters":selected}),
+    }
+    Ok(counters)
+}
+
+fn frame_memory(data: &Value, limit: usize, readings: Option<&mut Readings>) -> Result<Value> {
+    let frames = captured(data)?;
+    let mut frame_ids = HashMap::new();
+    for (index, frame) in frames.iter().enumerate() {
+        let id = frame["Id"].as_u64().context("invalid viewer frame ID")?;
+        ensure!(
+            frame_ids.insert(id, index).is_none(),
+            "duplicate viewer frame ID"
         );
     }
-    ensure!(used.samples > 0 && used.peak > 0., "capture has no recorded MicroProfiler usedmemorymb values; capture studio_stats or provide a frame dump with memory telemetry");
-    Ok(
-        json!({"source":"microprofiler","coverage":"sample","unit":"MB","place_id":place(data),
-        "sample_count":len,"elapsed_s":(last_end-first_start)/1000.,"used_mb":used.json(),"free_mb":free.json()}),
-    )
+    let recorded = data["Harness"]["Memory"].as_array();
+    let (coverage, counters) = if let Some(recorded) = recorded {
+        (
+            "observed_counter_samples",
+            observed_memory_history(recorded, &frame_ids)?,
+        )
+    } else {
+        (
+            "viewer_history_estimate",
+            viewer_memory_history(data, frames.len())?,
+        )
+    };
+    ensure!(
+        !counters.is_empty(),
+        "capture contains no leaf memory counter samples"
+    );
+    if let Some(capture) = readings {
+        capture.categories.extend(
+            counters.iter().map(|(name, samples)| {
+                (name.clone(), (*samples.last_key_value().unwrap().1).into())
+            }),
+        );
+    }
+    let mut rows: Vec<_> = counters.into_iter().collect();
+    rows.sort_by(|(na, a), (nb, b)| {
+        b.last_key_value()
+            .unwrap()
+            .1
+            .cmp(a.last_key_value().unwrap().1)
+            .then_with(|| na.cmp(nb))
+    });
+    let count = rows.len();
+    let mut sampled_frames = std::collections::BTreeSet::new();
+    for (_, samples) in &rows {
+        sampled_frames.extend(samples.keys().copied());
+    }
+    let counters: Vec<_> = rows
+        .into_iter()
+        .take(limit)
+        .map(|(name, samples)| {
+            let (&first_index, first) = samples.first_key_value().unwrap();
+            let (&last_index, last) = samples.last_key_value().unwrap();
+            json!({
+                "name":name,"samples":samples.len(),"value_bytes":last,
+                "first_bytes":first,"peak_bytes":samples.values().max(),
+                "first_frame_id":frames[first_index]["Id"],"frame_id":frames[last_index]["Id"],
+                "first_absolute_frame_id":data["Harness"]["Frames"][first_index]["AbsoluteFrameId"],
+                "absolute_frame_id":data["Harness"]["Frames"][last_index]["AbsoluteFrameId"]
+            })
+        })
+        .collect();
+    let start = super::num(&frames[0]["FrameStart"])?;
+    let end = super::num(&frames[frames.len() - 1]["FrameEnd"])?;
+    ensure!(
+        end >= start && (end - start).is_finite(),
+        "invalid memory capture window"
+    );
+    Ok(json!({
+        "source":"microprofiler","coverage":coverage,"unit":"bytes","place_id":place(data),
+        "side":data["Harness"]["Side"],"frame_count":frames.len(),"sample_count":sampled_frames.len(),
+        "elapsed_s":(end-start)/1000.,"counter_count":count,"counters":counters
+    }))
 }
 
 // ExportCountersCSV writes unquoted names, followed by two integer columns. Split
@@ -662,9 +839,23 @@ fn counters_memory(
         );
         ensure!(counters.len() <= 100000, "too many memory counters");
     }
+    let parents: Vec<_> = counters
+        .keys()
+        .copied()
+        .filter(|path| {
+            let prefix = format!("{path}/");
+            counters
+                .range(prefix.as_str()..)
+                .next()
+                .is_some_and(|(child, _)| child.starts_with(&prefix))
+        })
+        .collect();
+    for parent in parents {
+        counters.remove(parent);
+    }
     ensure!(
         !counters.is_empty(),
-        "no /memory/ byte counters in this export"
+        "no /memory/ leaf byte counters in this export"
     );
     if let Some(capture) = readings {
         capture.categories.extend(
@@ -703,10 +894,10 @@ fn memory_report(
     {
         counters_memory(root, path, limit, readings)?
     } else {
-        let data = load(root, path, "memory")?;
+        let data = load_json(root, path)?;
         if data["schema"] == "roblox-stats-memory-v1" {
             stats_memory(&data, limit, readings)?
-        } else if data.get("Frames").is_some() {
+        } else if data["Format"] == VIEWER_FORMAT {
             frame_memory(&data, limit, readings)?
         } else {
             bail!("expected roblox-stats-memory-v1 or MicroProfiler viewer-data JSON");
@@ -742,7 +933,7 @@ mod tests {
     fn sampled_intervals_and_complete_ordered_window() {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path().canonicalize().unwrap();
-        let fixture = include_str!("../../tests/fixtures/profiler-window.json");
+        let fixture = include_str!("../../tests/fixtures/microprofiler-viewer-data.json");
         fs::write(root.join("dump.json"), fixture).unwrap();
         let mut query = args("dump.json");
         let result = frames(&root, &query).unwrap();
@@ -750,6 +941,7 @@ mod tests {
         assert_eq!(result["coverage"], "sample");
         assert_eq!(result["markers"][0]["name"], "Spatial/B08/box");
         assert_eq!(result["markers"][0]["completed"], 3);
+        assert_eq!(result["gpu_markers"][0]["name"], "Draw");
         assert!(result["frame_interval_ms"]["p95"].as_f64().unwrap() > 17.);
         query.marker = Some("Spatial/B08/box".into());
         assert_eq!(
@@ -759,40 +951,35 @@ mod tests {
         query.expected_frames = Some(3);
         assert!(frames(&root, &query).is_err());
         let mut dump: Value = serde_json::from_str(fixture).unwrap();
-        dump["TimerInfo"] = json!([{"id": 1,"name":"Spatial/B08/box/1"},{"id": 2,"name":"Spatial/B08/box/2"},{"id": 3,"name":"Spatial/B08/box/3"}]);
+        dump["Timers"] = json!([
+            {"Id":0,"Name":"Spatial/B08/box/1"},{"Id":1,"Name":"Draw"},
+            {"Id":2,"Name":"Spatial/B08/box/2"},{"Id":3,"Name":"Spatial/B08/box/3"}
+        ]);
         for (index, frame) in dump["Frames"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
             .enumerate()
         {
-            frame["ti"] = json!([[index + 1, index + 1, 0]]);
+            let id = if index == 0 { 0 } else { index + 1 };
+            frame["TimerIds"][0] = json!([id, id]);
         }
         fs::write(root.join("dump.json"), dump.to_string()).unwrap();
         assert_eq!(frames(&root, &query).unwrap()["window"]["coverage"], "full");
-        for (i, frame) in dump["Frames"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .enumerate()
-        {
-            frame["absolute_frame_id"] = json!(900 + i);
-            frame["frame_id"] = json!(1 + i);
-        }
         query.spike_ms = Some(16.);
         fs::write(root.join("dump.json"), dump.to_string()).unwrap();
         let observed = frames(&root, &query).unwrap();
         assert_eq!(observed["spikes"][0]["absolute_frame_id"], 900);
         assert_eq!(observed["spikes"][0]["frame_id"], 1);
-        dump["Frames"][2]["absolute_frame_id"] = json!(904);
+        dump["Harness"]["Frames"][2]["AbsoluteFrameId"] = json!(904);
         fs::write(root.join("dump.json"), dump.to_string()).unwrap();
         assert!(frames(&root, &query).is_err());
-        dump["Frames"][2]["absolute_frame_id"] = json!(902);
-        dump["Frames"][0]["ti"] = json!([[2, 2, 0]]);
-        dump["Frames"][1]["ti"] = json!([[1, 1, 0]]);
+        dump["Harness"]["Frames"][2]["AbsoluteFrameId"] = json!(902);
+        dump["Frames"][0]["TimerIds"][0] = json!([2, 2]);
+        dump["Frames"][1]["TimerIds"][0] = json!([0, 0]);
         fs::write(root.join("dump.json"), dump.to_string()).unwrap();
         assert!(frames(&root, &query).is_err());
-        dump["Frames"][0]["tt"] = json!([[1]]);
+        dump["Frames"][0]["Types"][0] = json!([1]);
         fs::write(root.join("dump.json"), dump.to_string()).unwrap();
         assert!(frames(&root, &args("dump.json")).is_err());
     }
@@ -838,19 +1025,28 @@ mod tests {
         let single = stats_memory(&capture, 1, None).unwrap();
         assert_eq!(single["tag_status"], "unavailable");
         assert!(single["total_mb"]["delta"].is_null());
-        let dump = json!({"Frames":[{"framestart":0,"frameend":16,"usedmemorymb":3792.0,"freememorymb":2184.1},
-            {"framestart":16,"frameend":32,"usedmemorymb":3795.0,"freememorymb":2180.}]});
-        let memory = frame_memory(&dump, 32, None).unwrap();
-        assert_eq!(memory["used_mb"]["delta"], 3.);
-        assert_eq!(memory["free_mb"]["first"], 2184.1);
-        let modern = json!({"LibMP":true,"Frames":[{"frame_id":1,"framestart":0,"frameend":16,"used_memory_bytes":2048,"free_memory_bytes":4096},{"frame_id":2,"framestart":16,"frameend":32,"used_memory_bytes":2560,"free_memory_bytes":3584}],
-            "LibMPCounters":[{"name":"/memory/Luau/heap","frame_id":2,"value_bytes":1024}]});
-        let memory = frame_memory(&modern, 1, None).unwrap();
-        assert_eq!(memory["unit"], "bytes");
-        assert_eq!(memory["used_bytes"]["delta"], 512.);
-        assert_eq!(memory["sample_count"], 2);
-        assert_eq!(memory["counters"][0]["frame_id"], 2);
-        let empty = json!({"Frames":[{"framestart":0,"frameend":16}]});
-        assert!(frame_memory(&empty, 32, None).is_err());
+    }
+
+    #[test]
+    fn package_history_distinguishes_observed_and_filled_memory_samples() {
+        let mut data: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/microprofiler-viewer-data.json"
+        ))
+        .unwrap();
+        data["Harness"]["Memory"][0]["Samples"] = json!([
+            {"FrameId":3,"Value":309},{"FrameId":1,"Value":300}
+        ]);
+        let observed = frame_memory(&data, 4, None).unwrap();
+        assert_eq!(observed["coverage"], "observed_counter_samples");
+        assert_eq!(observed["sample_count"], 2);
+        assert_eq!(observed["counters"][0]["value_bytes"], 309);
+        assert_eq!(observed["counters"][0]["absolute_frame_id"], 902);
+        data.as_object_mut().unwrap().remove("Harness");
+        let fallback = frame_memory(&data, 4, None).unwrap();
+        assert_eq!(fallback["coverage"], "viewer_history_estimate");
+        assert_eq!(fallback["counter_count"], 1);
+        assert_eq!(fallback["counters"][0]["name"], "/memory/Luau/heap");
+        assert_eq!(fallback["counters"][0]["peak_bytes"], 323);
+        assert_eq!(fallback["sample_count"], 3);
     }
 }

@@ -1,6 +1,8 @@
 --!optimize 2
 --!strict
 
+-- Pools of cloned instances with constant-time get and release.
+
 -- 04/20/26
 -- @t003z
 -- perf: O(1) Get/Release via free-stack

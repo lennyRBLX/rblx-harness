@@ -77,7 +77,8 @@ local function makeOutline(z: number, color: Color3, thickness: number, transpar
 	return frame
 end
 
-function module.Clicker(z: number, tweenedSize: UDim2?)
+-- Creates a pulsing clicker image at the given ZIndex.
+function module.Clicker(z: number, tweenedSize: UDim2?): ImageLabel
 	local holder = Instance.new("ImageLabel")
 	holder.Name = "Clicker"
 	holder.BackgroundTransparency = 1
@@ -112,7 +113,8 @@ local function paddedRect(target: GuiObject, padding: number)
 	return x, y, w, h
 end
 
-function module.Spotlight(target: GuiObject, options: Options?)
+-- Dims the screen around the target with an outline; returns a teardown function.
+function module.Spotlight(target: GuiObject, options: Options?): () -> ()
 	assert(target and target:IsA("GuiObject"), "Spotlight target must be a GuiObject")
 	options = options or {}
 	local generateDim = options.generateDim ~= false

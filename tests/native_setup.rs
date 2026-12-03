@@ -188,18 +188,23 @@ fn project_setup_installs_shared_rules_and_preserves_tool_reference() {
         assert!(agents.contains(section), "missing {section}");
     }
     assert!(agents.ends_with("# Local instructions\n\nKeep this.\n"));
-    assert!(agents.lines().any(|line| line == "@TOOLS.md"));
+    let pointers = "[TOOLS.md](TOOLS.md) indexes project and harness commands; read the entry a task needs.\n[PACKAGES.md](PACKAGES.md) indexes shared modules and public types; check it before writing a helper.\n\n";
+    assert!(agents.contains(pointers));
+    assert!(!agents.lines().any(|line| line == "@TOOLS.md"));
     assert_eq!(read(root, "CLAUDE.md"), "@AGENTS.md\n");
 
     let tools = read(root, "TOOLS.md");
     assert!(tools.contains("rblx-harness/TOOLS.md#conventions"));
+    assert!(tools.contains("<!-- BEGIN rblx-harness tools -->\n## harness\n"));
+    assert!(tools.contains("| Find code | `find_function` | Use before writing a helper"));
+    assert!(read(root, "PACKAGES.md").starts_with("# Packages\n"));
     let customized = format!("{tools}\n## Project tool\n");
     put(root, "TOOLS.md", &customized);
 
     let local_prefix = "# More local instructions\n\nKeep this too.\n\n";
     let legacy_agents = agents
         .replace(&format!("{rule}\n\n"), "")
-        .replace("@TOOLS.md\n\n", "");
+        .replace(pointers, "@TOOLS.md\n\n");
     put(root, "AGENTS.md", &format!("{local_prefix}{legacy_agents}"));
     let legacy_claude = "<!-- BEGIN rblx-harness Claude Code import -->\n@AGENTS.md\n\nDelegate specialist work to the matching project subagent; do not perform it inline.\n<!-- END rblx-harness Claude Code import -->\n";
     put(root, "CLAUDE.md", legacy_claude);

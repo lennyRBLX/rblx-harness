@@ -1,4 +1,7 @@
+-- Fills labels with a developer product's Robux price.
 local ROBUX_SIGN = "\238\128\130"
+
+type PriceLabel = TextLabel | TextButton | ProximityPrompt
 
 local MarketplaceService = game:GetService("MarketplaceService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -7,7 +10,13 @@ local Commatize = require(ReplicatedStorage.Packages.Commatize)
 local Translate = require(ReplicatedStorage.Packages.Translate)
 local Retry = require(ReplicatedStorage.Packages.Retry)
 
-return function(label: TextLabel | TextButton | ProximityPrompt | { [number]: TextLabel | TextButton | ProximityPrompt }, format: (sign: string, price: string) -> string, id: number, noCommas: boolean?)
+-- Fetches the product price in the background and writes the formatted text to each label.
+return function(
+	label: PriceLabel | { [number]: PriceLabel },
+	format: (sign: string, price: string) -> string,
+	id: number,
+	noCommas: boolean?
+): ()
 	task.defer(function()
 		local success, info = Retry(30, 6, function()
 			return MarketplaceService:GetProductInfo(id, Enum.InfoType.Product)

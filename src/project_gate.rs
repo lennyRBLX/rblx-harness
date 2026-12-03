@@ -237,6 +237,7 @@ pub fn validate(root: &Path) -> Vec<String> {
             errors.push(format!("harness tool is absent: {p}"));
         }
     }
+    errors.extend(crate::docs::check(&root));
     errors
 }
 pub fn run(args: &[OsString]) -> anyhow::Result<i32> {

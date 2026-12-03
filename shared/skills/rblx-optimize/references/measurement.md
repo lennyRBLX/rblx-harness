@@ -5,10 +5,28 @@
 Use the project's `rblx_harness` MCP tools. Pass project-relative paths for saved artifacts.
 
 - **Luau CPU.** Call `script_hotspots` on a Script Profiler v2 JSON export. Self time belongs to the function and inclusive time includes its callees. To trace a sampled stack, call `profile_flamegraph` with `format="script"`. Map a reported script and line to its source with `find_function`. For capture code, use `harness profile luau --emit-harness client`, selecting `server` or `both` for those workloads. [Roblox Script Profiler](https://create.roblox.com/docs/studio/optimization/scriptprofiler)
-- **Frame time.** For recent CPU frame intervals in Studio, call `microprofiler_snapshot` on the selected Studio and datamodel. For a saved MicroProfiler dump, call `profile_frames` to inspect spikes and verify marker coverage. Look up observed timer names with `microprofiler_scopes`. To see where scope time went, call `profile_flamegraph` with `format="microprofiler"`. It selects the non-GPU thread with the most measured scope time. Supply `thread` to inspect a specific CPU thread. Width is elapsed time in complete scopes on that thread. Use the reported partial counts when interpreting coverage. [Capture procedure](../../rblx-test/references/captures.md)
-- **Memory.** Call `studio_stats` on the selected running client or server. Save its returned capture as JSON and use `profile_memory` for total MB, tag changes and instance counts. The same tool reads available memory counters in a MicroProfiler dump, or ranks `/memory/` counters in a Counters CSV snapshot. Check the returned units and available tags. Parent counters can include their children. [Roblox Stats](https://create.roblox.com/docs/reference/engine/classes/Stats) · [Counters mode](https://create.roblox.com/docs/performance-optimization/microprofiler/modes#counters-mode)
-- **Memory comparison.** Give `profile_memory` a candidate `path` and a `baseline_path` from the same source, place and Studio side where recorded. Each delta uses the last available reading for that metric, which can precede the capture endpoint. Missing observations have null deltas. Review categories by signed growth and compare steady workloads across several captures before attributing retention.
-- **Instrumentation.** When engine labels leave attribution open, add a [named scope](../../rblx-writer/references/runtime.md) around the suspected work. Use the [workload timer](../../rblx-test/references/procedure.md#runner-and-measurements) for paired cases or the [elapsed-time clock](../../rblx-writer/references/luau.md) for one block. Client Render Stats provide draw-call and triangle counts.
+- **Frame time.** Use `microprofiler_snapshot` for a live window and `profile_frames` for intervals, spikes and marker coverage in saved viewer-data JSON. [Capture procedure](../../rblx-test/references/captures.md)
+- **Memory.** Use `profile_memory` on a capture's viewer-data JSON for per-category leaf counters in that window. It also reads existing Counters CSV archives. Use `studio_stats` for long trends in total memory and instance counts. Save its result as JSON for `profile_memory`.
+- **Memory comparison.** Supply a candidate `path` and a `baseline_path` from the same source. Deltas use the last available reading for each metric, which may precede the endpoint. Missing observations have null deltas.
+- **Instrumentation.** Use the [workload timer](../../rblx-test/references/procedure.md#runner-and-measurements) for paired cases and the [elapsed-time clock](../../rblx-writer/references/luau.md) for one block. Client Render Stats provide draw-call and triangle counts.
+
+## Find frame-time issues
+
+- Analyze spikes and steady cost separately within one capture window. Use frames with full event coverage for attribution. Flag partial frames and frames with unmatched or open scopes.
+- Inspect the worst frames' CPU, GPU and script scopes from `AnalyzeFrame`. Look up observed engine labels with `microprofiler_scopes`.
+- Inclusive and multi-thread totals measure work volume. Use `profile_flamegraph` with `format="microprofiler"` and `thread` to check a scope's share of one CPU thread's frame time. Width represents completed scope durations. Stop at the first dominant cause.
+- Judge GPU load by GPU active time. Keep CPU and GPU timelines separate and use GPU frame bounds as timing context.
+
+## Find memory issues
+
+- Read leaf counters by category. Parent counters include their children. Keep startup separate from steady state and peak memory separate from retained memory.
+- Attribute retention when growth survives cleanup across several steady samples.
+
+## Resolve
+
+- Reduce work or frequency first, then batch engine calls or use a cheaper equivalent API. Tune Luau last. Use the [engine cost](engine-costs.md) and [Luau cost](luau-costs.md) references to choose a change.
+- Re-measure and count gains that exceed baseline variation. Recheck peak frames and retention. Stop when the workload meets its budget.
+- Report before and after values with units, regular and absolute frame IDs, window and side. Label estimates.
 
 ## Cost comparisons
 

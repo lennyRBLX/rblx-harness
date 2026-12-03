@@ -1,38 +1,71 @@
-local LibMP = require("@rbx/LibMP")
+local function fromRunner(capture, request, http)
+	local driver = game
+	for _, name in request.runner_path do
+		driver = assert(driver:FindFirstChild(name), "Cannot find profiling test driver: " .. name)
+	end
+	local run = driver:GetAttribute("RunId")
+	assert(not run or run == request.run_id, "Profiling test RunId does not match")
+	local folder = driver:FindFirstChild(capture.RunnerFolder)
+	if not folder then
+		assert(request.action == "status", "Runner capture has expired")
+		assert(driver:GetAttribute("ProfilerState") ~= "saved", "Runner capture is already saved")
+		return http:JSONEncode({ status = "pending" })
+	end
+	assert(folder:GetAttribute("RunId") == request.run_id, "Profiling test RunId does not match")
 
-local function readFrames(session, count)
-	local first = session:GetFrameIdMin()
-	local last = session:GetFrameIdMax()
-	if first == 0 and last == 0 then
-		return { available_frames = 0 }
+	local status = folder:GetAttribute("Status")
+	if request.action == "status" then
+		local sizes
+		if status == "complete" then
+			sizes = {}
+			for _, export in folder:GetChildren() do sizes[export.Name] = export:GetAttribute("Size") end
+		end
+		return http:JSONEncode({ status = status, error = folder:GetAttribute("Error"), sizes = sizes })
 	end
-	assert(first > 0 and last >= first, "Invalid MicroProfiler frame range")
-	local tickToMs = session:FetchGlobalDesc().TickToMsCpu
-	assert(tickToMs > 0, "Missing CPU clock scale in MicroProfiler snapshot")
-	local frames = {}
-	for id = math.max(first, last - count + 1), last do
-		local frame = session:GetFrameDesc(id)
-		assert(frame and frame:FrameId() == id, "Missing MicroProfiler frame descriptor")
-		local ticks = frame:TickEndCpu() - frame:TickStartCpu()
-		assert(ticks >= 0, "Invalid MicroProfiler CPU frame interval")
-		table.insert(frames, {
-			frame_id = id,
-			absolute_frame_id = frame:FrameAbsoluteId(),
-			cpu_ms = ticks * tickToMs,
-			incomplete = frame:IsIncomplete(),
-			paused = frame:IsPaused(),
-		})
+
+	assert(status == "complete", "MicroProfiler capture is still running")
+	if request.action == "read" then
+		local export = assert(folder:FindFirstChild(request.kind), "Unknown profiler export")
+		local chunk = assert(export:FindFirstChild(tostring(request.first)), "Missing profiler export chunk")
+		return chunk.Value
+	elseif request.action == "release" then
+		folder:Destroy()
+		driver:SetAttribute("ProfilerState", "saved")
+		return "released"
 	end
-	return { available_frames = last - first + 1, frames = frames }
+	error("Unknown profiler capture action")
 end
 
-return function(count)
-	assert(LibMP.Control:IsBackendReady(), "Studio MicroProfiler backend is unavailable")
-	local snapshot = LibMP.Control:CaptureToBufferSync()
-	assert(snapshot and buffer.len(snapshot) > 0, "Studio has no MicroProfiler snapshot")
-	local session = assert(LibMP.Session.OpenFromBuffer(snapshot), "Cannot open Studio MicroProfiler snapshot")
-	local ok, report = pcall(readFrames, session, count)
-	session:Dispose()
-	if not ok then error(report, 0) end
-	return game:GetService("HttpService"):JSONEncode(report)
+return function(capture, request)
+	local http = game:GetService("HttpService")
+	if request.runner_path then return fromRunner(capture, request, http) end
+
+	local key = request.token
+	if request.action == "start" then
+		local entry = capture.Stage(key)
+		task.defer(capture.RunAsync, entry, request.side, request.seconds, request.frames)
+		return "started"
+	end
+
+	local entry = assert(capture.Get(key), "MicroProfiler capture expired")
+	if request.action == "status" then
+		local sizes
+		if entry.exports then
+			sizes = {}
+			for kind, export in entry.exports do
+				sizes[kind] = #export
+			end
+		end
+		return http:JSONEncode({ status = entry.status, error = entry.error, sizes = sizes })
+	end
+
+	assert(entry.status == "complete", "MicroProfiler capture is still running")
+	if request.action == "read" then
+		local export = assert(entry.exports[request.kind], "Unknown profiler export")
+		return string.sub(export, request.first, request.last)
+	elseif request.action == "release" then
+		capture.Release(key)
+		return "released"
+	end
+	error("Unknown profiler capture action")
 end

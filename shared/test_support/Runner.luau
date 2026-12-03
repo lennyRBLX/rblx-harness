@@ -1,6 +1,7 @@
 -- Owns readiness, bounded execution, capture control, collection and cleanup.
 local RunService = game:GetService("RunService")
 local Codec = require(script.Parent.Codec)
+local MicroProfilerCapture = require(script.Parent.MicroProfilerCapture)
 local Runner = {}
 
 local function bound(value, default, maximum)
@@ -15,7 +16,6 @@ function Runner.run(driver, spec)
 	local run = assert(driver:GetAttribute("RunId"), "RunId required")
 	local timeout = bound(spec.timeout, 60, 600)
 	local readyTimeout = bound(spec.readyTimeout, 30, 600)
-	local captureTimeout = bound(spec.captureTimeout, 30, 120)
 	local collectionTimeout = bound(spec.collectionTimeout, 30, 300)
 	local cleanupTimeout = bound(spec.cleanupTimeout, 5, 30)
 	local spikeLimit = bound(spec.spikeLimit, 128, 256)
@@ -98,7 +98,6 @@ function Runner.run(driver, spec)
 		return metric
 	end
 	function context:observe(metric, seconds)
-		assert(state ~= "capture-waiting", "capture samples must not alter measurement totals")
 		assert(seconds == seconds and seconds >= 0 and seconds <= 600, "invalid duration")
 		local duration = math.floor(seconds * 1000000 + 0.5)
 		metric.count += 1
@@ -117,11 +116,11 @@ function Runner.run(driver, spec)
 		self:observe(metric, os.clock() - begin)
 	end
 	function context:scope(method, workload, index)
-		return "Harness/" .. run .. "/" .. spec.id .. "/" .. method .. "/" .. workload .. "/" .. (if state == "capture-waiting" then "sample" else "measurement") .. "/" .. tostring(index)
+		return "Harness/" .. run .. "/" .. spec.id .. "/" .. method .. "/" .. workload .. "/measurement/" .. tostring(index)
 	end
 	setState("readiness")
 	driver:SetAttribute("WorkloadState", "unexecuted")
-	driver:SetAttribute("ProfilerState", if spec.capture then "awaiting-capture" else "not-required")
+	driver:SetAttribute("ProfilerState", if spec.capture then "pending" else "not-required")
 	local function waitFlag(flag, seconds)
 		local deadline = os.clock() + seconds
 		repeat
@@ -156,6 +155,19 @@ function Runner.run(driver, spec)
 			end
 			setState("measurement")
 			driver:SetAttribute("WorkloadState", "running")
+			local capture
+			if spec.capture then
+				local options = spec.capture
+				local seconds = bound(options.seconds, 0.5, 5)
+				assert(seconds >= 0.05, "profiler window must be at least 0.05 seconds")
+				local frames = bound(options.frames, 32, 256)
+				assert(frames % 1 == 0, "profiler frame limit must be a whole number")
+				capture = MicroProfilerCapture.Stage(driver, run)
+				driver:SetAttribute("ProfilerState", "capturing")
+				task.spawn(MicroProfilerCapture.RunAsync, capture, if side == "SERVER" then "Server" else "Client", seconds, frames)
+				while capture.status == "pending" do task.wait() end
+				assert(capture.status == "recording", capture.error or "profiler stopped before workload")
+			end
 			local begin = os.clock()
 			spec.workload(context)
 			local window = math.floor((os.clock() - begin) * 1000000 + 0.5)
@@ -163,17 +175,13 @@ function Runner.run(driver, spec)
 				if metric.kind == "script" or metric.kind == "scheduling" then metric.window = window end
 			end
 			driver:SetAttribute("WorkloadState", "complete")
-			if spec.capture then
-				setState("capture-waiting")
-				print(prefix .. "CTRL|PAUSE NOW FOR MICROPROFILER")
-				local deadline = os.clock() + captureTimeout
-				repeat
-					if driver:GetAttribute("Cancel") then error("cancelled", 0) end
-					if driver:GetAttribute("CaptureDone") then break end
-					if spec.continueCapture then spec.continueCapture(context) end
-					task.wait()
-				until os.clock() >= deadline
-				driver:SetAttribute("ProfilerState", "awaiting-review")
+			if capture then
+				setState("capture")
+				while capture.status == "recording" or capture.status == "exporting" do task.wait() end
+				assert(capture.status == "complete", capture.error or "profiler capture failed")
+				if driver:GetAttribute("ProfilerState") ~= "saved" then
+					driver:SetAttribute("ProfilerState", "available")
+				end
 			end
 		end)
 		workerError = if ok then nil else why
@@ -184,6 +192,7 @@ function Runner.run(driver, spec)
 		task.wait(0.05)
 	end
 	if not workerDone then
+		-- Capture owns a separate thread so workload cancellation cannot skip profiler cleanup.
 		task.cancel(worker)
 		result.status = if driver:GetAttribute("Cancel") then "cancelled" else "timeout"
 		result.reason = result.status .. " in " .. state
@@ -194,6 +203,10 @@ function Runner.run(driver, spec)
 	else
 		result.status = if result.failed > 0 then "fail" elseif result.passed > 0 then "pass" else "unrun"
 		if result.status == "pass" then result.reason = "-" end
+	end
+	if spec.capture and result.status ~= "pass" then
+		local capture = MicroProfilerCapture.Get(driver)
+		if not capture or capture.status == "failed" then driver:SetAttribute("ProfilerState", "failed") end
 	end
 	if started and driver:GetAttribute("WorkloadState") ~= "complete" then driver:SetAttribute("WorkloadState", result.status) end
 	setState("collection")
@@ -213,7 +226,7 @@ function Runner.run(driver, spec)
 	else
 		print(prefix .. "FAIL|" .. Codec.reason(records))
 	end
-	-- Capture saving/retrieval owns Play. A collection timeout is not a Stop request.
+	-- Keep the run available for evidence collection.
 	local waitOk, collected = pcall(waitFlag, "Collected", collectionTimeout)
 	collected = waitOk and collected
 	driver:SetAttribute("CollectionState", if driver:GetAttribute("Cancel") then "cancelled" elseif collected then "complete" else "timeout")

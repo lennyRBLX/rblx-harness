@@ -1,3 +1,4 @@
+-- ProfileStore-backed player data sessions, setup hooks and cross-server messages.
 const CLEANUP_PLAYER = "PlayerData.Player"
 const SAVE_RETRY_SECONDS = 30
 const DEFAULT_STATE = {}
@@ -28,6 +29,8 @@ const Setups = {
 
 -- Default's schema and each export type are generated together by data_write.
 export type Data = typeof(Default)
+type Phase = "Pre" | "Post"
+type Setup = (player: Player, subtree: any) -> ()
 
 const m = {
 	__players = {},
@@ -225,18 +228,21 @@ function m:playerAdded(player)
 end
 
 -- functions
+-- Returns the player's runtime state, if tracked.
 function m:GetState(player: Player): PlayerDataTypes.RuntimeState?
 	return self.__players[player]
 end
 
-function m:AddSetup(phase, fn, errorId)
+-- Adds a setup callback run with the owner's subtree before or after defaults are filled.
+function m:AddSetup(phase: Phase, fn: Setup, errorId: string): ()
 	assert(phase == "Pre" or phase == "Post", "PlayerData.AddSetup | phase must be \"Pre\" or \"Post\"")
 	assert(typeof(fn) == "function", "PlayerData.AddSetup | fn must be a function")
 	assert(typeof(errorId) == "string" and ownerOf(errorId), "PlayerData.AddSetup | errorId must be \"Service.method\"")
 	table.insert(Setups[phase], { fn = fn, errorId = errorId, alive = true })
 end
 
-function m:RemoveSetup(phase, fn)
+-- Removes every registration of the setup callback from the phase.
+function m:RemoveSetup(phase: Phase, fn: Setup): ()
 	assert(phase == "Pre" or phase == "Post", "PlayerData.RemoveSetup | phase must be \"Pre\" or \"Post\"")
 	assert(typeof(fn) == "function", "PlayerData.RemoveSetup | fn must be a function")
 
@@ -249,7 +255,8 @@ function m:RemoveSetup(phase, fn)
 	end
 end
 
-function m:Send(userId, kind, data)
+-- Sends a message to the user's profile; returns whether it was delivered.
+function m:Send(userId: number, kind: string, data: { [any]: any }): boolean
 	assert(typeof(kind) == "string" and kind ~= "", "PlayerData.Send | kind must be a string")
 	assert(typeof(data) == "table", "PlayerData.Send | data must be a table")
 
@@ -261,12 +268,14 @@ function m:Send(userId, kind, data)
 	return success and problem == true
 end
 
-function m:Valid(player)
+-- Returns whether the player has an active loaded profile.
+function m:Valid(player: Player): boolean
 	const profile = Profiles[player]
 	return profile and profile:IsActive() or false
 end
 
-function m:Get(player, owner)
+-- Returns the owner service's data subtree for the player, or nil when not loaded.
+function m:Get(player: Player, owner: string): any
 	assert(typeof(owner) == "string" and owner ~= "", "PlayerData.Get | owner must be script.Name")
 
 	const profile = Profiles[player]
@@ -279,7 +288,8 @@ function m:Get(player, owner)
 	return serviceData
 end
 
-function m:AwaitSave(player, owner, predicate)
+-- Saves until the predicate holds for the owner's saved subtree; returns whether it did.
+function m:AwaitSave(player: Player, owner: string, predicate: (saved: any) -> boolean): boolean
 	assert(typeof(owner) == "string" and owner ~= "", "PlayerData.AwaitSave | owner must be script.Name")
 	assert(typeof(predicate) == "function", "PlayerData.AwaitSave | predicate must be a function")
 
@@ -337,7 +347,8 @@ function m:AwaitSave(player, owner, predicate)
 	return success and result
 end
 
-function m:View(userId)
+-- Returns a user's stored profile data without starting a session.
+function m:View(userId: number): Data?
 	const success, profile = pcall(Store.GetAsync, Store, tostring(userId))
 	if not success then
 		warn("PlayerData.View | " .. tostring(userId) .. " | " .. tostring(profile))
@@ -347,7 +358,8 @@ function m:View(userId)
 	return profile and profile.Data or nil
 end
 
-function m:Start()
+-- Starts profile sessions for current and joining players.
+function m:Start(): ()
 	for _, player in Players:GetPlayers() do
 		task.spawn(self.playerAdded, self, player)
 	end

@@ -1,4 +1,4 @@
 interface:
   display_name: "Roblox Optimize"
   short_description: "Assess Roblox CPU, memory, and data representation costs"
-  default_prompt: "Use $rblx-optimize to assess this source, plan, or capture for material performance costs."
+  default_prompt: "Use $rblx-optimize to assess this workload. Reuse saved viewer-data or capture with microprofiler_snapshot. Read window memory with profile_memory and long trends with studio_stats. Keep source and place read-only. Apply the profiling and measurement rules."

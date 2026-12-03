@@ -1,3 +1,4 @@
+-- Remote creation on the server and remote lookup on the client.
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 

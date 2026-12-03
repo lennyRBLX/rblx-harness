@@ -81,19 +81,29 @@ local function broadcast(self, method: string, entity: Player | Model, name: str
 end
 
 -- functions
-function m:Play(entity: Player | Model, name: string, ...)
+-- Fires a one-shot effect on the entity to every client; returns whether it was sent.
+function m:Play(entity: Player | Model, name: string, ...: any): boolean
 	return broadcast(self, "Play", entity, name, ...)
 end
 
-function m:Activate(entity: Player | Model, name: string, ...)
+-- Starts a sustained effect on the entity for every client; returns whether it was sent.
+function m:Activate(entity: Player | Model, name: string, ...: any): boolean
 	return broadcast(self, "Activate", entity, name, ...)
 end
 
-function m:Deactivate(entity: Player | Model, name: string, ...)
+-- Stops a sustained effect on the entity for every client; returns whether it was sent.
+function m:Deactivate(entity: Player | Model, name: string, ...: any): boolean
 	return broadcast(self, "Deactivate", entity, name, ...)
 end
 
-function m:Call(filter: { Type: string, [number]: Player }, fromEntity: Player | Model, name: string, method: string, ...)
+-- Sends an effect method to the players the Include or Exclude filter selects.
+function m:Call(
+	filter: { Type: string, [number]: Player },
+	fromEntity: Player | Model,
+	name: string,
+	method: string,
+	...: any
+): boolean
 	assert(typeof(filter) == "table" and typeof(filter.Type) == "string", "Effects.Call | filter must be an table and include Type")
 	assert(
 		typeof(fromEntity) == "Instance" and (fromEntity:IsA("Player") or fromEntity:IsA("Model")),
@@ -130,7 +140,8 @@ function m:Call(filter: { Type: string, [number]: Player }, fromEntity: Player |
 	return true
 end
 
-function m:Start()
+-- Starts the service; it needs no startup work.
+function m:Start(): ()
 
 end
 

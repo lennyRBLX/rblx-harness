@@ -7,18 +7,23 @@ local perframe = {}
 
 local FRAME_EVENTS = { Heartbeat = true, Stepped = true, RenderStepped = true, PreRender = true, PreSimulation = true, PostSimulation = true }
 
+function perframe.isEventConnection(node)
+	local target = node.func
+	if target.tag ~= "indexname" or (target.index.text ~= "Connect" and target.index.text ~= "ConnectParallel") then
+		return false
+	end
+	local event = target.expression
+	return event.tag == "indexname" and FRAME_EVENTS[event.index.text] == true
+end
+
 function perframe.bodies(ast)
 	local out = {}
 	local v = visitor.create()
 	v.visitExprCall = function(node)
-		local f = node.func
-		if f.tag == "indexname" and (f.index.text == "Connect" or f.index.text == "ConnectParallel") then
-			local ev = f.expression
-			if ev.tag == "indexname" and FRAME_EVENTS[ev.index.text] then
-				for _, pair in node.arguments do
-					if pair.node.tag == "function" then
-						table.insert(out, pair.node.body)
-					end
+		if perframe.isEventConnection(node) then
+			for _, pair in node.arguments do
+				if pair.node.tag == "function" then
+					table.insert(out, pair.node.body)
 				end
 			end
 		end

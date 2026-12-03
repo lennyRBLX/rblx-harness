@@ -23,6 +23,9 @@ const PlayerData = require(ServerScriptService.Services.PlayerData)
 
 const PaymentsTypes = require(ReplicatedStorage.Types.Payments)
 
+type Product = { Name: string, ProductId: number, [string]: any }
+type PurchaseCallback = (player: Player, receiptInfo: { [string]: any }) -> boolean
+
 const ProcessingPurchases = {}
 
 const m = {
@@ -163,11 +166,13 @@ function m:playerAdded(player)
 end
 
 -- functions
+-- Returns the player's runtime state, if tracked.
 function m:GetState(player: Player): PaymentsTypes.RuntimeState?
 	return self.__players[player]
 end
 
-function m:GetProducts()
+-- Returns the developer products, fetching and caching them on first success.
+function m:GetProducts(): { Product }
 	const result = self.Products or {}
 	if #result > 0 then
 		return result
@@ -199,7 +204,8 @@ function m:GetProducts()
 	return products
 end
 
-function m:GetProduct(name)
+-- Returns the developer product with the given name, if any.
+function m:GetProduct(name: string): Product?
 	const products = self:GetProducts()
 	for _, product in products do
 		if product.Name == name then
@@ -210,7 +216,8 @@ function m:GetProduct(name)
 	return nil
 end
 
-function m:ValidProduct(id)
+-- Returns whether the ID belongs to a developer product.
+function m:ValidProduct(id: number): boolean
 	if self.ValidIDs[id] then
 		return true
 	end
@@ -226,7 +233,8 @@ function m:ValidProduct(id)
 	return false
 end
 
-function m:OwnsGamepass(player, id)
+-- Returns whether the player owns the game pass, caching ownership in profile data.
+function m:OwnsGamepass(player: Player, id: number): boolean
 	assert(typeof(player) == "Instance" and player:IsA("Player"), "Payments.OwnsGamepass | player must be an instance and a player")
 	assert(typeof(id) == "number", "Payments.OwnsGamepass | id must be a number")
 
@@ -260,7 +268,8 @@ function m:OwnsGamepass(player, id)
 	return result
 end
 
-function m:OnPurchase(id, callback)
+-- Sets the single atomic grant callback for a product ID.
+function m:OnPurchase(id: number, callback: PurchaseCallback): ()
 	assert(type(callback) == "function", "Payments.OnPurchase | callback must be a function")
 
 	const callbacks = self.PurchaseCallbacks[id]
@@ -273,7 +282,8 @@ function m:OnPurchase(id, callback)
 	self.PurchaseCallbacks[id] = { callback }
 end
 
-function m:RemoveOnPurchase(id, callback)
+-- Removes the grant callback for a product ID.
+function m:RemoveOnPurchase(id: number, callback: PurchaseCallback): ()
 	const callbacks = self.PurchaseCallbacks[id]
 	if callbacks then
 		const index = table.find(callbacks, callback)
@@ -283,7 +293,8 @@ function m:RemoveOnPurchase(id, callback)
 	end
 end
 
-function m:PromptPurchase(player, id)
+-- Prompts the player to buy the product or game pass; returns the pcall results.
+function m:PromptPurchase(player: Player, id: number?): (boolean, ...any)
 	if not id then
 		return false
 	elseif self:ValidProduct(id) then
@@ -293,7 +304,8 @@ function m:PromptPurchase(player, id)
 	end
 end
 
-function m:Start()
+-- Tracks players and installs the receipt processor.
+function m:Start(): ()
 	for _, player in Players:GetPlayers() do
 		task.spawn(self.playerAdded, self, player)
 	end

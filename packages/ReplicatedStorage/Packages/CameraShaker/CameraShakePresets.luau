@@ -96,6 +96,68 @@ local CameraShakePresets = {
 	end;
 	
 	
+	BigBump = function()
+		local c = CameraShakeInstance.new(2.5, 4, 0.1, 0.75)
+		c.PositionInfluence = Vector3.new(0.8, 0.8, 0.8)
+		c.RotationInfluence = Vector3.new(1, 1, 1)
+		return c
+	end;
+
+	SmallBump = function()
+		local c = CameraShakeInstance.new(2.5, 4, 0.1, 0.75)
+		c.PositionInfluence = Vector3.new(0.01, 0.01, 0.01)
+		c.RotationInfluence = Vector3.new(.5, .5, .5)
+		return c
+	end;
+
+	SmallestBump = function()
+		local c = CameraShakeInstance.new(1.25, 2, 0.05, 0.405)
+		c.PositionInfluence = Vector3.new(0.005, 0.005, 0.005)
+		c.RotationInfluence = Vector3.new(.25, .25, .25)
+		return c
+	end;
+
+	Loop = function()
+		local c = CameraShakeInstance.new(.5, 1, 0.05, 0.35)
+		c.PositionInfluence = Vector3.new(0.01, 0.01, 0.01)
+		c.RotationInfluence = Vector3.new(.25, .25, .25)
+		return c
+	end;
+
+	BumpRemaked = function()
+		local c = CameraShakeInstance.new(2, 5, 0, 1)
+		c.PositionInfluence = Vector3.new(0.2, 0.2, 0.2)
+		c.RotationInfluence = Vector3.new(3, 1, 1)
+		return c
+	end;
+
+	BigExplosion = function()
+		local c = CameraShakeInstance.new(20, 40, 0, 2)
+		c.PositionInfluence = Vector3.new(0.55, 0.55, 0.55)
+		c.RotationInfluence = Vector3.new(5, 2, 2)
+		return c
+	end;
+
+	ReallyBigExplosion = function()
+		local c = CameraShakeInstance.new(30, 50, 0, 1.5)
+		c.PositionInfluence = Vector3.new(1, 1, 1)
+		c.RotationInfluence = Vector3.new(5, 2, 2)
+		return c
+	end;
+
+	SmallExplosion = function()
+		local c = CameraShakeInstance.new(5, 10, 0, 1.5)
+		c.PositionInfluence = Vector3.new(0.15, 0.15, 0.15)
+		c.RotationInfluence = Vector3.new(4, 1, 1)
+		return c
+	end;
+
+	ExplosionNormal = function()
+		local c = CameraShakeInstance.new(5, 10, 0, 1.5)
+		c.PositionInfluence = Vector3.new(3,3,3)
+		c.RotationInfluence = Vector3.new(4, 1, 1)
+		return c
+	end;
 }
 
 

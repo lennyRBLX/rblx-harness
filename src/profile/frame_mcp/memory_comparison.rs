@@ -71,7 +71,7 @@ pub(super) fn compare(
     );
     ensure!(
         before["side"] == after["side"],
-        "Stats captures have different sides"
+        "memory captures have different sides"
     );
     if let (Some(a), Some(b)) = (before["place_id"].as_str(), after["place_id"].as_str()) {
         ensure!(
@@ -215,26 +215,19 @@ mod tests {
     }
 
     #[test]
-    fn microprofiler_reports_observed_metrics_and_exact_full_path_counter_changes() {
+    fn microprofiler_compares_exact_full_path_counter_changes() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        for (name, free) in [("a", None), ("b", Some(27))] {
-            let known_place = if name == "a" { None } else { Some(1) };
-            let data = json!({"GeneralInfo":{"PlaceId":known_place},"Frames":[{"framestart":0,"frameend":1,"usedmemorymb":15,"freememorymb":free},
-                {"framestart":1,"frameend":2,"usedmemorymb":16}]});
-            save(&root, &format!("{name}.json"), &data);
-        }
-        let r = run(&root, "a.json", "b.json", 2).unwrap();
-        assert_eq!(
-            r["comparison"]["metrics"]["free_mb"],
-            json!({"baseline":null,"candidate":27,"delta":null})
-        );
-        assert!(r["comparison"]["baseline_place_id"].is_null());
-        assert_eq!(r["comparison"]["candidate_place_id"], "1");
         let huge = (1u64 << 54) + 64;
         for (name, value) in [("x", huge), ("y", huge - 1)] {
-            let data = json!({"LibMP":true,"Frames":[{"framestart":0,"frameend":1,"used_memory_bytes":value}],
-                "LibMPCounters":[{"name":"/memory/root/heap","value_bytes":value,"frame_id":9},{"name":"/memory/root/heap","value_bytes":0,"frame_id":1}]});
+            let mut data: Value = serde_json::from_str(include_str!(
+                "../../../tests/fixtures/microprofiler-viewer-data.json"
+            ))
+            .unwrap();
+            data["Harness"]["Memory"] = json!([{
+                "Name":"/memory/root/heap",
+                "Samples":[{"FrameId":3,"Value":value},{"FrameId":1,"Value":0}]
+            }]);
             save(&root, &format!("{name}.json"), &data);
             fs::write(
                 root.join(format!("{name}.csv")),
@@ -246,24 +239,16 @@ mod tests {
         }
         let r = run(&root, "x.json", "y.json", 1).unwrap();
         assert_eq!(
-            r["comparison"]["metrics"]["used_bytes"],
-            json!({"baseline":huge,"candidate":huge-1,"delta":-1})
+            r["comparison"]["categories"][0],
+            json!({"name":"/memory/root/heap","baseline":huge,"candidate":huge-1,"delta":-1})
         );
-        assert_eq!(r["comparison"]["categories"][0]["delta"], -1);
         let r = run(&root, "x.csv", "y.csv", 2).unwrap();
         assert_eq!(r["comparison"]["metrics"], json!({}));
         assert_eq!(
             r["comparison"]["categories"][0]["name"],
             "/memory/other/heap"
         );
-        assert_eq!(
-            r["comparison"]["categories"][1],
-            json!({"name":"/memory/root/heap","baseline":huge,"candidate":huge-1,"delta":-1})
-        );
-        assert!(run(&root, "a.json", "x.json", 1)
-            .unwrap_err()
-            .to_string()
-            .contains("source"));
+        assert_eq!(r["comparison"]["categories"][1]["delta"], -1);
         assert!(run(&root, "x.json", "x.csv", 1)
             .unwrap_err()
             .to_string()

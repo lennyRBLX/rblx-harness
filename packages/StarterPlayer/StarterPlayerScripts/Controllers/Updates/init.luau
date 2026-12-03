@@ -48,11 +48,13 @@ function m:update()
 end
 
 -- functions
-function m:IsActive(name)
+-- Returns whether the named update is active.
+function m:IsActive(name: string): boolean
 	return self.Active[name] == true
 end
 
-function m:Start()
+-- Loads update modules and follows the replicated update state.
+function m:Start(): ()
 	stateFolder = ReplicatedStorage:WaitForChild("Updates")
 
 	for _, module in pairs(script:GetChildren()) do

@@ -10,6 +10,8 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Trove = require(ReplicatedStorage.Packages.Trove)
 
+type Info = { _t: typeof(Trove.new()), methods: { [string]: () -> () } }
+
 local m = {
 	Troves = {}
 }
@@ -20,11 +22,13 @@ local function cleanupEntity(entity)
 end
 
 -- functions
-function m:GetInfo(entity: Player | Model)
+-- Returns the entity's cleanup info, if set up.
+function m:GetInfo(entity: Player | Model): Info?
 	return self.Troves[entity]
 end
 
-function m:Setup(entity: Player | Model)
+-- Returns the entity's cleanup info, creating its Trove on first use.
+function m:Setup(entity: Player | Model): Info
 	local info = self:GetInfo(entity)
 	if info then
 		return info
@@ -41,7 +45,13 @@ function m:Setup(entity: Player | Model)
 	return info
 end
 
-function m:Add(entity: Player | Model, cleanup: (entity: Player | Model, arguments: { [number] : any } | nil) -> boolean?, arguments: { [number] : any } | nil, name: string?)
+-- Adds a cleanup callback to the entity's Trove; a named callback is added once.
+function m:Add(
+	entity: Player | Model,
+	cleanup: (entity: Player | Model, arguments: { [number] : any } | nil) -> boolean?,
+	arguments: { [number] : any } | nil,
+	name: string?
+): ()
 	assert(typeof(arguments) == "table" or not arguments, "EntityCleanup.Add | arguments must be a table or nil")
 	
 	local info = self:GetInfo(entity)
@@ -97,7 +107,8 @@ function m:Add(entity: Player | Model, cleanup: (entity: Player | Model, argumen
 	info._t:Add(method)
 end
 
-function m:Remove(entity: Player | Model, name: string)
+-- Removes and runs the named cleanup callback; returns whether it existed.
+function m:Remove(entity: Player | Model, name: string): boolean
 	local info = self:GetInfo(entity)
 	if not info then
 		return false
@@ -112,7 +123,8 @@ function m:Remove(entity: Player | Model, name: string)
 	return info._t:Remove(f)
 end
 
-function m:Cleanup(entity: Player | Model)
+-- Runs every cleanup callback for the entity; returns whether it was set up.
+function m:Cleanup(entity: Player | Model): boolean
 	local info = self:GetInfo(entity)
 	if not info then
 		return false

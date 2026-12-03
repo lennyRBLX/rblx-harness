@@ -1,3 +1,4 @@
+-- English plural forms of words.
 local IRREGULARS = {
 	["child"] = "children",
 	["foot"] = "feet",
@@ -47,7 +48,8 @@ local ON_TO_A_WORDS = {
 	["paradeigma"] = true
 }
 
-return function(word)
+-- Returns the plural form of the word, keeping irregular forms and capitalization.
+return function(word: string?): string?
 	if not word or word == "" then
 		return word
 	end

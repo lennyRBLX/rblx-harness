@@ -303,6 +303,7 @@ fn style_fixtures_isolate_rule_ids_and_advisory_severity() {
     struct Fixture {
         id: String,
         name: String,
+        path: Option<String>,
         pass: String,
         fail: String,
     }
@@ -314,19 +315,18 @@ fn style_fixtures_isolate_rule_ids_and_advisory_severity() {
     let fixtures: Fixtures = toml::from_str(include_str!("fixtures/style_cases.toml")).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let home = style_home(temp.path());
-    let advisory = ["WRIT52", "WRIT53", "WRIT54", "WRIT55", "WRIT56", "WRIT57"];
+    let advisory = [
+        "WRIT52", "WRIT53", "WRIT54", "WRIT55", "WRIT56", "WRIT57", "WRIT59", "WRIT60", "WRIT61",
+        "WRIT62", "WRIT63",
+    ];
     for fixture in fixtures.case {
         for (label, source) in [("pass", &fixture.pass), ("fail", &fixture.fail)] {
             let failing = label == "fail";
             let is_advisory = advisory.contains(&fixture.id.as_str());
             let expected_status = if failing && !is_advisory { 2 } else { 0 };
-            let output = scan(
-                temp.path(),
-                &home,
-                source,
-                &format!("{}_{label}.luau", fixture.name),
-                "style",
-            );
+            let default_path = format!("{}_{label}.luau", fixture.name);
+            let path = fixture.path.as_deref().unwrap_or(&default_path);
+            let output = scan(temp.path(), &home, source, path, "style");
             let rendered = text(&output);
             assert_eq!(
                 output.status.code(),

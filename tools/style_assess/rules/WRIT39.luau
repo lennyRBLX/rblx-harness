@@ -5,8 +5,8 @@ local name = "WRIT39"
 local function lint(ast, sourcepath)
 	local source = lib.read(ast, sourcepath)
 	local out = {}
-	local function report(location, subject, remedy)
-		table.insert(out, lib.violation(name, location, subject, remedy, sourcepath))
+	local function report(location, subject, remedy, reference)
+		table.insert(out, lib.violation(name, location, subject, remedy, sourcepath, reference or "token-spacing"))
 	end
 	local function check(node)
 		local op = node.operator
@@ -19,7 +19,7 @@ local function lint(ast, sourcepath)
 			report(op.location, "unspaced binary operator", "put a space on each side")
 		end
 		if left.endLine == line and right.beginLine > line then
-			report(op.location, "operator ends the continued line", "put it at the start of the continuation")
+			report(op.location, "operator ends the continued line", "put it at the start of the continuation", "expression-continuations")
 		end
 	end
 	local tighter = {}
