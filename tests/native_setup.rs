@@ -226,6 +226,46 @@ fn project_setup_installs_shared_rules_and_preserves_tool_reference() {
 }
 
 #[test]
+fn project_setup_preserves_alternate_module_forms() {
+    let dir = project();
+    let root = dir.path();
+    put(
+        root,
+        "manifest.json",
+        r#"{"places":["Lobby"],"assets":["services"]}"#,
+    );
+    let services = root.join("shared/src/ServerScriptService/Services");
+    let overrides = ["Updates.luau", "Payments/init.luau", "PlayerData.luau"];
+    for path in overrides {
+        put(&services, path, "return {}\n");
+    }
+
+    let output = stdout(command(
+        root,
+        &["setup", "--project", root.to_str().unwrap(), "--from-state"],
+        &[],
+    ));
+
+    for path in ["Updates", "Payments.luau", "PlayerData"] {
+        assert!(
+            matches!(fs::symlink_metadata(services.join(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "setup created {path}"
+        );
+    }
+    for path in overrides {
+        assert_eq!(read(&services, path), "return {}\n");
+    }
+    let ignore = read(&services, ".gitignore");
+    for name in ["Updates", "Payments.luau", "PlayerData"] {
+        assert!(!ignore.lines().any(|line| line == name), "{ignore}");
+    }
+    assert!(output
+        .lines()
+        .any(|line| line.starts_with("links|services|") && line.ends_with("|preserved=3")));
+}
+
+#[test]
 fn codex_config_merge_preserves_custom_tables() {
     let dir = project();
     let root = dir.path();

@@ -110,9 +110,19 @@ fn rel(from: &Path, to: &Path) -> PathBuf {
     }
     r
 }
+fn real_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
 fn link(src: &Path, dst: &Path, dir: bool, replace: bool) -> Result<&'static str> {
     if !src.exists() {
         bail!("harness asset is absent: {}", src.display())
+    }
+    if !dir
+        && dst.extension().is_some_and(|ext| ext == "luau")
+        && dst.file_stem().is_some_and(|stem| stem != "init")
+        && real_file(&dst.with_extension("").join("init.luau"))
+    {
+        return Ok("preserved");
     }
     fs::create_dir_all(dst.parent().unwrap())?;
     if let Ok(m) = fs::symlink_metadata(dst) {
@@ -174,15 +184,24 @@ fn tree(src: &Path, dst: &Path, replace: bool) -> Result<BTreeMap<String, usize>
         ("preserved".into(), 0),
     ]);
     let mut ignored = BTreeSet::new();
-    for item in WalkDir::new(src)
+    let mut entries = WalkDir::new(src)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| e.file_name() != "__pycache__")
-    {
+        .filter_entry(|e| e.file_name() != "__pycache__");
+    while let Some(item) = entries.next() {
         let e = item?;
         let r = e.path().strip_prefix(src)?;
         let target = dst.join(r);
         if e.file_type().is_dir() {
+            if e.depth() > 0 && e.path().join("init.luau").is_file() {
+                let mut flat = target.as_os_str().to_os_string();
+                flat.push(".luau");
+                if real_file(Path::new(&flat)) {
+                    *count.get_mut("preserved").unwrap() += 1;
+                    entries.skip_current_dir();
+                    continue;
+                }
+            }
             fs::create_dir_all(&target)?;
             continue;
         }

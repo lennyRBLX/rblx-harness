@@ -6,6 +6,7 @@ const CASES: &[&str] = &[
     "repository surface is eight skills and five agents for Codex and Claude Code",
     "harness setup rebuilds ignored Codex and Claude Code support and all source skills",
     "project setup installs shared rules and preserves tool reference",
+    "project setup preserves alternate module forms",
     "setup registers both MCP hosts and keeps server configuration",
     "setup preserves an unrelated MCP server with the reserved name",
     "setup keeps project MCP registration out of linked user config",
