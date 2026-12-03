@@ -1,0 +1,1299 @@
+# Each fixture runs through the complete style checker.
+# Each failing snippet expects only its named rule.
+
+[[case]]
+id = "WRIT1"
+name = "module_name"
+pass = '''
+const m = {}
+return m
+'''
+fail = '''
+const feature = {}
+return feature
+'''
+
+[[case]]
+id = "WRIT1"
+name = "populated_module"
+pass = '''
+const m = {
+	Status = getStatus(),
+}
+return m
+'''
+fail = '''
+const m = { Status = getStatus() }
+return m
+'''
+
+[[case]]
+id = "WRIT1"
+name = "field_order"
+pass = '''
+const m = {
+	__cache = {},
+	Status = getStatus(),
+}
+return m
+'''
+fail = '''
+const m = {
+	Status = getStatus(),
+	__cache = {},
+}
+return m
+'''
+
+[[case]]
+id = "BC5"
+name = "indent"
+pass = '''
+run(function()
+	work()
+end)
+'''
+fail = '''
+run(function()
+    work()
+end)
+'''
+
+[[case]]
+id = "BC5"
+name = "case"
+pass = '''
+run(function(thing: number)
+	work(thing)
+end)
+'''
+fail = '''
+run(function(Thing: number)
+	work(Thing)
+end)
+'''
+
+[[case]]
+id = "BC5"
+name = "private_field"
+pass = '''
+const m = {
+	__cache = {},
+}
+return m
+'''
+fail = '''
+const m = {
+	cache = {},
+}
+return m
+'''
+
+[[case]]
+id = "BC5"
+name = "acronym"
+pass = '''
+run(function(httpUrl: string, getXYZ: number)
+	work(httpUrl, getXYZ)
+end)
+'''
+fail = '''
+run(function(httpURL: string)
+	work(httpURL)
+end)
+'''
+
+[[case]]
+id = "WRIT12"
+name = "leading_blank"
+pass = '''
+run(function()
+	work()
+end)
+'''
+fail = '''
+run(function()
+
+	work()
+end)
+'''
+
+[[case]]
+id = "WRIT12"
+name = "closing_blank"
+pass = '''
+run(function()
+	work()
+end)
+'''
+fail = '''
+run(function()
+	work()
+
+end)
+'''
+
+[[case]]
+id = "WRIT12"
+name = "stacked_blanks"
+pass = '''
+start()
+
+finish()
+'''
+fail = '''
+start()
+
+
+finish()
+'''
+
+[[case]]
+id = "WRIT12"
+name = "function_gap"
+pass = '''
+const m = {}
+
+-- publics
+function m:First(): ()
+end
+
+function m:Second(): ()
+end
+
+return m
+'''
+fail = '''
+const m = {}
+
+-- publics
+function m:First(): ()
+end
+function m:Second(): ()
+end
+
+return m
+'''
+
+[[case]]
+id = "WRIT12"
+name = "guard_gap"
+pass = '''
+run(function()
+	if ready then return end
+
+	finish()
+end)
+'''
+fail = '''
+run(function()
+	if ready then return end
+	finish()
+end)
+'''
+
+[[case]]
+id = "WRIT14"
+name = "table_brace"
+pass = '''
+consume({
+	item(),
+})
+'''
+fail = '''
+consume(
+{
+	item(),
+})
+'''
+
+[[case]]
+id = "WRIT14"
+name = "table_trailing_comma"
+pass = '''
+consume({
+	item(),
+})
+'''
+fail = '''
+consume({
+	item()
+})
+'''
+
+[[case]]
+id = "WRIT14"
+name = "table_entry_lines"
+pass = '''
+consume({
+	first(),
+	second(),
+})
+'''
+fail = '''
+consume({
+	first(), second(),
+})
+'''
+
+[[case]]
+id = "WRIT15"
+name = "comma_space"
+pass = '''
+consume(first, second)
+'''
+fail = '''
+consume(first,second)
+'''
+
+[[case]]
+id = "WRIT15"
+name = "comma_leading"
+pass = '''
+consume(first, second)
+'''
+fail = '''
+consume(first , second)
+'''
+
+[[case]]
+id = "WRIT19"
+name = "literal_in_function"
+pass = '''
+const CAPACITY = 10
+run(function()
+	consume(CAPACITY)
+end)
+'''
+fail = '''
+run(function()
+	const CAPACITY = 10
+	consume(CAPACITY)
+end)
+'''
+
+[[case]]
+id = "WRIT19"
+name = "constant_below_header"
+pass = '''
+const LIMIT = 4
+start()
+consume(LIMIT)
+'''
+fail = '''
+start()
+const LIMIT = 4
+consume(LIMIT)
+'''
+
+[[case]]
+id = "WRIT19"
+name = "constant_case"
+pass = '''
+const LIMIT = -4
+consume(LIMIT)
+'''
+fail = '''
+const limit = -4
+consume(limit)
+'''
+
+[[case]]
+id = "WRIT22"
+name = "quote_style"
+pass = '''
+consume("value")
+consume('value with "quotes"')
+'''
+fail = '''
+consume('value')
+'''
+
+[[case]]
+id = "WRIT25"
+name = "late_service"
+pass = '''
+const Workspace = game:GetService("Workspace")
+run(function()
+	consume(Workspace)
+end)
+'''
+fail = '''
+run(function()
+	consume(game:GetService("Workspace"))
+end)
+'''
+
+[[case]]
+id = "WRIT25"
+name = "service_property"
+pass = '''
+const Workspace = game:GetService("Workspace")
+consume(Workspace)
+'''
+fail = '''
+consume(game.Workspace)
+'''
+
+[[case]]
+id = "WRIT25"
+name = "workspace_global"
+pass = '''
+const Workspace = game:GetService("Workspace")
+consume(Workspace)
+'''
+fail = '''
+consume(workspace)
+'''
+
+[[case]]
+id = "WRIT25"
+name = "unknown_service"
+pass = '''
+const Workspace = game:GetService("Workspace")
+consume(Workspace)
+'''
+fail = '''
+const Wrong = game:GetService("Wrong")
+consume(Wrong)
+'''
+
+[[case]]
+id = "WRIT34"
+name = "header_order"
+pass = '''
+const Workspace = game:GetService("Workspace")
+const Tool = require(script.Tool)
+consume(Tool, Workspace)
+'''
+fail = '''
+const Tool = require(script.Tool)
+const Workspace = game:GetService("Workspace")
+consume(Tool, Workspace)
+'''
+
+[[case]]
+id = "WRIT34"
+name = "header_length"
+pass = '''
+const HIGH_LIMIT = 1200
+const LOW = 1
+consume(LOW, HIGH_LIMIT)
+'''
+fail = '''
+const LOW = 1
+const HIGH_LIMIT = 1200
+consume(LOW, HIGH_LIMIT)
+'''
+
+[[case]]
+id = "WRIT35"
+name = "dynamic_require"
+pass = '''
+const Tool = require(script.Tool)
+consume(Tool)
+'''
+fail = '''
+const Tool = require(getTool())
+consume(Tool)
+'''
+
+[[case]]
+id = "WRIT35"
+name = "parent_hops"
+pass = '''
+const Tool = require(script.Parent.Tool)
+consume(Tool)
+'''
+fail = '''
+const Tool = require(script.Parent.Parent.Tool)
+consume(Tool)
+'''
+
+[[case]]
+id = "WRIT35"
+name = "require_in_body"
+pass = '''
+const Tool = require(script.Tool)
+run(function()
+	consume(Tool)
+end)
+'''
+fail = '''
+run(function()
+	consume(require(script.Tool))
+end)
+'''
+
+[[case]]
+id = "WRIT35"
+name = "require_name"
+pass = '''
+const Tool = require(script.Tool)
+consume(Tool)
+'''
+fail = '''
+const Feature = require(script.Tool)
+consume(Feature)
+'''
+
+[[case]]
+id = "WRIT36"
+name = "missing_privates"
+pass = '''
+-- privates
+local function build()
+	return getItems()
+end
+
+consume(build(), build())
+'''
+fail = '''
+local function build()
+	return getItems()
+end
+
+consume(build(), build())
+'''
+
+[[case]]
+id = "WRIT36"
+name = "missing_publics"
+pass = '''
+const m = {}
+
+-- publics
+function m:Build(): ()
+end
+
+return m
+'''
+fail = '''
+const m = {}
+
+function m:Build(): ()
+end
+
+return m
+'''
+
+[[case]]
+id = "WRIT36"
+name = "wrong_divider"
+pass = '''
+const m = {}
+
+-- publics
+function m:Build(): ()
+end
+
+return m
+'''
+fail = '''
+const m = {}
+
+-- privates
+function m:Build(): ()
+end
+
+return m
+'''
+
+[[case]]
+id = "WRIT36"
+name = "legacy_divider"
+pass = '''
+const m = {}
+
+-- publics
+function m:Build(): ()
+end
+
+return m
+'''
+fail = '''
+const m = {}
+
+-- functions
+function m:Build(): ()
+end
+
+return m
+'''
+
+[[case]]
+id = "WRIT36"
+name = "foreign_divider"
+pass = '''
+-- Cache lookup preserves the first registered value.
+consume(data)
+'''
+fail = '''
+-- Services
+consume(data)
+'''
+
+[[case]]
+id = "WRIT37"
+name = "trailing_space"
+pass = '''
+consume(value)
+'''
+fail = "consume(value) \t\n"
+
+[[case]]
+id = "WRIT37"
+name = "final_newline"
+pass = '''
+consume(value)
+'''
+fail = "consume(value)"
+
+[[case]]
+id = "WRIT38"
+name = "code_width"
+pass = '''
+consume(longNamelongNamelongNamelongNamelongNamelongNamelongNamelongNamelongNamelongNamelongName)
+'''
+fail = '''
+consume(longNamelongNamelongNamelongNamelongNamelongNamelongNamelongNamelongNamelongNamelongNamelongName)
+'''
+
+[[case]]
+id = "WRIT38"
+name = "comment_width"
+pass = '''
+-- a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a end
+'''
+fail = '''
+-- a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a end
+'''
+
+[[case]]
+id = "WRIT39"
+name = "binary_spacing"
+pass = '''
+consume(first + second, first*second + third)
+'''
+fail = '''
+consume(first+second)
+'''
+
+[[case]]
+id = "WRIT39"
+name = "vertical_alignment"
+pass = '''
+consume(first + second)
+'''
+fail = '''
+consume(first  + second)
+'''
+
+[[case]]
+id = "WRIT39"
+name = "continuation_operator"
+pass = '''
+consume(first
+	+ second)
+'''
+fail = '''
+consume(first +
+	second)
+'''
+
+[[case]]
+id = "WRIT40"
+name = "semicolon"
+pass = '''
+work()
+'''
+fail = '''
+work();
+'''
+
+[[case]]
+id = "WRIT40"
+name = "same_line"
+pass = '''
+first()
+second()
+'''
+fail = '''
+first() second()
+'''
+
+[[case]]
+id = "WRIT40"
+name = "inline_loop"
+pass = '''
+while ready do
+	finish()
+end
+'''
+fail = '''
+while ready do finish() end
+'''
+
+[[case]]
+id = "WRIT41"
+name = "value_choice"
+pass = '''
+consume(if ready then first else second)
+'''
+fail = '''
+consume(ready and first or second)
+'''
+
+[[case]]
+id = "WRIT41"
+name = "long_if_expression"
+pass = '''
+consume(if ready then
+	first
+else second)
+'''
+fail = '''
+consume(if ready
+	then first
+	else
+		second)
+'''
+
+[[case]]
+id = "WRIT41"
+name = "parenthesized_condition"
+pass = '''
+while ready do
+	finish()
+end
+'''
+fail = '''
+while (ready) do
+	finish()
+end
+'''
+
+[[case]]
+id = "WRIT41"
+name = "flat_condition"
+pass = '''
+if first
+	and second
+then
+	finish()
+end
+'''
+fail = '''
+if first
+	and second then
+	finish()
+end
+'''
+
+[[case]]
+id = "WRIT42"
+name = "string_call"
+pass = '''
+consume("value")
+'''
+fail = '''
+consume "value"
+'''
+
+[[case]]
+id = "WRIT42"
+name = "table_call"
+pass = '''
+consume({ value })
+'''
+fail = '''
+consume { value }
+'''
+
+[[case]]
+id = "WRIT42"
+name = "global_function"
+pass = '''
+-- privates
+local function build()
+	work()
+end
+
+run(build)
+'''
+fail = '''
+function build()
+	work()
+end
+'''
+
+[[case]]
+id = "WRIT43"
+name = "pairs"
+pass = '''
+for _, item in items do
+	consume(item)
+end
+'''
+fail = '''
+for _, item in pairs(items) do
+	consume(item)
+end
+'''
+
+[[case]]
+id = "WRIT43"
+name = "ipairs"
+pass = '''
+for _, item in items do
+	consume(item)
+end
+'''
+fail = '''
+for _, item in ipairs(items) do
+	consume(item)
+end
+'''
+
+[[case]]
+id = "WRIT43"
+name = "next"
+pass = '''
+for _, item in items do
+	consume(item)
+end
+'''
+fail = '''
+for _, item in next, items do
+	consume(item)
+end
+'''
+
+[[case]]
+id = "WRIT44"
+name = "mixed_table"
+pass = '''
+consume({ value, other }, { key = other })
+'''
+fail = '''
+consume({ value, key = other })
+'''
+
+[[case]]
+id = "WRIT45"
+name = "return_arity"
+pass = '''
+run(function()
+	if ready then return 1, 2 end
+
+	return 2, 3
+end)
+'''
+fail = '''
+run(function()
+	if ready then return 1 end
+
+	return 2, 3
+end)
+'''
+
+[[case]]
+id = "WRIT45"
+name = "implicit_return"
+pass = '''
+run(function()
+	if ready then return end
+end)
+'''
+fail = '''
+run(function()
+	if ready then return 1 end
+end)
+'''
+
+[[case]]
+id = "WRIT45"
+name = "public_types"
+pass = '''
+const m = {}
+
+-- publics
+function m:Build(item: number): ()
+	consume(item)
+end
+
+return m
+'''
+fail = '''
+const m = {}
+
+-- publics
+function m:Build(item): ()
+	consume(item)
+end
+
+return m
+'''
+
+[[case]]
+id = "WRIT45"
+name = "optional_order"
+pass = '''
+run(function(first: number, second: number?)
+	consume(first, second)
+end)
+'''
+fail = '''
+run(function(first: number?, second: number)
+	consume(first, second)
+end)
+'''
+
+[[case]]
+id = "WRIT46"
+name = "yielding_function"
+pass = '''
+const m = {}
+
+-- publics
+function m:BuildAsync(): ()
+	task.wait()
+end
+
+return m
+'''
+fail = '''
+const m = {}
+
+-- publics
+function m:Build(): ()
+	task.wait()
+end
+
+return m
+'''
+
+[[case]]
+id = "WRIT46"
+name = "transitive_yield"
+pass = '''
+const m = {}
+
+-- publics
+function m:FetchRecordsAsync(): ()
+	task.wait()
+end
+
+function m:BuildAsync(): ()
+	self:FetchRecordsAsync()
+end
+
+return m
+'''
+fail = '''
+const m = {}
+
+-- publics
+function m:FetchRecordsAsync(): ()
+	task.wait()
+end
+
+function m:Build(): ()
+	self:FetchRecordsAsync()
+end
+
+return m
+'''
+
+[[case]]
+id = "WRIT47"
+name = "missing_assert_message"
+pass = '''
+assert(ready, "Expected ready state")
+'''
+fail = '''
+assert(ready)
+'''
+
+[[case]]
+id = "WRIT47"
+name = "dynamic_assert_message"
+pass = '''
+const MESSAGE = "Expected ready state"
+assert(ready, MESSAGE)
+'''
+fail = '''
+assert(ready, getMessage())
+'''
+
+[[case]]
+id = "WRIT47"
+name = "contract_error"
+pass = '''
+error("Invalid argument", 2)
+'''
+fail = '''
+error("Invalid argument")
+'''
+
+[[case]]
+id = "WRIT48"
+name = "unused_local"
+pass = '''
+consume(build())
+'''
+fail = '''
+const ignored = build()
+'''
+
+[[case]]
+id = "WRIT48"
+name = "unused_param"
+pass = '''
+run(function(_value)
+	work()
+end)
+'''
+fail = '''
+run(function(value)
+	work()
+end)
+'''
+
+[[case]]
+id = "WRIT48"
+name = "write_only"
+pass = '''
+local value
+value = compute()
+consume(value)
+'''
+fail = '''
+local value
+value = compute()
+'''
+
+[[case]]
+id = "WRIT48"
+name = "dead_assignment"
+pass = '''
+local value = compute()
+consume(value)
+value = refresh()
+consume(value)
+'''
+fail = '''
+local value = compute()
+value = refresh()
+consume(value)
+'''
+
+[[case]]
+id = "WRIT49"
+name = "cached_builtin"
+pass = '''
+table.insert(items, value)
+'''
+fail = '''
+const insert = table.insert
+insert(items, value)
+'''
+
+[[case]]
+id = "WRIT50"
+name = "commented_code"
+pass = '''
+-- Work depends on the current quota.
+consume(value)
+'''
+fail = '''
+-- work()
+consume(value)
+'''
+
+[[case]]
+id = "WRIT50"
+name = "commented_block"
+pass = '''
+consume(value)
+'''
+fail = '''
+-- if ready then
+--	work()
+-- end
+consume(value)
+'''
+
+[[case]]
+id = "WRIT50"
+name = "block_comment"
+pass = '''
+-- Work depends on the current quota.
+consume(value)
+'''
+fail = '''
+--[[Work depends on the current quota.]]
+consume(value)
+'''
+
+[[case]]
+id = "WRIT51"
+name = "weak_instance"
+pass = '''
+run(function(part: Part)
+	const keys = setmetatable({}, { __mode = "v" })
+	keys[part] = value
+	consume(keys)
+end)
+'''
+fail = '''
+run(function(part: Part)
+	const keys = setmetatable({}, { __mode = "k" })
+	keys[part] = value
+	consume(keys)
+end)
+'''
+
+[[case]]
+id = "WRIT51"
+name = "roblox_value_key"
+pass = '''
+consume({ [Instance.new("Folder")] = value })
+'''
+fail = '''
+consume({ [Vector3.new(1, 2, 3)] = value })
+'''
+
+[[case]]
+id = "WRIT52"
+name = "owner_guard"
+pass = '''
+const m = {
+	Ready = true,
+}
+
+-- publics
+function m:Build(): ()
+	if not self.View then return end
+
+	work()
+end
+
+return m
+'''
+fail = '''
+const m = {
+	Ready = true,
+}
+
+-- publics
+function m:Build(): ()
+	if not self.Ready then return end
+
+	work()
+end
+
+return m
+'''
+
+[[case]]
+id = "WRIT53"
+name = "single_read_field"
+pass = '''
+const m = {
+	__cache = {},
+}
+
+-- publics
+function m:GetCache(): {}
+	return self.__cache
+end
+
+function m:Clear(): ()
+	table.clear(self.__cache)
+end
+
+return m
+'''
+fail = '''
+const m = {
+	__cache = {},
+}
+
+-- publics
+function m:GetCache(): {}
+	return self.__cache
+end
+
+return m
+'''
+
+[[case]]
+id = "WRIT54"
+name = "same_return_guards"
+pass = '''
+run(function()
+	if not first then
+		return
+	elseif not second then
+		return
+	end
+
+	work()
+end)
+'''
+fail = '''
+run(function()
+	if not first then return end
+
+	if not second then return end
+
+	work()
+end)
+'''
+
+[[case]]
+id = "WRIT55"
+name = "single_use_function"
+pass = '''
+-- privates
+local function build()
+	return getItems()
+end
+
+consume(build)
+'''
+fail = '''
+-- privates
+local function build()
+	return getItems()
+end
+
+consume(build())
+'''
+
+[[case]]
+id = "WRIT55"
+name = "single_use_args"
+pass = '''
+consume({ active = true })
+'''
+fail = '''
+const options = { active = true }
+consume(options)
+'''
+
+[[case]]
+id = "WRIT56"
+name = "typed_assert"
+pass = '''
+run(function(item: unknown)
+	assert(typeof(item) == "number", "Expected a number")
+end)
+'''
+fail = '''
+run(function(item: number)
+	assert(typeof(item) == "number", "Expected a number")
+end)
+'''
+
+[[case]]
+id = "WRIT57"
+name = "history"
+pass = '''
+-- Preserve order across synchronous updates.
+consume(value)
+'''
+fail = '''
+-- Previously this used a second queue.
+consume(value)
+'''
+
+[[case]]
+id = "WRIT58"
+name = "fixed_binding"
+pass = '''
+const value = compute()
+consume(value)
+'''
+fail = '''
+local value = compute()
+consume(value)
+'''
+
+[[case]]
+id = "WRIT37"
+name = "extra_final_newline"
+pass = "consume(value)\n"
+fail = "consume(value)\n\n"
+
+[[case]]
+id = "WRIT34"
+name = "type_only_header"
+pass = '''
+const Tool = require(script.Tool)
+const Data = require(script.Data)
+type Result = Data.Result
+consume(Tool)
+'''
+fail = '''
+const Data = require(script.Data)
+const Tool = require(script.Tool)
+type Result = Data.Result
+consume(Tool)
+'''
+
+[[case]]
+id = "WRIT14"
+name = "trailing_call_argument"
+pass = '''
+consume({
+	item(),
+}, other)
+'''
+fail = '''
+consume({
+	item(),
+},
+	other)
+'''
+
+[[case]]
+id = "WRIT12"
+name = "table_edge_blank"
+pass = '''
+consume({
+	item(),
+})
+'''
+fail = '''
+consume({
+
+	item(),
+
+})
+'''
+
+[[case]]
+id = "WRIT1"
+name = "method_receiver"
+pass = '''
+const m = {}
+
+-- publics
+function m:Build(): ()
+	print(self)
+end
+
+return m
+'''
+fail = '''
+const m = {}
+
+-- publics
+function m.Build(self: {}): ()
+	print(self)
+end
+
+return m
+'''

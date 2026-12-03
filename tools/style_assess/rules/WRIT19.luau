@@ -1,69 +1,36 @@
--- WRIT19: constants use UPPER_SNAKE_CASE. Module-level variables use
--- PascalCase, excluding m. A module-level local is a constant only when the
--- initializer is a scalar literal and the name is never rebound. Blocks
--- rather than repairs: a formatter cannot safely rename.
-local visitor = require("@std/syntax/visitor")
+-- Constants use LOUD_SNAKE_CASE and are hoisted above other declarations.
 local lib = require("../stylelib")
-
 local name = "WRIT19"
 
-local SCALAR = { string = true, number = true, boolean = true, ["nil"] = true }
-
-local function isUpperSnake(text)
-	return text:match("^[A-Z][A-Z0-9_]*$") ~= nil and not text:find("__", 1, true) and not text:match("_$")
-end
-
-local function isPascal(text)
-	return text:match("^[A-Z][A-Za-z0-9]*$") ~= nil and (#text == 1 or text:match("%l") ~= nil)
-end
-
-local function lint(ast, sourcepath, context)
-	local out = {}
-	local rebound = {}
-	local v = visitor.create()
-	v.visitStatAssign = function(node)
-		for _, pair in node.variables do
-			if pair.node.tag == "local" then
-				rebound[pair.node["local"]] = true
-			end
-		end
-		return true
-	end
-	v.visitStatCompoundAssign = function(node)
-		if node.variable.tag == "local" then
-			rebound[node.variable["local"]] = true
-		end
-		return true
-	end
-	visitor.visitBlock(ast, v)
-
+local function lint(ast, sourcepath)
+	local source = lib.read(ast, sourcepath)
+	local bindings = lib.bindings(ast)
+	local groups, header = lib.header(ast, bindings, source)
+	local firstGroup = 1
 	for _, stat in ast.statements do
-		if stat.tag == "local" then
-			for i, pair in stat.variables do
-				local decl = pair.node
-				local bindingName = decl.name.text
-				local valuePair = stat.values[i]
-				local value = valuePair and valuePair.node
-				local isConstant =
-					value ~= nil
-					and SCALAR[value.tag]
-					and not rebound[decl]
+		local group = groups[stat]
+		if not header[stat] or group ~= 1 then
+			firstGroup = stat.location.beginLine
+			break
+		end
+		firstGroup = stat.location.endLine + 1
+	end
 
-				if bindingName ~= "m" and isConstant and not isUpperSnake(bindingName) then
-					table.insert(
-						out,
-						lib.violation(name, decl.location, bindingName, "constants use UPPER_SNAKE_CASE", sourcepath)
-					)
-				elseif bindingName ~= "m" and not isConstant and not isPascal(bindingName) then
-					table.insert(
-						out,
-						lib.violation(name, decl.location, bindingName, "module-level variables use PascalCase", sourcepath)
-					)
-				end
+	local out = {}
+	for decl, entry in bindings do
+		if entry.stat and entry.stat.tag == "local" and lib.constant(entry) then
+			local remedy
+			if not header[entry.stat] or decl.location.beginLine >= firstGroup then
+				remedy = "move the constant to the top of the file"
+			elseif not lib.constantName(decl.name.text) then
+				remedy = "name the constant in LOUD_SNAKE_CASE"
+			end
+			if remedy then
+				table.insert(out, lib.violation(name, decl.location, decl.name.text, remedy, sourcepath))
 			end
 		end
 	end
 	return out
 end
 
-return table.freeze({ name = name, lint = lint })
+return { name = name, lint = lint }

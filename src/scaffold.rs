@@ -82,7 +82,7 @@ const m = {}
 
 -- privates
 
--- functions
+-- publics
 function m:Start()
 	local gui = Player:WaitForChild("PlayerGui", 10)
 	if not gui then
@@ -93,8 +93,8 @@ end
 
 return m
 "#;
-const TOOL_FRAME:&str = "const m = {}\n\n-- privates\n\n-- functions\nfunction m:Start()\nend\n\nfunction m:Equipped(player, tool)\nend\n\nfunction m:Activated(player, tool)\nend\n\n-- events\n\nreturn m\n";
-const UPDATE_FRAME:&str = "const RELEASE_DATE = \"{date}\"\n\nconst m = {{\n\tReleaseDate = \"{date}\"\n}}\n\n-- privates\n\n-- functions\nfunction m:Start()\n\tif m.notLatestUpdate then\n\t\treturn\n\tend\nend\n\nfunction m:Destroy()\nend\n\n-- events\n\nreturn m\n";
+const TOOL_FRAME:&str = "const m = {}\n\n-- privates\n\n-- publics\nfunction m:Start()\nend\n\nfunction m:Equipped(player, tool)\nend\n\nfunction m:Activated(player, tool)\nend\n\n-- events\n\nreturn m\n";
+const UPDATE_FRAME:&str = "const RELEASE_DATE = \"{date}\"\n\nconst m = {{\n\tReleaseDate = \"{date}\"\n}}\n\n-- privates\n\n-- publics\nfunction m:Start()\n\tif m.notLatestUpdate then\n\t\treturn\n\tend\nend\n\nfunction m:Destroy()\nend\n\n-- events\n\nreturn m\n";
 const DATA_FRAME: &str = "export type Entry = {\n\tName: string,\n}\n\nreturn {}\n";
 const TEST_FRAME: &str = r#"-- {what}
 -- {how}
@@ -135,10 +135,10 @@ fn frame(src: &str, name: &str) -> String {
     match (src,name) {
     (SCAFFOLD,"SERVER_ENTRY")=>SERVER_ENTRY.into(),
     (SCAFFOLD,"CLIENT_ENTRY")=>CLIENT_ENTRY.into(),
-    (SCAFFOLD,"SERVICE_FRAME")=>"local m = {}\n\n-- privates\n\n-- functions\nfunction m:Start()\nend\n\n-- events\n\nreturn m\n".into(),
-    (SCAFFOLD,"CONTROLLER_FRAME")=>"local m = {}\n\n-- privates\n\n-- functions\nfunction m:Start()\nend\n\nreturn m\n".into(),
-    (BOILER,"FRAME")=>"const m = {}\n\n-- privates\n\n-- functions\nfunction m:Start()\nend\n\n-- events\n\nreturn m\n".into(),
-    (BOILER,"CONTROLLER_FRAME")=>"const m = {}\n\n-- privates\n\n-- functions\nfunction m:Start()\nend\n\nreturn m\n".into(),
+    (SCAFFOLD,"SERVICE_FRAME")=>"local m = {}\n\n-- privates\n\n-- publics\nfunction m:Start()\nend\n\n-- events\n\nreturn m\n".into(),
+    (SCAFFOLD,"CONTROLLER_FRAME")=>"local m = {}\n\n-- privates\n\n-- publics\nfunction m:Start()\nend\n\nreturn m\n".into(),
+    (BOILER,"FRAME")=>"const m = {}\n\n-- privates\n\n-- publics\nfunction m:Start()\nend\n\n-- events\n\nreturn m\n".into(),
+    (BOILER,"CONTROLLER_FRAME")=>"const m = {}\n\n-- privates\n\n-- publics\nfunction m:Start()\nend\n\nreturn m\n".into(),
     (BOILER,"GUI_FRAME")=>GUI_FRAME.into(),
     (BOILER,"TOOL_FRAME")=>TOOL_FRAME.into(),
     (BOILER,"UPDATE_FRAME")=>UPDATE_FRAME.into(),

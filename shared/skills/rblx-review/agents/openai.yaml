@@ -1,4 +1,9 @@
 interface:
   display_name: "Roblox Review"
   short_description: "Review Roblox changes and implementation plans"
-  default_prompt: "Use $rblx-review to find actionable regressions in this Roblox change."
+  default_prompt: >-
+    Use $rblx-review to run `harness check source --only style` on every changed Luau path first.
+    Report each checker error as a finding, give each advisory a verdict, and rely on the checker alone for its rules.
+    If it is unavailable, report the check as unrun and continue.
+    Read the source for the remaining Luau style rules, then review correctness, security, lifecycle, and performance.
+    Give each finding a path, line, rule ID, impact, and correction.

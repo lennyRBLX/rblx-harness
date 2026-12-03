@@ -1,4 +1,6 @@
 -- shared helpers for the style_assess lint rules
+local fs = require("@std/fs")
+local visitor = require("@std/syntax/visitor")
 local path = require("@std/path")
 local syntax = require("@std/syntax")
 
@@ -46,30 +48,16 @@ function lib.stringValue(node)
 	return node.token.text
 end
 
--- the three sanctioned dividers, read from comment trivia anywhere in the file:
--- returns { privates = line?, functions = line?, events = line? }
-function lib.dividers(ast)
+local DIVIDERS = { privates = true, publics = true, events = true }
+
+function lib.dividers(ast, source)
 	local found = {}
-	local function scanTrivia(trivia)
-		for _, t in trivia do
-			if t.tag == "comment" then
-				local name = t.text:match("^%-%-%s*(%a+)%s*$")
-				if name == "privates" or name == "functions" or name == "events" then
-					if found[name] == nil then
-						found[name] = t.location.beginLine
-					end
-				end
-			end
+	for _, comment in source.comments do
+		local name = comment.text:match("^%-%- (%a+)[ \t\r]*$")
+		if DIVIDERS[name] and lib.topLevelComment(ast, source, comment) then
+			found[name] = found[name] or comment.location.beginLine
 		end
 	end
-	local visitor = require("@std/syntax/visitor")
-	local v = visitor.create()
-	v.visitToken = function(token)
-		scanTrivia(token.leadingTrivia)
-		scanTrivia(token.trailingTrivia)
-		return true
-	end
-	visitor.visitBlock(ast, v)
 	return found
 end
 
@@ -119,7 +107,9 @@ end
 
 -- render a dotted head for subject strings: workspace.A.B -> "workspace.A.B"
 function lib.chainText(node)
-	if node.tag == "global" then
+	if node == nil then
+		return nil
+	elseif node.tag == "global" then
 		return node.name.text
 	elseif node.tag == "local" then
 		return node.token.text
@@ -131,6 +121,505 @@ function lib.chainText(node)
 		return head .. node.accessor.text .. node.index.text
 	end
 	return nil
+end
+
+function lib.walk(ast, callbacks)
+	local v = visitor.create()
+	for key, callback in callbacks do
+		v[key] = function(node)
+			return callback(node) ~= false
+		end
+	end
+	visitor.visitBlock(ast, v)
+end
+
+function lib.unwrap(node)
+	while node and (node.tag == "group" or node.tag == "cast") do
+		node = node.expression or node.operand
+	end
+	return node
+end
+
+function lib.global(node, name)
+	return node and node.tag == "global" and node.name.text == name
+end
+
+function lib.member(node)
+	if node and node.tag == "indexname" then
+		return node.index.text
+	elseif node and node.tag == "index" then
+		return lib.stringValue(node.index)
+	end
+	return nil
+end
+
+function lib.binding(node)
+	return node and node.tag == "local" and node["local"] or nil
+end
+
+function lib.before(a, b)
+	return a.beginLine < b.beginLine or a.beginLine == b.beginLine and a.beginColumn < b.beginColumn
+end
+
+local function indexSyntax(value, seen, source)
+	if typeof(value) ~= "table" or seen[value] then
+		return
+	end
+	seen[value] = true
+	if value.kind == "expr" and value.tag == "string" then
+		-- The token span for a long string is sometimes reported on one
+		-- line. The expression span covers the actual delimiters and bytes.
+		table.insert(source.literals, value.location)
+		table.insert(source.tokens, {
+			kind = "token",
+			text = lib.raw(source, value.location),
+			location = value.location,
+		})
+		indexSyntax(value.token.leadingTrivia, seen, source)
+		indexSyntax(value.token.trailingTrivia, seen, source)
+		return
+	end
+	if value.kind == "expr" and value.tag == "interpolatedstring" then
+		table.insert(source.literals, value.location)
+	end
+	if value.kind == "token" or value.tag == "eof" then
+		if value.text ~= "" then
+			table.insert(source.tokens, value)
+		end
+		indexSyntax(value.leadingTrivia, seen, source)
+		indexSyntax(value.trailingTrivia, seen, source)
+	elseif value.tag == "comment" or value.tag == "blockcomment" then
+		table.insert(source.comments, value)
+	else
+		for key, child in value do
+			-- Local references point back to the declaration, often through a type.
+			if key ~= "local" then
+				indexSyntax(child, seen, source)
+			end
+		end
+	end
+end
+
+function lib.source(text, ast, eof)
+	local source = {
+		text = text,
+		newline = text:match("\r?\n") or "\n",
+		lines = string.split(text, "\n"),
+		offsets = { 1 },
+		tokens = {},
+		comments = {},
+		literals = {},
+		protected = {},
+		verbatim = {},
+	}
+	for i, line in source.lines do
+		source.offsets[i + 1] = source.offsets[i] + #line + 1
+	end
+	local seen = {}
+	indexSyntax(ast, seen, source)
+	indexSyntax(eof, seen, source)
+	local function sort(items)
+		table.sort(items, function(a, b)
+			return lib.before(a.location, b.location)
+		end)
+	end
+	sort(source.tokens)
+	sort(source.comments)
+	table.sort(source.literals, lib.before)
+	local function protect(loc)
+		for i = loc.beginLine, loc.endLine - 1 do
+			source.verbatim[i] = true
+			source.protected[i + 1] = true
+		end
+	end
+	for _, loc in source.literals do
+		protect(loc)
+	end
+	for _, comment in source.comments do
+		protect(comment.location)
+	end
+	return source
+end
+
+local sources = setmetatable({}, { __mode = "k" })
+
+function lib.remember(ast, source)
+	sources[ast] = source
+end
+
+function lib.read(ast, sourcepath)
+	local source = sources[ast]
+	if not source then
+		local text = fs.readFileToString(lib.pathString(sourcepath))
+		-- The lint AST omits EOF trivia, including trailing standalone comments.
+		local parsed = syntax.parse(text)
+		source = lib.source(text, parsed.root, parsed.eof)
+		sources[ast] = source
+	end
+	return source
+end
+
+function lib.offset(source, line, column)
+	return source.offsets[line] + column - 1
+end
+
+function lib.range(source, location)
+	return lib.offset(source, location.beginLine, location.beginColumn),
+		lib.offset(source, location.endLine, location.endColumn)
+end
+
+function lib.raw(source, location)
+	local first, last = lib.range(source, location)
+	return source.text:sub(first, last - 1)
+end
+
+function lib.topLevelComment(ast, source, comment)
+	local loc = comment.location
+	if not source.lines[loc.beginLine]:sub(1, loc.beginColumn - 1):match("^[ \t]*$") then
+		return false
+	end
+	for _, stat in ast.statements do
+		local span = stat.location
+		if span.beginLine <= loc.beginLine and loc.beginLine <= span.endLine then
+			return false
+		end
+	end
+	return true
+end
+
+function lib.columns(text)
+	local _, tabs = text:gsub("\t", "")
+	return (utf8.len(text) or #text) + 3 * tabs
+end
+
+function lib.guard(stat)
+	if stat.tag ~= "conditional" or stat.elseBlock then
+		return false
+	end
+	local function exits(block)
+		local body = block.statements
+		local first = body[1]
+		return #body == 1 and (first.tag == "return" or first.tag == "continue" or first.tag == "break"
+			or first.tag == "expression" and lib.globalCall(first.expression) == "error")
+	end
+	if not exits(stat.thenBlock) then
+		return false
+	end
+	for _, branch in stat.elseifs do
+		if not exits(branch.thenBlock) then
+			return false
+		end
+	end
+	return true
+end
+
+function lib.value(stat, i)
+	local pair = stat.values and stat.values[i or 1]
+	return pair and pair.node
+end
+
+function lib.scalar(node)
+	node = lib.unwrap(node)
+	return node and (node.tag == "number" or node.tag == "string" or node.tag == "boolean"
+		or node.tag == "unary" and node.operator.text == "-" and node.operand.tag == "number")
+end
+
+function lib.constantName(name)
+	return name:match("^[A-Z][A-Z0-9_]*$") ~= nil and not name:find("__", 1, true)
+		and not name:match("_$")
+end
+
+function lib.camel(name)
+	return name:match("^%l[%w]*$") ~= nil
+end
+
+function lib.pascal(name)
+	return name:match("^%u[%w]*$") ~= nil
+end
+
+local bindingCache = setmetatable({}, { __mode = "k" })
+
+function lib.bindings(ast)
+	if bindingCache[ast] then
+		return bindingCache[ast]
+	end
+	local result, writes, scopes = {}, {}, {}
+	local namespaces = {}
+	local function namespace(decl)
+		local name = decl.name.text
+		namespaces[name] = namespaces[name] or {}
+		table.insert(namespaces[name], { decl = decl, scope = scopes[#scopes] })
+	end
+	local function info(decl)
+		if not result[decl] then
+			result[decl] = { reads = {}, writes = {}, typeReads = {}, decl = decl }
+		end
+		return result[decl]
+	end
+	local function assign(node, stat, compound)
+		local binding = lib.binding(node)
+		if binding and binding.name then
+			table.insert(info(binding).writes, stat)
+			writes[node] = not compound
+		end
+	end
+	lib.walk(ast, {
+		visitStatBlock = function(block)
+			table.insert(scopes, block)
+		end,
+		visitStatBlockEnd = function()
+			table.remove(scopes)
+		end,
+		visitLocal = function(decl)
+			if decl.name then
+				info(decl)
+			end
+		end,
+		visitStatLocalDeclaration = function(stat)
+			for i, pair in stat.variables do
+				local entry = info(pair.node)
+				entry.value, entry.stat = lib.value(stat, i), stat
+				namespace(pair.node)
+			end
+		end,
+		visitTypeReference = function(annotation)
+			if not annotation.prefix then
+				return
+			end
+			local candidates = namespaces[annotation.prefix.text] or {}
+			for i = #candidates, 1, -1 do
+				local candidate = candidates[i]
+				local entry = info(candidate.decl)
+				if lib.before(entry.stat.location, annotation.location)
+					and syntax.span.subsumes(candidate.scope.location, annotation.location) then
+					table.insert(entry.typeReads, annotation)
+					break
+				end
+			end
+		end,
+		visitStatLocalFunction = function(stat)
+			local entry = info(stat.name)
+			entry.value, entry.stat = stat.func, stat
+		end,
+		visitStatAssign = function(stat)
+			for _, pair in stat.variables do
+				assign(pair.node, stat, false)
+			end
+		end,
+		visitStatCompoundAssign = function(stat)
+			assign(stat.variable, stat, true)
+		end,
+		visitStatFunction = function(stat)
+			assign(stat.name, stat, false)
+		end,
+		visitExprLocal = function(node)
+			if not writes[node] and node["local"].name then
+				table.insert(info(node["local"]).reads, node)
+			end
+		end,
+	})
+	bindingCache[ast] = result
+	return result
+end
+
+function lib.resolve(node, bindings)
+	local seen = {}
+	node = lib.unwrap(node)
+	while lib.binding(node) do
+		local entry = bindings[lib.binding(node)]
+		if not entry or #entry.writes > 0 or seen[entry] then
+			break
+		end
+		seen[entry] = true
+		node = lib.unwrap(entry.value)
+	end
+	return node
+end
+
+function lib.returned(ast)
+	local last = ast.statements[#ast.statements]
+	if last and last.tag == "return" and #last.expressions == 1 then
+		local value = lib.unwrap(last.expressions[1].node)
+		if lib.chainText(value.func) == "table.freeze" and #value.arguments == 1 then
+			return lib.unwrap(value.arguments[1].node)
+		end
+		return value
+	end
+	return nil
+end
+
+function lib.module(ast, bindings)
+	local returned = lib.returned(ast)
+	local value = lib.resolve(returned, bindings)
+	if value and value.tag == "table" then
+		return lib.binding(returned), value
+	end
+	return nil, nil
+end
+
+function lib.functions(ast, bindings)
+	local functions, members = {}, {}
+	local module, literal = lib.module(ast, bindings)
+	local function add(value, token, member, named)
+		local func = lib.resolve(value, bindings)
+		if not func or func.tag ~= "function" then
+			return
+		end
+		local entry = functions[func] or {}
+		functions[func] = entry
+		entry.token = token or entry.token
+		entry.named = named or entry.named
+		entry.public = entry.public or member and token and (lib.pascal(token.text) or token.text == "new")
+		entry.owner = entry.owner or member
+		if member and token then
+			members[token.text] = func
+		end
+	end
+	local function isMember(node)
+		return module and lib.binding(node.expression) == module
+	end
+	lib.walk(ast, {
+		visitStatLocalFunction = function(stat)
+			add(stat.func, stat.name.name, false, stat.name)
+		end,
+		visitStatLocalDeclaration = function(stat)
+			for i, pair in stat.variables do
+				local value = lib.unwrap(lib.value(stat, i))
+				if value and value.tag == "function" then
+					add(value, pair.node.name, false, pair.node)
+				end
+			end
+		end,
+		visitStatFunction = function(stat)
+			local head = stat.name
+			add(stat.func, head.index or head.name or head.token, isMember(head))
+		end,
+		visitStatAssign = function(stat)
+			for i, pair in stat.variables do
+				local head = pair.node
+				if isMember(head) then
+					local token = if head.tag == "indexname" then head.index else head.index and head.index.token
+					add(lib.value(stat, i), token, true)
+				end
+			end
+		end,
+	})
+	if literal then
+		for _, entry in literal.entries do
+			if entry.kind == "record" then
+				add(entry.value, entry.key, true)
+			end
+		end
+	else
+		local returned = lib.returned(ast)
+		local func = lib.resolve(returned, bindings)
+		if func and func.tag == "function" then
+			functions[func] = functions[func] or {}
+			functions[func].public = true
+		end
+	end
+	return functions, members
+end
+
+function lib.getService(node)
+	local method, head = lib.methodCall(node or {})
+	return method == "GetService" and lib.global(head.expression, "game")
+end
+
+function lib.constant(entry)
+	if not entry.value or #entry.writes > 0 then
+		return false
+	end
+	local name = entry.decl.name.text
+	return lib.scalar(entry.value) or lib.constantName(name) and (entry.value.tag ~= "nil")
+end
+
+local function headerGroup(stat, bindings)
+	if stat.tag == "typealias" or stat.tag == "typefunction" then
+		return 6
+	end
+	if stat.tag ~= "local" then
+		return nil
+	end
+	local group
+	for i, pair in stat.variables do
+		local name = pair.node.name.text
+		local value = lib.unwrap(lib.value(stat, i))
+		local kind
+		if name == "m" and value and value.tag == "table" then
+			kind = 7
+		elseif lib.getService(value) then
+			kind = 2
+		elseif lib.globalCall(value or {}) == "require" then
+			local binding = bindings[pair.node]
+			kind = if #binding.typeReads > 0 and #binding.reads == 0 or name == "Types" or name:match("Types$") then 4 else 3
+		elseif value and value.tag == "nil" then
+			kind = 5
+		elseif lib.constant(bindings[pair.node]) then
+			kind = 1
+		end
+		if not kind or group and group ~= kind then
+			return nil
+		end
+		group = kind
+	end
+	return group
+end
+
+function lib.header(ast, bindings, source)
+	local groups, inHeader = {}, {}
+	local open = true
+	local dividers = lib.dividers(ast, source)
+	local boundary = math.min(dividers.privates or math.huge, dividers.publics or math.huge,
+		dividers.events or math.huge)
+	for _, stat in ast.statements do
+		local group = headerGroup(stat, bindings)
+		groups[stat] = group
+		if not group or stat.location.beginLine >= boundary then
+			open = false
+		end
+		if open then
+			inHeader[stat] = true
+		end
+		if group == 7 then
+			open = false
+		end
+	end
+	return groups, inHeader
+end
+
+function lib.optional(annotation)
+	if not annotation then
+		return false
+	elseif annotation.tag == "optional" then
+		return true
+	elseif annotation.tag == "group" then
+		return lib.optional(annotation.type)
+	elseif annotation.tag == "reference" then
+		return annotation.name.text == "nil"
+	elseif annotation.tag == "union" then
+		for _, pair in annotation.types do
+			if lib.optional(pair.node) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+function lib.fieldKind(key, value)
+	if key:match("^_") or lib.camel(key) then
+		return 1
+	end
+	if value and value.tag == "call" then
+		local head = lib.chainText(value.func)
+		local class = lib.stringValue(value.arguments[1] and value.arguments[1].node)
+		if head and (head:match("Signal%.new$") or head == "Instance.new"
+			and (class == "BindableEvent" or class == "RemoteEvent" or class == "UnreliableRemoteEvent")) then
+			return 3
+		end
+	end
+	return 2
 end
 
 return lib

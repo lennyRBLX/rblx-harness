@@ -1,135 +1,78 @@
--- WRIT1: name module tables m; return m; use : for methods unless OOP (m.new()).
-local visitor = require("@std/syntax/visitor")
+-- Name exported module tables m and preserve method calling conventions.
 local lib = require("../stylelib")
-
 local name = "WRIT1"
 
-local function lint(ast, sourcepath, context)
-	local function unwrap(node)
-		while node do
-			if node.tag == "group" then
-				node = node.expression
-			elseif node.tag == "cast" then
-				node = node.operand
-			elseif node.tag == "call" and lib.chainText(node.func) == "table.freeze"
-				and node.func.expression.tag == "global" and #node.arguments == 1 then
-				node = node.arguments[1].node
-			else
-				break
-			end
-		end
-		return node
-	end
-
-	local stats = ast.statements
-	local last = stats[#stats]
-	if not last or last.tag ~= "return" or #last.expressions ~= 1 then
+local function lint(ast, sourcepath)
+	local bindings = lib.bindings(ast)
+	local decl, module = lib.module(ast, bindings)
+	local returned = lib.returned(ast)
+	if not module then
 		return {}
 	end
-	local returned = unwrap(last.expressions[1].node)
-	if not returned or returned.tag ~= "local" then
-		return {}
+	local out, methodNames = {}, {}
+	local function report(location, subject, remedy)
+		table.insert(out, lib.violation(name, location, subject, remedy, sourcepath))
 	end
-	local decl = returned["local"]
-	local values = {}
-	for _, stat in stats do
-		if stat.tag == "local" then
-			for i, pair in stat.variables do
-				if stat.values[i] then
-					values[pair.node] = stat.values[i].node
-				end
-			end
-		elseif stat.tag == "localfunction" then
-			values[stat.name] = stat.func
-		end
+	if not decl or decl.name.text ~= "m" then
+		report(returned.location, "exported module table", "name the module table m and return m")
 	end
-	local moduleTable = unwrap(values[decl])
-	if not moduleTable or moduleTable.tag ~= "table" then
-		return {}
+	if #module.entries > 0 and module.location.beginLine == module.location.endLine then
+		report(module.location, "populated module table on one line", "lay out the module fields across lines")
 	end
-
-	local out = {}
-	local returnedName = returned.token.text
-	if returnedName ~= "m" then
-		table.insert(out, lib.violation(name, decl.location, returnedName, "name the module table m", sourcepath))
-	end
-
 	local function member(node)
-		if node and node.tag == "indexname" then
-			local receiver = unwrap(node.expression)
-			if receiver.tag == "local" and receiver["local"] == decl then
-				return node.index.text
-			end
+		if decl and lib.binding(node.expression) == decl then
+			return lib.member(node)
 		end
 		return nil
 	end
-
-	local function isFunction(node)
-		node = unwrap(node)
-		while node and node.tag == "local" do
-			node = unwrap(values[node["local"]])
-		end
-		return node and node.tag == "function"
+	local function explicitSelf(func)
+		local first = func.parameters[1]
+		return first and first.node.name.text == "self"
 	end
-
-	local methods = {}
-	local fields = {}
-	for _, entry in moduleTable.entries do
-		if entry.kind == "record" and isFunction(entry.value) then
-			methods[entry.key.text] = true
-			table.insert(fields, entry)
-		end
-	end
-	local collect = visitor.create()
-	collect.visitStatFunction = function(node)
-		local key = member(node.name)
-		if key then methods[key] = true end
-		return true
-	end
-	collect.visitStatAssign = function(node)
-		for i, pair in node.variables do
-			local key = member(pair.node)
-			local value = node.values[i]
-			if key and value and isFunction(value.node) then
-				methods[key] = true
+	local previousKind = 1
+	for _, entry in module.entries do
+		if entry.kind == "record" then
+			local key = entry.key.text
+			local value = lib.resolve(entry.value, bindings)
+			local kind = lib.fieldKind(key, value)
+			if kind < previousKind then
+				report(entry.location, key, "order module fields: private fields, public fields, then signals")
+			end
+			previousKind = math.max(previousKind, kind)
+			if key ~= "new" and value and value.tag == "function" and explicitSelf(value) then
+				methodNames[key] = true
+				report(entry.location, key, "declare the method with :")
 			end
 		end
-		return true
 	end
-	visitor.visitBlock(ast, collect)
-	if methods.new then
-		return out
-	end
-
-	local reported = {}
-	local function report(node, key)
-		if not reported[node] then
-			reported[node] = true
-			table.insert(out, lib.violation(name, node.location, returnedName .. "." .. key,
-				"use : for module methods", sourcepath))
-		end
-	end
-	for _, entry in fields do
-		report(entry.value, entry.key.text)
-	end
-	local check = visitor.create()
-	check.visitExprIndexName = function(node)
-		local key = member(node)
-		if key and node.accessor.text == "." and methods[key] then
-			report(node, key)
-		end
-		return true
-	end
-	check.visitExprCall = function(node)
-		local func = unwrap(node.func)
-		local key = member(func)
-		if key and func.accessor.text == "." then
-			report(func, key)
-		end
-		return true
-	end
-	visitor.visitBlock(ast, check)
+	lib.walk(ast, {
+		visitStatFunction = function(stat)
+			local key = member(stat.name)
+			if not key then
+				return
+			end
+			local colon = stat.name.accessor.text == ":"
+			if key == "new" and colon then
+				report(stat.name.location, key, "declare constructors with .")
+			elseif key ~= "new" and (colon or explicitSelf(stat.func)) then
+				methodNames[key] = true
+				if not colon then
+					report(stat.name.location, key, "declare the method with :")
+				end
+			end
+		end,
+	})
+	lib.walk(ast, {
+		visitExprCall = function(call)
+			local key = member(call.func)
+			if key and methodNames[key] and not call.self then
+				report(call.func.location, key, "call the method with :")
+			elseif key == "new" and call.self then
+				report(call.func.location, key, "call the constructor with .")
+			end
+		end,
+	})
 	return out
 end
 
-return table.freeze({ name = name, lint = lint })
+return { name = name, lint = lint }

@@ -21,14 +21,21 @@ fn disposition(id: &str) -> u8 {
     let id = id.trim_end_matches('!');
     if id == "TYPE10" {
         3
-    } else if ["BC3", "TYPE3", "WRIT12", "WRIT14", "WRIT15", "WRIT22"].contains(&id) {
+    } else if [
+        "BC3", "TYPE3", "WRIT12", "WRIT14", "WRIT15", "WRIT22", "WRIT36", "WRIT37", "WRIT40",
+        "WRIT43",
+    ]
+    .contains(&id)
+    {
         1
     } else if [
         "BC1", "BC7", "DATA1", "DATA5", "DATA8", "DATA17", "DATA21", "DATA23", "DATA29", "DATA30",
         "DATA31", "DATA32", "DATA33", "DATA35", "DATA36", "DATA37", "DEBUG2", "DEBUG11", "DES2",
         "GATE1", "GATE2", "GATE3", "GATE4", "GATE5", "GATE6", "GATE7", "OPT8", "OPT12", "OPT15",
         "OPT20", "OPT16", "OPT17", "OUT1", "REV4", "REV10", "TYPE1", "TYPE7", "TYPE8", "TYPE9",
-        "WRIT8", "WRIT18", "WRIT23", "WRIT25", "WRIT29", "WRIT30", "WRIT31", "WRIT33",
+        "BC5", "WRIT1", "WRIT8", "WRIT18", "WRIT19", "WRIT23", "WRIT25", "WRIT29", "WRIT30",
+        "WRIT31", "WRIT33", "WRIT34", "WRIT35", "WRIT38", "WRIT39", "WRIT41", "WRIT42", "WRIT44",
+        "WRIT45", "WRIT46", "WRIT47", "WRIT48", "WRIT49", "WRIT50", "WRIT51", "WRIT58",
     ]
     .contains(&id)
     {
@@ -191,16 +198,18 @@ fn lint(
     rules: &Path,
     cfg: &Path,
     files: &[PathBuf],
-    autofix: bool,
 ) -> Result<std::result::Result<Vec<Finding>, String>> {
     let mut cmd = Command::new(gates::bundled_tool("lute"));
-    cmd.args(["lint", "--no-default-lints", "-r"])
-        .arg(rules)
-        .arg("-c")
-        .arg(cfg)
-        .arg("-j");
-    if autofix {
-        cmd.arg("--auto-fix");
+    if tool == "style_assess" {
+        cmd.arg("run")
+            .arg(gates::harness_root().join("tools/style_assess/lint_pass.luau"))
+            .arg(cfg);
+    } else {
+        cmd.args(["lint", "--no-default-lints", "-r"])
+            .arg(rules)
+            .arg("-c")
+            .arg(cfg)
+            .arg("-j");
     }
     let o = cmd.args(files).output()?;
     let stdout = String::from_utf8_lossy(&o.stdout);
@@ -217,7 +226,6 @@ fn lint(
         Ok(v) => v,
         Err(_) => return Ok(Err(format!("{stdout}{stderr}"))),
     };
-    let _ = tool;
     Ok(Ok(lint_findings(&v, rules)?))
 }
 
@@ -339,11 +347,13 @@ fn scan(name: &str, root: &Path, files: &[PathBuf]) -> Result<i32> {
         return Ok(0);
     }
     if name == "style" && !gates::cache().join("api_globals.luau").exists() {
-        eprintln!("style_assess: BLOCKED\n\n0|0|GATE4|required API globals unavailable for WRIT25 WRIT29 WRIT30 WRIT23 WRIT31|run harness api --emit-globals, then retry");
+        eprintln!(
+            "style_assess: BLOCKED\n\n0|0|GATE4|required API globals unavailable for style rules|run harness api --emit-globals, then retry"
+        );
         return Ok(3);
     }
     let cfg = config(tool, None)?;
-    let findings = match lint(tool, &base.join("rules"), &cfg, &filtered, false)? {
+    let findings = match lint(tool, &base.join("rules"), &cfg, &filtered)? {
         Ok(f) => f,
         Err(e) => {
             if name == "correctness" {
@@ -783,28 +793,26 @@ pub fn run_data(args: &[OsString]) -> Result<i32> {
     Ok(0)
 }
 
-fn style_fix(path: &Path, cfg: &Path) -> Result<Vec<String>> {
-    let dir = tempfile::Builder::new().prefix("style_fix_").tempdir()?;
+fn style_fix(path: &Path) -> Result<Vec<String>> {
+    let parent = path.parent().context("invalid source directory")?;
+    let dir = tempfile::Builder::new()
+        .prefix(".style_fix_")
+        .tempdir_in(parent)?;
     let tmp = dir
         .path()
         .join(path.file_name().context("invalid source path")?);
+    let original = std::fs::read(path)?;
     std::fs::copy(path, &tmp)?;
-    let meta = std::fs::metadata(path)?;
-    filetime::set_file_times(
-        &tmp,
-        filetime::FileTime::from_last_access_time(&meta),
-        filetime::FileTime::from_last_modification_time(&meta),
-    )?;
-    let base = gates::harness_root().join("tools/style_assess");
-    let run_pass = || {
-        Command::new(gates::bundled_tool("lute"))
-            .arg("run")
-            .arg(base.join("fix_pass.luau"))
-            .arg(&tmp)
-            .arg(&tmp)
-            .output()
-    };
-    let result = run_pass()?;
+    anyhow::ensure!(
+        std::fs::read(&tmp)? == original,
+        "source changed while staging the style repair"
+    );
+    let result = Command::new(gates::bundled_tool("lute"))
+        .arg("run")
+        .arg(gates::harness_root().join("tools/style_assess/fix_pass.luau"))
+        .arg(&tmp)
+        .arg(&tmp)
+        .output()?;
     if !result.status.success() {
         let detail = if result.stderr.is_empty() {
             &result.stdout
@@ -831,57 +839,12 @@ fn style_fix(path: &Path, cfg: &Path) -> Result<Vec<String>> {
     {
         fired.extend(ids.split(',').map(str::to_owned));
     }
-    let rules = base.join("autofix");
-    let pre = lint("style_assess", &rules, cfg, &[tmp.clone()], false)?
-        .map_err(|e| anyhow::anyhow!("{}", e.chars().take(200).collect::<String>()))?;
-    let ids: Vec<_> = pre
-        .iter()
-        .filter(|f| f.id == "WRIT15" || f.id == "WRIT22")
-        .map(|f| f.id.clone())
-        .collect();
-    if !ids.is_empty() {
-        lint("style_assess", &rules, cfg, &[tmp.clone()], true)?
-            .map_err(|e| anyhow::anyhow!("{}", e.chars().take(200).collect::<String>()))?;
-        fired.extend(ids);
-        let result = run_pass()?;
-        if !result.status.success() {
-            anyhow::bail!(
-                "auto-fix broke the parse: {}",
-                String::from_utf8_lossy(&result.stderr)
-                    .trim()
-                    .chars()
-                    .take(150)
-                    .collect::<String>()
-            );
-        }
-        let remaining = lint("style_assess", &rules, cfg, &[tmp.clone()], false)?
-            .map_err(|e| anyhow::anyhow!("{}", e.chars().take(200).collect::<String>()))?;
-        let ids: std::collections::BTreeSet<_> = remaining
-            .iter()
-            .filter(|f| f.id == "WRIT15" || f.id == "WRIT22")
-            .map(|f| f.id.as_str())
-            .collect();
-        if !ids.is_empty() {
-            anyhow::bail!(
-                "required repair remained: {}",
-                ids.into_iter().collect::<Vec<_>>().join(", ")
-            );
-        }
-    }
-    if std::fs::read(&tmp)? != std::fs::read(path)? {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(".stylefix");
-        let final_path = PathBuf::from(name);
-        std::fs::copy(&tmp, &final_path)?;
-        let meta = std::fs::metadata(&tmp)?;
-        filetime::set_file_times(
-            &final_path,
-            filetime::FileTime::from_last_access_time(&meta),
-            filetime::FileTime::from_last_modification_time(&meta),
-        )?;
-        std::fs::rename(final_path, path)?;
-    } else {
-        fired.clear();
+    if std::fs::read(&tmp)? != original {
+        anyhow::ensure!(
+            std::fs::read(path)? == original,
+            "source changed while formatting"
+        );
+        std::fs::rename(tmp, path)?;
     }
     Ok(fired.into_iter().collect())
 }
@@ -937,7 +900,9 @@ pub fn run_style(args: &[OsString]) -> Result<i32> {
         return Ok(0);
     }
     if !gates::cache().join("api_globals.luau").exists() {
-        eprintln!("style_assess: BLOCKED\n\n0|0|GATE4|required API globals unavailable for WRIT25 WRIT29 WRIT30 WRIT23 WRIT31|run harness api --emit-globals, then retry");
+        eprintln!(
+            "style_assess: BLOCKED\n\n0|0|GATE4|required API globals unavailable for style rules|run harness api --emit-globals, then retry"
+        );
         return Ok(3);
     }
     let cfg = config("style_assess", now.as_deref())?;
@@ -945,7 +910,7 @@ pub fn run_style(args: &[OsString]) -> Result<i32> {
     let mut formatted = 0;
     if fix {
         for file in &files {
-            match style_fix(file, &cfg) {
+            match style_fix(file) {
                 Ok(ids) if !ids.is_empty() => {
                     formatted += 1;
                     println!("{}: formatted ({})", elide(file, &root), ids.join(", "));
@@ -959,7 +924,7 @@ pub fn run_style(args: &[OsString]) -> Result<i32> {
         }
     }
     let rules = gates::harness_root().join("tools/style_assess/rules");
-    let mut findings = match lint("style_assess", &rules, &cfg, &files, false)? {
+    let mut findings = match lint("style_assess", &rules, &cfg, &files)? {
         Ok(f) => f,
         Err(e) => {
             eprintln!(

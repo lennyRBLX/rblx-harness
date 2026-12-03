@@ -30,6 +30,8 @@ const CASES: &[&str] = &[
     "native Codex migration and consolidated commands",
     "local ATC overlap, concurrent scope leases and lifecycle cleanup",
     "native Claude Code settings, agents, hook migration, and permission profile",
+    "style fixtures isolate rule IDs and advisory severity",
+    "style autofixes preserve const and source trivia",
     "Luau contracts: const, profile/parallel pairing, codecs and remote ownership",
     "test buffer, capture coverage, collection and cleanup boundaries",
     "Collisions package registry ownership and lifecycle",

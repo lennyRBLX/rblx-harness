@@ -1,34 +1,51 @@
--- WRIT25: GetService takes a real service name — the list comes from api_dump
--- through context.globals, never hardcoded.
-local visitor = require("@std/syntax/visitor")
+-- Bind Roblox services through GetService in the header.
 local lib = require("../stylelib")
-
 local name = "WRIT25"
 
 local function lint(ast, sourcepath, context)
-	local services = (context.globals or {}).services
-	if services == nil or #services == 0 then
-		return {}
+	local source = lib.read(ast, sourcepath)
+	local _, header = lib.header(ast, lib.bindings(ast), source)
+	local known, allowed, out = { Workspace = true }, {}, {}
+	local services = (context.globals or {}).services or {}
+	for _, service in services do
+		known[service] = true
 	end
-	local known = {}
-	for _, s in services do
-		known[s] = true
-	end
-	local out = {}
-	local v = visitor.create()
-	v.visitExprCall = function(node)
-		local method, f = lib.methodCall(node)
-		if method == "GetService" and f.expression.tag == "global" and f.expression.name.text == "game" then
-			local args = lib.nodes(node.arguments)
-			local value = lib.stringValue(args[1])
-			if value ~= nil and not known[value] then
-				table.insert(out, lib.violation(name, args[1].location, value, "not a service in the api dump", sourcepath))
-			end
+	for stat in header do
+		for _, pair in stat.values or {} do
+			allowed[lib.unwrap(pair.node)] = true
 		end
-		return true
 	end
-	visitor.visitBlock(ast, v)
+	local function report(node, subject, remedy)
+		table.insert(out, lib.violation(name, node.location, subject, remedy, sourcepath))
+	end
+	local function checkIndex(node)
+		local member = lib.member(node)
+		if known[member] and lib.global(node.expression, "game") then
+			report(node, "game service property", "bind " .. member .. " with game:GetService in the header")
+		end
+	end
+	lib.walk(ast, {
+		visitExprGlobal = function(node)
+			if lib.global(node, "workspace") then
+				report(node, "workspace global", 'bind Workspace with game:GetService("Workspace") in the header')
+			end
+		end,
+		visitExprIndexName = checkIndex,
+		visitExprIndexExpr = checkIndex,
+		visitExprCall = function(node)
+			if not lib.getService(node) then
+				return
+			end
+			local pair = node.arguments[1]
+			local service = pair and lib.stringValue(pair.node)
+			if not allowed[node] then
+				report(node, "GetService outside the header", "move the service binding to the header")
+			elseif service and #services > 0 and not known[service] then
+				report(pair.node, service, "use a service name from the API dump")
+			end
+		end,
+	})
 	return out
 end
 
-return table.freeze({ name = name, lint = lint })
+return { name = name, lint = lint }

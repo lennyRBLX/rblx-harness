@@ -278,3 +278,127 @@ fn collisions_package_registry_ownership_and_lifecycle() {
     assert!(result.status.success(), "{}", text(&result));
     assert!(text(&result).contains("C01 pass"), "{}", text(&result));
 }
+
+
+fn style_home(root: &Path) -> PathBuf {
+    let home = root.join("home");
+    let cache = home.join(".cache/harness");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(
+        cache.join("api_globals.luau"),
+        r#"return { services = { "Players", "Workspace" } }"#,
+    )
+    .unwrap();
+    home
+}
+
+#[test]
+fn style_fixtures_isolate_rule_ids_and_advisory_severity() {
+    if !lute().is_file() {
+        println!("UNRUN|style fixtures require tools/bin/lute");
+        return;
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        id: String,
+        name: String,
+        pass: String,
+        fail: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Fixtures {
+        case: Vec<Fixture>,
+    }
+
+    let fixtures: Fixtures = toml::from_str(include_str!("fixtures/style_cases.toml")).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let home = style_home(temp.path());
+    let advisory = ["WRIT52", "WRIT53", "WRIT54", "WRIT55", "WRIT56", "WRIT57"];
+    for fixture in fixtures.case {
+        for (label, source) in [("pass", &fixture.pass), ("fail", &fixture.fail)] {
+            let failing = label == "fail";
+            let is_advisory = advisory.contains(&fixture.id.as_str());
+            let expected_status = if failing && !is_advisory { 2 } else { 0 };
+            let output = scan(
+                temp.path(),
+                &home,
+                source,
+                &format!("{}_{label}.luau", fixture.name),
+                "style",
+            );
+            let rendered = text(&output);
+            assert_eq!(
+                output.status.code(),
+                Some(expected_status),
+                "{} {label}: {rendered}",
+                fixture.name
+            );
+            let codes = rendered
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.split('|');
+                    fields.next()?.parse::<usize>().ok()?;
+                    fields.next()?.parse::<usize>().ok()?;
+                    fields.next()
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            let expected = if failing {
+                [fixture.id.as_str()].into_iter().collect()
+            } else {
+                Default::default()
+            };
+            assert_eq!(codes, expected, "{} {label}: {rendered}", fixture.name);
+            if failing && is_advisory {
+                assert!(output.stderr.is_empty(), "{rendered}");
+                assert!(rendered.starts_with("style_assess: NOTED"), "{rendered}");
+            }
+        }
+    }
+}
+
+#[test]
+fn style_autofixes_preserve_const_and_source_trivia() {
+    if !lute().is_file() {
+        println!("UNRUN|style autofixes require tools/bin/lute");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = style_home(temp.path());
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        before: String,
+        after: String,
+    }
+
+    let fixture: Fixture = toml::from_str(include_str!("fixtures/style_fix.toml")).unwrap();
+    let input = temp.path().join("Example.luau");
+    let fix = || {
+        Command::new(env!("CARGO_BIN_EXE_harness"))
+            .env("HOME", &home)
+            .args(["check", "style", "--fix"])
+            .arg(&input)
+            .output()
+            .unwrap()
+    };
+
+    for newline in ["\n", "\r\n"] {
+        let before = fixture.before.replace('\n', newline);
+        let after = fixture.after.replace('\n', newline);
+        fs::write(&input, before).unwrap();
+
+        let first = fix();
+        assert_eq!(first.status.code(), Some(0), "{}", text(&first));
+        for id in [
+            "BC5", "WRIT12", "WRIT14", "WRIT15", "WRIT22", "WRIT36", "WRIT37", "WRIT40", "WRIT43",
+        ] {
+            assert!(text(&first).contains(id), "{}", text(&first));
+        }
+        assert_eq!(fs::read_to_string(&input).unwrap(), after);
+
+        let second = fix();
+        assert_eq!(second.status.code(), Some(0), "{}", text(&second));
+        assert!(text(&second).is_empty(), "{}", text(&second));
+        assert_eq!(fs::read_to_string(&input).unwrap(), after);
+    }
+}

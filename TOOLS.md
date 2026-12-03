@@ -121,8 +121,14 @@ See the [shared tool rules](shared/CORE.md#tools).
 | Cmd | Effect |
 |---|---|
 | `harness check source --only style <path>` | Run style checks on selected source |
+| `harness check style --fix <path>` | Apply available repairs and report remaining findings |
 
 - Requires the [API globals cache](#api_dump).
+- Blocking rules reuse BC5 for tabs and casing, WRIT1 for module tables and methods, WRIT12 for blank lines, WRIT14 for tables, WRIT15 for commas, WRIT19 for constants, WRIT22 for quotes, and WRIT25 for services.
+- New blocking IDs are WRIT34 header order, WRIT35 static requires, WRIT36 dividers, WRIT37 line endings and trailing space, WRIT38 column limits, WRIT39 operators and alignment, WRIT40 statements and semicolons, WRIT41 conditions, WRIT42 function calls and declarations, WRIT43 generalized iteration, and WRIT44 mixed tables.
+- New blocking IDs also include WRIT45 function signatures and return arity, WRIT46 yielding names, WRIT47 assertions and error levels, WRIT48 unused bindings and stores, WRIT49 builtin caching, WRIT50 commented code and block comments, WRIT51 Roblox table keys, and WRIT58 fixed bindings.
+- Advisory IDs are WRIT52 owner-invariant guards, WRIT53 single-path constructor fields, WRIT54 same-return guards, WRIT55 single-use helpers and argument tables, WRIT56 typed `typeof` assertions, and WRIT57 comment history.
+- Repairs preserve `const` and the file's newline convention. Iteration repairs apply to direct single-argument `pairs` and `ipairs` loops. They leave known custom iterators and holey `ipairs` inputs for review.
 
 ## perf_audit
 
@@ -176,12 +182,14 @@ See the [shared tool rules](shared/CORE.md#tools).
 |---|---|
 | `harness check project` | Validate scaffolding |
 | `harness check harness --case <match>` | Run matching regression cases |
+| `harness check harness --case style` | Check isolated passing and failing style fixtures and idempotent repairs |
 
 - Source checks default to correctness, replication and style. Select checkers with a comma-separated `--only` list. Use [performance_audit](#perf_audit) for performance findings on selected files.
 - Exit 0 means no blocker. Exit 2 means a failed check or request. Exit 3 means an unavailable environment where supported.
 - Reuse Argon sourcemaps until mappings, paths, map metadata, or options change; source-body edits alone do not invalidate them.
 - Correctness checks OPT15 and OPT20 for direct parallel and profile flow, and DATA38 for literal codec widths and ranges. Follow the [runtime limits](shared/skills/rblx-writer/references/runtime.md) for flow review and the [codec rules](shared/skills/rblx-writer/references/network.md) for remote and codec contracts. WRIT8 covers reliable and unreliable remotes.
-- Performance flags advisory scope labels, possible parallel writes, and OPT21 candidates. Apply the [performance evidence rules](shared/skills/rblx-optimize/references/measurement.md) to each result. The style formatter preserves `const`.
+- Performance flags advisory scope labels, possible parallel writes, and OPT21 candidates. Apply the [performance evidence rules](shared/skills/rblx-optimize/references/measurement.md) to each result.
+- Style WRIT34–WRIT51 and WRIT58 block on errors. WRIT52–WRIT57 are advisory and leave the exit status at 0 when they are the only findings. See the [style rule IDs](#style_assess).
 - Style WRIT20 compares exact function signatures/bodies across same-side source and server/package or client/package source in `shared/src` and `places/*/src`; reports selected copies with owner locations. Trivia and function names are ignored; renamed bindings, partial copies, state equivalence and API ownership need review.
 
 ## Evidence

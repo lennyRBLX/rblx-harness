@@ -1,0 +1,3 @@
+# Byte-exact formatter input and expected output, including literal whitespace.
+before = "const NOTE = [[line one;  \n\n  line two]]\n\nconst m = {}\n\n-- functions\nfunction m:Build(): ()\n    \n    const items = {\n        item()  \n    }\n\n\n    for _, value in ipairs(items) do\n        consume(NOTE, value,'a; b');\n    end\n    for key, value in pairs(items) do\n        consume(key, value)\n    end\n\nend\n\nreturn m"
+after = "const NOTE = [[line one;  \n\n  line two]]\n\nconst m = {}\n\n-- publics\nfunction m:Build(): ()\n\tconst items = {\n\t\titem(),\n\t}\n\n\tfor _, value in items do\n\t\tconsume(NOTE, value, \"a; b\")\n\tend\n\tfor key, value in items do\n\t\tconsume(key, value)\n\tend\nend\n\nreturn m\n"
