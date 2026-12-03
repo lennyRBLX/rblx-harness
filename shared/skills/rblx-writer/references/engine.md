@@ -10,6 +10,7 @@ Load before relying on engine access, timing, replication, startup or cleanup.
 
 - Check read/write/call security, capabilities, tags, inherited owner, class limits and serial/parallel phase separately. `Security=None` is insufficient; `ReadSafe` establishes only parallel reads.
 - Record RunContext/location; ModuleScripts inherit caller privileges. Attributes use `GetAttribute`, not property access. MCP, Command Bar, plugins and game scripts are distinct callers; untested MCP access stays unknown.
+- Read a property default in Studio before relying on the documented value.
 - Assignment/readback proves neither effect, persistence nor replication. Decline known inaccessible operations; no retry loops or identity elevation.
 - Resolve metadata/version conflicts at the decisive source, not by permissiveness. Researchers report stale caches to the primary for `api --sync`.
 - Keep human `house_overlay.txt` entries separate from sourced records; propose exact additions with evidence. Batch `$ref` resolves through `shared`, then sibling fields; retain referenced evidence.

@@ -6,4 +6,10 @@
 Humanoid:ApplyDescriptionResetAsync|deletes every limb in the character and replaces them
 Highlight|Highlights only draw on opaque BaseParts.
 Model|Physics simulated Model's Weld all BaseParts to 1 Root; Move via Root.CFrame for speed over Model:PivotTo()
-StringValue|StringValue Max Length is 200000 chars.
+StringValue|Value holds fewer than 200,000 bytes; a NUL byte truncates it and invalid UTF-8 is cut.
+Actor|In a plugin, worker Scripts start only when pre-authored and enabled; one cloned or enabled at runtime never starts. A parallel slice is a frame phase the main thread waits for.
+TriangleMeshPart:CollisionFidelity|Writes in stopped Edit are ignored; set it through CreateMeshPartAsync options.
+BasePart:BindToCollisionSummaries|Not enabled; use Touched.
+WorldRoot:GetPartsInPart|Works in stopped Edit; touching parts count only with a tolerance above zero.
+ModuleScript|A Studio MCP require in a running session returns a fresh copy, not the live module.
+TorsionSpringConstraint:MaxTorque|Defaults to inf in Studio.

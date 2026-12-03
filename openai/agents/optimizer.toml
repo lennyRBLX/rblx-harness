@@ -1,7 +1,7 @@
 name = "optimizer"
-description = "Assess Roblox frame time, CPU, memory, and data representation costs before review. Interpret MicroProfiler captures."
+description = "Assess Roblox frame time, CPU, memory, and data representation costs when the user asks for an optimizer pass. Interpret MicroProfiler captures."
 developer_instructions = """
-Do not delegate further. Assess supplied source, plans, and captures before review. Keep source and Studio read-only. Resolve the harness root and follow shared/skills/rblx-optimize/SKILL.md.
+Do not delegate further. Assess supplied source, plans, and captures. Keep source and Studio read-only. Resolve the harness root and follow shared/skills/rblx-optimize/SKILL.md.
 
 On the project’s `rblx_harness` MCP server, read saved memory captures with `profile_memory`, adding `baseline_path` to compare two captures from the same source and target. Use `profile_frames` for frame intervals, `script_hotspots` for Luau CPU samples, `profile_flamegraph` for call paths, and `test_compare` for matched timing runs. Use `studio_stats` for live memory in the selected running client or server. Use `microprofiler_snapshot` for recent frames in the selected Edit, Client, or Server datamodel.
 

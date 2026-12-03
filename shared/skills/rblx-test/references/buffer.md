@@ -21,11 +21,14 @@ ASCII, LF-terminated, starts `HTB1\n`; TAB-separated fields, ordered rows:
 R ID STATUS PASSED FAILED SKIPPED REASON
 M METHOD WORKLOAD KIND COUNT TOTAL_US MAX_US THRESHOLD_US SPIKES OVERFLOW WINDOW_US
 P METHOD WORKLOAD KIND INDEX DURATION_US
+S INSTANCE DIGEST
 ```
 
 Each P follows its M. Identifiers: 1–96 letters/digits/underscore/dot/colon/slash/ hyphen. Status: pass/fail/cancelled/timeout/unrun. Pass requires assertions and no failures; other statuses require reason. Reason: ≤160 printable ASCII, no pipe; `-` is absent.
 
 ≤32 metrics; kinds: script/scheduling/setup/teardown. Durations: nearest integer microsecond; integers: 0..2^53−1. Missing observations omit M, never imply zero. Positive thresholds are fixed before execution; spike means strictly greater. One-based P observation indices; ≤256 stored spikes, stored + overflow = SPIKES. Reject trailing rows/fields, nonfinite values, unsupported kinds and duplicate metrics.
+
+S records one spec or subject source: INSTANCE is the `/`-joined path from the service down, with `%`, `/`, `|` and non-printable bytes as `%XX`, ≤400 characters; DIGEST is `Codec.digest` of its Source (`fnv1a32:HEX8:LENGTH`, CRLF read as LF). ≤128 unique S rows.
 
 ## Display
 

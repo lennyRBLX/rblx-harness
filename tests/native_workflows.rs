@@ -402,3 +402,86 @@ fn test_buffer_capture_coverage_collection_and_cleanup_boundaries() {
         "HISTORICAL|legacy-status=pass|passed=1 failed=0 skipped=0"
     );
 }
+
+#[test]
+fn test_decode_reports_stale_sources_and_test_compare_marks_control_noise() {
+    use rblx_harness::source_digest::digest;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("shared/src/ReplicatedStorage/Packages")).unwrap();
+    fs::write(
+        root.join("Main.project.json"),
+        r#"{"name":"Main","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"shared/src/ReplicatedStorage"}}}"#,
+    )
+    .unwrap();
+    let spec = root.join("shared/src/ReplicatedStorage/Packages/Signal.spec.luau");
+    let subject = root.join("shared/src/ReplicatedStorage/Packages/Signal.luau");
+    fs::write(&spec, "return function() end\r\n").unwrap();
+    fs::write(&subject, "return {}\n").unwrap();
+    // Studio holds LF text; the recorded digest must match the CRLF file on disk.
+    let raw = format!(
+        "HTB1\nR\tjest-1\tpass\t2\t0\t0\t-\nS\tReplicatedStorage/Packages/Signal.spec\t{}\nS\tReplicatedStorage/Packages/Signal\t{}\n",
+        digest(b"return function() end\n"),
+        digest(b"return {}\n"),
+    );
+    let log = root.join("jest.log");
+    let write_log = |raw: &str| {
+        let records = encode_records(raw.as_bytes(), "SERVER", "JestDriver", "jest-1").unwrap();
+        fs::write(&log, records.join("\n")).unwrap();
+    };
+    write_log(&raw);
+    let args = json!({"path":"jest.log","side":"SERVER","script":"JestDriver","run":"jest-1"});
+    let current = mcp::call(root, root, "test_decode", args.clone());
+    assert_ne!(current["isError"], true, "{current}");
+    let freshness = &current["structuredContent"]["freshness"];
+    assert_eq!(freshness["status"], "current", "{current}");
+    assert_eq!(freshness["checked"], 2);
+
+    // A subject edited after the run makes the run stale.
+    fs::write(&subject, "return {Changed = true}\n").unwrap();
+    let stale = mcp::call(root, root, "test_decode", args.clone());
+    assert_eq!(stale["isError"], true, "{stale}");
+    let freshness = &stale["structuredContent"]["freshness"];
+    assert_eq!(freshness["status"], "stale");
+    assert_eq!(
+        freshness["stale"][0]["instance"],
+        "ReplicatedStorage/Packages/Signal"
+    );
+    assert_eq!(
+        freshness["stale"][0]["disk"][0]["path"],
+        "shared/src/ReplicatedStorage/Packages/Signal.luau"
+    );
+
+    // A run without digests is reported unrecorded, not current.
+    write_log("HTB1\nR\tjest-1\tpass\t1\t0\t0\t-\n");
+    let unrecorded = mcp::call(root, root, "test_decode", args.clone());
+    assert_ne!(unrecorded["isError"], true);
+    assert_eq!(
+        unrecorded["structuredContent"]["freshness"]["status"],
+        "unrecorded"
+    );
+    assert!(decode(b"HTB1\nR\tx\tpass\t1\t0\t0\t-\nS\ta\tbad\n").is_err());
+
+    // Controls set the noise band: base 10, controls 9 and 12, so the band is 3 us.
+    write_log("HTB1\nR\tbench\tpass\t1\t0\t0\t-\nM\tbase\tload\tscript\t2\t20\t10\t100\t0\t0\t50\nM\tctl1\tload\tscript\t2\t18\t9\t100\t0\t0\t50\nM\tctl2\tload\tscript\t2\t24\t12\t100\t0\t0\t50\nM\tnear\tload\tscript\t2\t22\t11\t100\t0\t0\t50\nM\tfar\tload\tscript\t2\t10\t5\t100\t0\t0\t50\n");
+    let compare = |candidate: &str, controls: Value| {
+        let mut args = json!({"path":"jest.log","side":"SERVER","script":"JestDriver","run":"jest-1",
+            "baseline":"base","candidate":candidate});
+        if !controls.is_null() {
+            args["controls"] = controls;
+        }
+        mcp::call(root, root, "test_compare", args)
+    };
+    let near = compare("near", json!(["ctl1", "ctl2"]));
+    let group = &near["structuredContent"]["groups"][0];
+    assert_eq!(group["noise_us"], 3.0, "{near}");
+    assert_eq!(group["within_noise"], true);
+    assert_eq!(near["structuredContent"]["noise"]["status"], "measured");
+    let far = compare("far", json!(["ctl1", "ctl2"]));
+    assert_eq!(far["structuredContent"]["groups"][0]["within_noise"], false);
+    let bare = compare("far", Value::Null);
+    assert_eq!(bare["structuredContent"]["groups"][0]["within_noise"], Value::Null);
+    assert_eq!(bare["structuredContent"]["noise"]["status"], "unavailable");
+    assert_eq!(compare("far", json!(["base"]))["isError"], true);
+    assert_eq!(compare("far", json!(["absent"]))["isError"], true);
+}

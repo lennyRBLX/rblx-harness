@@ -46,12 +46,16 @@ replication and style use `harness check source`.
 - Engine facts: when a member's access or security is unknown. api_access needs the local API \
 dump (`harness api --sync` makes it) and returns restrictions with provenance. For behavior use \
 `harness api behavior TOPIC`.
-- Test results: after a Studio run saved its log in the project. test_decode returns records \
-and pass/fail; test_compare returns paired timing deltas; debug_console pages errors and \
-warnings with stack frames. For live console output use the Studio MCP's console tool.
+- Test results: after a Studio run saved its log in the project. test_decode returns records, \
+pass/fail and whether recorded sources still match disk; test_compare returns paired timing \
+deltas marked within or beyond control noise; debug_console pages errors and warnings with \
+stack frames. For live console output use the Studio MCP's console tool.
 - Live profiling: during a running Studio session, with a studio_id from the Studio MCP. \
 microprofiler_snapshot saves a bounded capture as viewer-data and HTML and returns their \
 paths; studio_stats samples memory and counters for trends.
+- Studio connector calls, in these groups and through the Studio MCP: keep each under 40 \
+seconds and start longer work in a spawned thread. Read live state from Instances or the hot \
+reload bridge, never from a connector require, which returns a fresh module copy.
 - Saved profiles: once a capture file exists. profile_frames finds spikes and marker windows, \
 profile_flamegraph or script_hotspots attribute time, profile_memory reads memory, \
 microprofiler_scopes explains engine labels. Each returns numbers with units and frame IDs.";
@@ -336,7 +340,9 @@ impl Harness {
     /// Use after a Studio test run printed its result buffer to a saved log in the project.
     /// Decodes one run by side, script and run ID from a log up to 8 MiB. For timing pairs in the
     /// same run use test_compare; for errors outside the buffer use debug_console. Returns the
-    /// records with pass and fail counts; a run that did not pass returns them as a tool error.
+    /// records with pass and fail counts and `freshness`, which compares the run's recorded spec
+    /// and subject digests with the files the project maps. A run that did not pass, or whose
+    /// sources are `stale`, returns as a tool error.
     #[tool(
         annotations(
             read_only_hint = true,
@@ -361,7 +367,17 @@ impl Harness {
                 .finish()
                 .context("check the saved log, side, script and run")?;
             let passed = records.iter().all(|r| r.result.status == "pass");
-            reply::<results::TestRecords>(json!({"records": records}), !passed)
+            let recorded: Vec<(String, String)> = records
+                .iter()
+                .flat_map(|r| r.result.sources.iter())
+                .map(|s| (s.instance.clone(), s.digest.clone()))
+                .collect();
+            let freshness = crate::source_digest::freshness(&root, &recorded)?;
+            let stale = freshness["status"] == "stale";
+            reply::<results::TestRecords>(
+                json!({"records": records, "freshness": freshness}),
+                !passed || stale,
+            )
         })
         .await
     }

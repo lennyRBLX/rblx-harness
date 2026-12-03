@@ -3,8 +3,10 @@
 ## Fit
 
 - The bridge runs in Studio playtests and requires a renamed candidate clone beside the live module. It replaces the live export table's contents in place so callers holding that table see the new values.
-- Both modules must return mutable flat tables with string keys and no metatable. Supported values are functions, strings, booleans, numbers excluding NaN, Vector2, Vector3, CFrame, Color3, EnumItem, UDim, UDim2 and NumberRange. Use a project adapter for frozen, metatable or nested-table exports.
-- Use a project adapter when callers cache functions or copy exports, loops or threads retain old closures, or state lives in module locals, `self` or old Instances. The candidate starts with fresh locals.
+- Patch singleton modules in singleton mode and pure modules in flat-export mode. Use a project adapter only for state the singleton table does not hold.
+- Singleton mode takes find-and-replace pairs against the live source. Each pair must match exactly once; a pair that matches zero or several times refuses the whole patch. It rebinds changed functions onto the live singleton and keeps its state fields; undo restores the previous functions.
+- Flat-export mode needs mutable flat tables with string keys and no metatable; [hot_reload](../../../../TOOLS.md#hot_reload) lists supported values. Use a project adapter for frozen, metatable or nested-table exports, when callers cache functions or copy exports, loops or threads retain old closures, or state lives in module locals or old Instances. The candidate starts with fresh locals.
+- Read live state from Instances or the bridge, never from a connector `require`.
 - Audit both versions, cloned children and callers. The candidate runs top-level code again, including connections, Instance creation, registrations and name or tag lookups. The target must be Archivable and the clone must contain no `BaseScript` descendants. Check for omitted non-Archivable descendants. When required, cloned child modules load fresh and unchanged sibling modules keep their cached state. Patch changed dependencies before their owners.
 - The 8-second watchdog covers the whole patch or undo request, including any target and candidate requires. If the watchdog fires while the request is pending, it faults the bridge for the rest of the playtest. A non-yielding module can block the watchdog.
 

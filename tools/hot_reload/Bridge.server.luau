@@ -39,7 +39,37 @@ local function Patch(Request)
 	local Record = Records[Target]
 	local Revision = Record and Record.Revision or 0
 	assert(Request.ExpectedRevision == Revision, "Stale reload revision")
+	local Mode = Request.Mode or "Flat"
+	assert(Mode == "Flat" or Mode == "Singleton", "Unknown patch mode")
+	assert(not Record or Record.Mode == Mode, "Target was patched in another mode")
 	local Current = require(Target)
+
+	if Mode == "Singleton" then
+		if Record then
+			assert(Current == Record.Export, "Module export identity changed")
+			assert(PatchCore.Bound(Current, Record.Changes), "Functions changed outside the reloader")
+		end
+
+		local Base = Record and Record.Source or Request.BaseSource
+		local Text = PatchCore.ApplyPairs(Base, Request.Pairs)
+		assert(Text == Request.PatchedSource, "Candidate source differs from the pair result")
+		local Fresh = require(Candidate)
+		assert(Fresh ~= Current, "Candidate returned the original module; no reload performed")
+		local Changes = PatchCore.Rebind(Current, Fresh)
+		local NextRevision = Revision + 1
+		Records[Target] = {
+			Mode = Mode,
+			Export = Current,
+			Changes = Changes,
+			Source = Text,
+			PreviousSource = Base,
+			Revision = NextRevision,
+			CanUndo = true,
+		}
+		Root:SetAttribute("Revision", NextRevision)
+		return "Rebound " .. #Changes .. " functions on " .. Target:GetFullName() .. " at revision " .. NextRevision
+	end
+
 	local Expected = PatchCore.Snapshot(Current)
 
 	if Record then
@@ -52,6 +82,7 @@ local function Patch(Request)
 	local Before, After = PatchCore.Replace(Current, Fresh, Record and Record.After or Expected)
 	local NextRevision = Revision + 1
 	Records[Target] = {
+		Mode = Mode,
 		Export = Current,
 		Before = Before,
 		After = After,
@@ -66,6 +97,17 @@ local function Undo(Request)
 	local Record = Records[Request.Target]
 	assert(Record and Record.CanUndo, "No undo available for this module")
 	assert(Request.ExpectedRevision == Record.Revision, "Stale undo revision")
+
+	if Record.Mode == "Singleton" then
+		PatchCore.Restore(Record.Export, Record.Changes)
+		Record.Changes = {}
+		Record.Source = Record.PreviousSource
+		Record.CanUndo = false
+		Record.Revision += 1
+		Root:SetAttribute("Revision", Record.Revision)
+		return "Restored previous functions; state fields kept"
+	end
+
 	PatchCore.Replace(Record.Export, Record.Before, Record.After)
 	Record.After = table.clone(Record.Before)
 	Record.Before = nil
@@ -87,6 +129,8 @@ Command.OnInvoke = function(Request)
 			RequestId = Root:GetAttribute("RequestId"),
 			Revision = Record and Record.Revision or 0,
 			CanUndo = Record and Record.CanUndo or false,
+			Mode = Record and Record.Mode or nil,
+			Source = Record and Record.Source or nil,
 			RetainedCandidates = #Retained,
 			CandidateLimit = GenerationLimit,
 			Side = RunService:IsServer() and "Server" or "Client",

@@ -35,6 +35,11 @@ pub(crate) struct TestCompare {
     baseline: String,
     /// Candidate method name recorded in the same run.
     candidate: String,
+    /// No-change control method names in the same run, 1 to 8. Their spread with the baseline
+    /// sets each group's noise band.
+    #[schemars(length(min = 1, max = 8))]
+    #[serde(default)]
+    controls: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -84,7 +89,12 @@ pub(crate) fn test_compare(root: &Path, input: TestCompare) -> Result<Value> {
     let records = collector
         .finish()
         .context("check the saved log, side, script and run")?;
-    let mut result = buffer::compare_evidence(&records, &input.baseline, &input.candidate)?;
+    let mut result = buffer::compare_evidence(
+        &records,
+        &input.baseline,
+        &input.candidate,
+        input.controls.as_deref().unwrap_or(&[]),
+    )?;
     result["path"] = json!(relative_source_path(root, &path)?);
     result["side"] = json!(side);
     result["script"] = json!(input.script);

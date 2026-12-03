@@ -33,6 +33,18 @@ pub(super) struct AccessRecords {
 pub(super) struct TestRecords {
     /// Decoded test records, each with its result status (`pass` or a failure) and evidence.
     pub records: Vec<Value>,
+    /// Recorded source digests against disk: status `current`, `stale`, `unresolved` or
+    /// `unrecorded`, the count checked, stale entries with recorded and disk digests, and
+    /// instance paths no project file maps.
+    pub freshness: Freshness,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct Freshness {
+    pub status: String,
+    pub checked: usize,
+    pub stale: Vec<Value>,
+    pub unresolved: Vec<Value>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -113,8 +125,12 @@ pub(super) struct ConsolePage {
 
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct TimingComparison {
-    /// Matched workload and metric groups with baseline, candidate and delta.
+    /// Matched workload and metric groups with baseline, candidate and delta. With control arms,
+    /// each group adds `noise_us` (spread of the baseline and control averages) and
+    /// `within_noise`; without them both are null.
     pub groups: Vec<Value>,
+    /// `measured` with the control method names, or `unavailable`.
+    pub noise: Value,
     pub timing_models: Vec<Value>,
     /// What the comparison cannot show.
     pub limits: String,

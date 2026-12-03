@@ -379,3 +379,277 @@ for line in sys.stdin:
         .expect("selected Studio executes scan");
     assert_eq!(execution["arguments"]["studio_id"], "target");
 }
+
+fn lute_or_unrun(what: &str) -> Option<std::path::PathBuf> {
+    let lute = rblx_harness::gates::bundled_tool("lute");
+    if lute.is_file() {
+        Some(lute)
+    } else {
+        println!("UNRUN|{what} requires tools/bin/lute");
+        None
+    }
+}
+
+fn lute_run(lute: &Path, script: &Path) -> String {
+    let result = Command::new(lute).arg("run").arg(script).output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.status.success(), "{text}");
+    text
+}
+
+#[test]
+fn hot_reload_singleton_patch_undo_and_refused_pairs() {
+    let Some(lute) = lute_or_unrun("singleton hot reload fixture") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let old = "local m = { Count = 0 }\nfunction m:Price()\n\treturn 10\nend\nfunction m:Buy()\n\tself.Count += 1\n\treturn self:Price()\nend\nreturn m\n";
+    let patched = old.replace("return 10", "return 25");
+    let second = old.replace("return 10", "return 30");
+    fs::write(root.join("expected.luau"), old).unwrap();
+    fs::write(root.join("target.json"), r#"["ReplicatedStorage", "Shop"]"#).unwrap();
+    let pairs = |name: &str, find: &str, replace: &str| {
+        let path = root.join(format!("{name}.json"));
+        fs::write(
+            &path,
+            serde_json::json!([{"find": find, "replace": replace}]).to_string(),
+        )
+        .unwrap();
+        path
+    };
+    let out = root.join("command.luau");
+    let base = |action: &str| {
+        vec![
+            "studio".to_string(),
+            "reload".into(),
+            action.into(),
+            "--side".into(),
+            "Server".into(),
+            "--session".into(),
+            "HRS".into(),
+            "--output".into(),
+            out.to_str().unwrap().into(),
+        ]
+    };
+    let target = root.join("target.json");
+    let expected = root.join("expected.luau");
+    let with_target = |action: &str, extra: &[String]| {
+        let mut args = base(action);
+        args.extend(["--path-file".into(), target.to_str().unwrap().into()]);
+        args.extend_from_slice(extra);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        generate(&args, &out)
+    };
+    let patch = |revision: &str, pairs: &Path| {
+        with_target(
+            "patch",
+            &[
+                "--mode".into(),
+                "singleton".into(),
+                "--pairs".into(),
+                pairs.to_str().unwrap().into(),
+                "--expected".into(),
+                expected.to_str().unwrap().into(),
+                "--revision".into(),
+                revision.into(),
+                "--audited".into(),
+            ],
+        )
+    };
+    let undo = |revision: &str| with_target("undo", &["--revision".into(), revision.into()]);
+    let bootstrap = {
+        let args = base("bootstrap");
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        generate(&args, &out)
+    };
+    let poll = {
+        let args = base("poll");
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        generate(&args, &out)
+    };
+    let first = pairs("first", "return 10", "return 25");
+    let commands = [
+        ("bootstrap", bootstrap),
+        ("poll", poll),
+        ("status", with_target("status", &[])),
+        ("patch", patch("0", &first)),
+        ("undo", undo("1")),
+        ("zero", patch("2", &pairs("zero", "return 99", "return 1"))),
+        ("many", patch("2", &pairs("many", "self", "this"))),
+        ("second", patch("2", &pairs("second", "return 10", "return 30"))),
+        ("undo3", undo("3")),
+    ];
+    let generated = commands.iter().find(|(n, _)| *n == "patch").unwrap();
+    assert!(generated.1.contains("PatchCore.ApplyPairs(BaseSource, Pairs)"));
+    before(
+        &generated.1,
+        "PatchCore.ApplyPairs(BaseSource, Pairs)",
+        "local Candidate = Target:Clone()",
+    );
+    // Singleton mode takes pairs, not a whole source file, and rejects malformed pairs.
+    let invalid = pairs("invalid", "", "x");
+    let mut args = base("patch");
+    args.extend(
+        [
+            "--path-file",
+            target.to_str().unwrap(),
+            "--mode",
+            "singleton",
+            "--pairs",
+            invalid.to_str().unwrap(),
+            "--expected",
+            expected.to_str().unwrap(),
+            "--revision",
+            "0",
+            "--audited",
+        ]
+        .map(String::from),
+    );
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert!(!run(&refs).status.success(), "empty find accepted");
+    let mut with_source = args.clone();
+    let pos = with_source.iter().position(|a| a == "--pairs").unwrap();
+    with_source[pos + 1] = first.to_str().unwrap().into();
+    with_source.extend(["--source".into(), expected.to_str().unwrap().into()]);
+    let refs: Vec<&str> = with_source.iter().map(String::as_str).collect();
+    assert!(!run(&refs).status.success(), "singleton with --source accepted");
+
+    let core = include_str!("../tools/hot_reload/PatchCore.luau");
+    let bridge = include_str!("../tools/hot_reload/Bridge.server.luau");
+    let fixture = include_str!("fixtures/hot_reload_singleton.luau");
+    let quote = |s: &str| serde_json::to_string(s).unwrap();
+    let mut script = format!(
+        "local Core = (function()\n{core}\nend)()\nlocal Bridge = function(game, script, require, typeof, task)\n{bridge}\nend\nlocal commands = {{}}\n"
+    );
+    for (name, code) in &commands {
+        script.push_str(&format!(
+            "commands[{}] = function(game, Instance)\n{code}\nend\n",
+            quote(name)
+        ));
+    }
+    script.push_str(&format!(
+        "local run = (function()\n{fixture}\nend)()\nrun(Core, Bridge, commands, {}, {}, {})\n",
+        quote(old),
+        quote(&patched),
+        quote(&second)
+    ));
+    let path = root.join("singleton.luau");
+    fs::write(&path, script).unwrap();
+    let text = lute_run(&lute, &path);
+    for marker in [
+        "HRS patch pass",
+        "HRS undo pass",
+        "HRS refused pair pass",
+        "HRS pass",
+    ] {
+        assert!(text.contains(marker), "{marker}: {text}");
+    }
+}
+
+#[test]
+fn argon_status_digest_luau_reports_edit_source_mismatch() {
+    let Some(lute) = lute_or_unrun("Argon digest fixture") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let packages = root.join("shared/src/ReplicatedStorage/Packages");
+    fs::create_dir_all(packages.join("Folder")).unwrap();
+    fs::write(
+        root.join("Main.project.json"),
+        r#"{"name":"Main","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"shared/src/ReplicatedStorage"}}}"#,
+    )
+    .unwrap();
+    fs::write(packages.join("Same.luau"), "return 1\r\n").unwrap();
+    fs::write(packages.join("Edited.luau"), "return 2\n").unwrap();
+    fs::write(packages.join("Folder/init.luau"), "return 3\n").unwrap();
+    fs::write(packages.join("Absent.server.luau"), "print(4)\n").unwrap();
+    let out = root.join("digest.luau");
+    let state = root.join("argon-state");
+    let result = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["--root", root.to_str().unwrap(), "argon", "status", "--digest-luau"])
+        .arg(&out)
+        .env("ARGON_STATE_DIR", &state)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let status: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(status["studioConnected"], false, "{status}");
+    assert_eq!(status["digestLuau"]["scripts"], 4, "{status}");
+    let code = fs::read_to_string(&out).unwrap();
+    let fake = r#"
+local function node(class, name, source)
+	return { class = class, Name = name, Source = source, children = {} }
+end
+local game = node("DataModel", "game")
+local methods = {}
+local function add(parent, child)
+	parent.children[child.Name] = child
+	child.Parent = parent
+	return setmetatable(child, { __index = methods })
+end
+setmetatable(game, { __index = methods })
+function methods:FindFirstChild(name) return self.children[name] end
+function methods:IsA(class) return class == "LuaSourceContainer" and self.class ~= "Folder" or self.class == class end
+function methods:GetFullName() return self.Parent and self.Parent ~= game and self.Parent:GetFullName() .. "." .. self.Name or self.Name end
+function methods:GetService(name)
+	if name == "RunService" then
+		return { IsStudio = function() return true end, IsRunning = function() return false end }
+	end
+	return self.children[name]
+end
+local storage = add(game, node("ReplicatedStorage", "ReplicatedStorage"))
+local packages = add(storage, node("Folder", "Packages"))
+add(packages, node("ModuleScript", "Same", "return 1\n"))
+add(packages, node("ModuleScript", "Edited", "return 2 -- edited in Studio\n"))
+add(packages, node("ModuleScript", "Folder", "return 3\n"))
+"#;
+    let script = root.join("run.luau");
+    fs::write(
+        &script,
+        format!("{fake}\nlocal report = (function(game)\n{code}\nend)(game)\nprint(report.Status, report.Checked, report.Matched, report.MismatchCount, report.MissingCount, report.Mismatched[1].File, report.Missing[1])\n"),
+    )
+    .unwrap();
+    let text = lute_run(&lute, &script);
+    assert!(
+        text.contains("mismatch\t4\t2\t1\t1\tshared/src/ReplicatedStorage/Packages/Edited.luau\tshared/src/ReplicatedStorage/Packages/Absent.server.luau"),
+        "{text}"
+    );
+}
+
+#[test]
+fn jest_codec_source_digests_round_trip_to_the_decoder() {
+    let Some(lute) = lute_or_unrun("Codec round trip") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let codec = include_str!("../shared/test_support/Codec.luau");
+    let script = tmp.path().join("codec.luau");
+    fs::write(
+        &script,
+        format!(
+            "local game = {{}}\nlocal Codec = (function()\n{codec}\nend)()\nlocal storage = {{ Name = \"ReplicatedStorage\", Parent = game }}\nlocal module = {{ Name = \"Odd/Name%\", Parent = storage }}\nlocal result = {{ id = \"jest-1\", status = \"pass\", passed = 1, failed = 0, skipped = 0, metrics = {{}},\n\tsources = {{ {{ instance = Codec.instancePath(module), digest = Codec.digest(\"return 1\\r\\nreturn 2\") }} }} }}\nfor _, record in Codec.records(\"SERVER\", \"JestDriver\", \"jest-1\", Codec.encode(result)) do\n\tprint(record)\nend\n"
+        ),
+    )
+    .unwrap();
+    let output = lute_run(&lute, &script);
+    let mut collector = rblx_harness::buffer::Collector::new(None);
+    collector.feed(&output);
+    let records = collector.finish().unwrap();
+    let source = &records[0].result.sources[0];
+    assert_eq!(source.instance, "ReplicatedStorage/Odd%2FName%25");
+    assert_eq!(
+        source.digest,
+        rblx_harness::source_digest::digest(b"return 1\nreturn 2")
+    );
+}

@@ -29,6 +29,31 @@ struct Generate {
     revision: Option<i64>,
     #[arg(long)]
     audited: bool,
+    /// Patch mode: `flat` replaces a flat export table, `singleton` rebinds functions.
+    #[arg(long, default_value = "flat")]
+    mode: String,
+    /// Singleton find-and-replace pairs: a JSON array of `{"find", "replace"}` objects.
+    #[arg(long)]
+    pairs: Option<PathBuf>,
+}
+fn pairs_code(path: Option<&PathBuf>) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Pair {
+        find: String,
+        replace: String,
+    }
+    let usage = "--pairs must be a JSON array of 1-64 {\"find\", \"replace\"} objects with nonempty find";
+    let text = fs::read_to_string(path.ok_or_else(|| anyhow!("{usage}"))?)?;
+    let pairs: Vec<Pair> = serde_json::from_str(&text).map_err(|_| anyhow!("{usage}"))?;
+    if pairs.is_empty() || pairs.len() > 64 || pairs.iter().any(|p| p.find.is_empty()) {
+        bail!("{usage}")
+    }
+    Ok(pairs
+        .iter()
+        .map(|p| format!("{{Find = {}, Replace = {}}}", literal(&p.find), literal(&p.replace)))
+        .collect::<Vec<_>>()
+        .join(", "))
 }
 fn literal(s: &str) -> String {
     let mut out = String::from("\"");
@@ -163,11 +188,32 @@ fn generate(a: Generate, reload: bool) -> Result<i32> {
                     if a.action == "undo" {
                         out.push_str("return Root.Command:Invoke(Request)\n");
                     } else {
-                        if a.source.is_none() || a.expected.is_none() || !a.audited {
+                        let singleton = match a.mode.as_str() {
+                            "flat" => false,
+                            "singleton" => true,
+                            _ => bail!("--mode must be flat or singleton"),
+                        };
+                        if singleton {
+                            if a.pairs.is_none() || a.source.is_some() || a.expected.is_none() || !a.audited {
+                                bail!("singleton patch requires --pairs, --expected and --audited, and no --source")
+                            }
+                        } else if a.source.is_none() || a.expected.is_none() || !a.audited || a.pairs.is_some() {
                             bail!("patch requires --source, --expected and --audited after reviewing the module and callers")
                         }
+                        let pairs = if singleton {
+                            Some(pairs_code(a.pairs.as_ref())?)
+                        } else {
+                            None
+                        };
                         out.push_str(&check(a.expected.as_ref())?);
-                        out.push_str(&format!("assert(Editor:GetEditorSource(Target) == Expected, \"Editor draft differs; inspect before retrying\")\nassert(Target.Archivable, \"Target is not Archivable\")\nlocal State = Root.Command:Invoke({{Action = \"Status\", Target = Target, Session = Session}})\nassert(State.Revision == Request.ExpectedRevision, \"Stale revision\")\nassert(State.Status ~= \"Pending\" and State.Status ~= \"TimedOut\", \"Bridge unavailable\")\nassert(State.RetainedCandidates < State.CandidateLimit, \"Candidate limit reached\")\nlocal Candidate = Target:Clone()\nfor _, Descendant in Candidate:GetDescendants() do\n    if Descendant:IsA(\"BaseScript\") then\n        Candidate:Destroy()\n        error(\"Executable descendants require a project adapter\")\n    end\nend\nCandidate.Name = {}\nCandidate:SetAttribute(\"HarnessHotReloadSession\", Session)\nCandidate.Source = {}\nCandidate.Parent = Target.Parent\nRequest.Candidate = Candidate\nlocal Success, Result = pcall(function() return Root.Command:Invoke(Request) end)\nif not Success then\n    Candidate:Destroy()\n    error(Result)\nend\nreturn {{RequestId = Request.RequestId, Candidate = Candidate:GetFullName(), Accepted = Result.Accepted}}\n",literal(&format!("__HotCandidate_{id}")),literal(&content(a.source.as_ref())?)));
+                        let candidate_source = match &pairs {
+                            Some(pairs) => {
+                                out.push_str(&format!("local PatchCore = (function()\n{}\nend)()\nlocal Pairs = {{{pairs}}}\nlocal LiveState = Root.Command:Invoke({{Action = \"Status\", Target = Target, Session = Session}})\nassert(LiveState.Mode == nil or LiveState.Mode == \"Singleton\", \"Target was patched in another mode\")\nlocal BaseSource = LiveState.Source or Target.Source\nlocal Patched = PatchCore.ApplyPairs(BaseSource, Pairs)\nRequest.Mode = \"Singleton\"\nRequest.Pairs = Pairs\nRequest.BaseSource = Target.Source\nRequest.PatchedSource = Patched\n", include_str!("../tools/hot_reload/PatchCore.luau").trim_end()));
+                                "Patched".to_string()
+                            }
+                            None => literal(&content(a.source.as_ref())?),
+                        };
+                        out.push_str(&format!("assert(Editor:GetEditorSource(Target) == Expected, \"Editor draft differs; inspect before retrying\")\nassert(Target.Archivable, \"Target is not Archivable\")\nlocal State = Root.Command:Invoke({{Action = \"Status\", Target = Target, Session = Session}})\nassert(State.Revision == Request.ExpectedRevision, \"Stale revision\")\nassert(State.Status ~= \"Pending\" and State.Status ~= \"TimedOut\", \"Bridge unavailable\")\nassert(State.RetainedCandidates < State.CandidateLimit, \"Candidate limit reached\")\nlocal Candidate = Target:Clone()\nfor _, Descendant in Candidate:GetDescendants() do\n    if Descendant:IsA(\"BaseScript\") then\n        Candidate:Destroy()\n        error(\"Executable descendants require a project adapter\")\n    end\nend\nCandidate.Name = {}\nCandidate:SetAttribute(\"HarnessHotReloadSession\", Session)\nCandidate.Source = {}\nCandidate.Parent = Target.Parent\nRequest.Candidate = Candidate\nlocal Success, Result = pcall(function() return Root.Command:Invoke(Request) end)\nif not Success then\n    Candidate:Destroy()\n    error(Result)\nend\nreturn {{RequestId = Request.RequestId, Candidate = Candidate:GetFullName(), Accepted = Result.Accepted}}\n",literal(&format!("__HotCandidate_{id}")),candidate_source));
                     }
                 }
             }

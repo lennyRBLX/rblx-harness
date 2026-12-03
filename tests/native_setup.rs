@@ -487,3 +487,35 @@ fn native_claude_code_settings_agents_hook_migration_and_permission_profile() {
     command(root, &["setup", "claude-permissions", "--install"], &env);
     assert_eq!(first, read(root, "profile-home/rblx-harness-roblox.json"));
 }
+
+#[test]
+fn setup_reports_a_stale_harness_binary_with_the_install_command() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = temp.path().join("rblx-harness");
+    fs::create_dir_all(checkout.join("src")).unwrap();
+    fs::create_dir_all(checkout.join("tools/bin")).unwrap();
+    fs::write(checkout.join("src/lib.rs"), "// source").unwrap();
+    fs::write(checkout.join("Cargo.toml"), "[package]").unwrap();
+    let installed = temp.path().join("harness");
+    fs::write(&installed, "binary").unwrap();
+    let old = filetime::FileTime::from_unix_time(1_000_000, 0);
+    let mid = filetime::FileTime::from_unix_time(2_000_000, 0);
+    let new = filetime::FileTime::from_unix_time(3_000_000, 0);
+    filetime::set_file_mtime(checkout.join("Cargo.toml"), old).unwrap();
+    filetime::set_file_mtime(&installed, mid).unwrap();
+    filetime::set_file_mtime(checkout.join("src/lib.rs"), new).unwrap();
+    let line = rblx_harness::setup::stale_binary(&checkout, &installed).expect("stale binary reported");
+    assert!(line.starts_with("harness-binary|STALE|"), "{line}");
+    assert!(line.contains("predates src/lib.rs"), "{line}");
+    assert!(line.contains(&format!(
+        "{}/tools/cargo-clean.sh install --path {} --locked",
+        checkout.display(),
+        checkout.display()
+    )));
+    // A downloaded toolchain binary is not checkout source.
+    filetime::set_file_mtime(checkout.join("src/lib.rs"), old).unwrap();
+    fs::write(checkout.join("tools/bin/lute"), "tool").unwrap();
+    filetime::set_file_mtime(checkout.join("tools/bin/lute"), new).unwrap();
+    assert_eq!(rblx_harness::setup::stale_binary(&checkout, &installed), None);
+    assert_eq!(rblx_harness::setup::stale_binary(&checkout, &temp.path().join("absent")), None);
+}

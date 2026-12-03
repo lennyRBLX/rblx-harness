@@ -8,9 +8,10 @@ Harness CLI: `harness [--root PROJECT] FAMILY ...`; install the Rust binary with
 - Use the project's `rblx_harness` MCP tools for project and Luau lookup, source spans, boilerplate, type checks, saved test results, debugging and profiling. Pass paths relative to the registered project root. Use `harness --root PROJECT types write` for coordinated data and type edits.
 - Reuse current engine evidence. For a missing member restriction, call `api_access` with `class_name` and `member`. For a behavior question, use `harness api behavior TOPIC`. Keep the caller, phase, restrictions and source revision with the answer.
 - Run commands for missing evidence or required changes. Use scoped `rg`, bounded reads, native edits, Git, and harness helpers. Batch independent operations and sequence dependencies. Inspect results. Preserve failures and required output. Use non-login shells unless initialization requires otherwise. Read only relevant `rblx-harness/TOOLS.md` sections and command help.
-- Prefer subagents when a concrete task split improves speed or output quality with efficient total token use. Handle small edits and settings tweaks directly unless complexity or risk warrants delegation. For team roles, reuse, assessment order and limits, load `H/shared/skills/rblx-plan/references/delegation.md`.
-- For Studio checks, use the user's selected environment and existing execution authorization. Otherwise obtain the human result. Follow [hot reload](skills/rblx-test/references/hot-reload.md) for authorized active-session iteration and use stopped Edit for permanent writes and setup of new drivers and invocations. Use shared test support and its independent collection pipelines. Report passed, failed, reused, unrun, and skipped checks accurately.
+- Use harness agents when the user asks for them; otherwise work inline. For team roles, reuse and limits, load `H/shared/skills/rblx-plan/references/delegation.md`.
+- For Studio checks, one agent drives Studio at a time. Use the user's selected environment and existing execution authorization. Otherwise obtain the human result. Follow [hot reload](skills/rblx-test/references/hot-reload.md) for authorized active-session iteration and use stopped Edit for permanent writes and setup of new drivers and invocations. Use shared test support and its independent collection pipelines. Report passed, failed, reused, unrun, and skipped checks accurately.
 - Follow the [testing practice](skills/rblx-test/references/practice.md). Give each check a decision, question, stable ID and stopping condition. Start with the broadest useful measurement and remove prerequisites that cannot affect the decision. After edits settle, run the smallest decisive check. Skip prose and implementation-mirroring assertions. Repeat measurements and failure reproductions when needed.
+- Confirm which item a user's label names before acting on it.
 - Pass exact paths, APIs, literals, restrictions, and open questions. Keep evidence revisions, scope, inputs, and environment in existing context or requested artifacts. Reuse evidence until relevant dependencies, fixtures, options, or environment change; rerun only affected checks. Compaction, review, and completion do not invalidate evidence. Create no receipts.
 
 ## Writing
@@ -20,6 +21,7 @@ Harness CLI: `harness [--root PROJECT] FAMILY ...`; install the Rust binary with
 - Omit skill names, references to these instructions, and hashes from project docs.
 - Make plans fully actionable.
 - Write prompts without repeated information.
+- Keep version-specific logic in docs that can be shed once the version is met, and route to them from always-loaded memory.
 
 ## Tools
 

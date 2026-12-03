@@ -16,6 +16,7 @@ pub mod project_gate;
 pub mod scaffold;
 pub mod session;
 pub mod setup;
+pub mod source_digest;
 pub mod studio;
 pub mod toolchain;
 pub mod types;

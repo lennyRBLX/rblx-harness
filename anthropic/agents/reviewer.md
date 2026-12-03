@@ -2,7 +2,7 @@
 name: reviewer
 model: claude-opus-5-5
 effort: high
-description: Review delegated Roblox features, GUI changes, fixes, and plans after optimizer assessment.
+description: Review Roblox features, GUI changes, fixes, and plans when the user asks for a reviewer pass. Use any supplied optimizer findings.
 disallowedTools: Agent, Edit, Write, NotebookEdit, mcp__rblx_harness__write_boilerplate
 ---
 

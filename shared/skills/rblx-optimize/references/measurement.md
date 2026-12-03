@@ -25,7 +25,7 @@ Use the project's `rblx_harness` MCP tools. Pass project-relative paths for save
 ## Resolve
 
 - Reduce work or frequency first, then batch engine calls or use a cheaper equivalent API. Tune Luau last. Use the [engine cost](engine-costs.md) and [Luau cost](luau-costs.md) references to choose a change.
-- Re-measure and count gains that exceed baseline variation. Recheck peak frames and retention. Stop when the workload meets its budget.
+- Re-measure and count gains that exceed [baseline variation](#benchmarks). Recheck peak frames and retention. Stop when the workload meets its budget.
 - Report before and after values with units, regular and absolute frame IDs, window and side. Label estimates.
 
 ## Cost comparisons
@@ -43,7 +43,7 @@ Use the project's `rblx_harness` MCP tools. Pass project-relative paths for save
 - Use target-workload measurements to resolve uncertain tradeoffs or quantify a gain. Treat timings from another device, scene, or execution mode as evidence for choosing what to test.
 - Warm each case and keep an observable result from the timed work. Match the scene, app focus, frame cap and compiler settings other than the setting under test. Record device, frame phase, optimization level, observed frame rate and workload alongside the runner's standard run metadata. Use the [deployment execution tier](luau-costs.md) for target claims. Keep Edit-mode results scoped to that environment and measure rendered work on a representative playtest client.
 - For setter-only tests, precompute poses and vary values across frames to exercise real changes. Also measure the full workload, including downstream rendering, physics or replication costs.
-- Repeat matched trials. For frame comparisons, interleave no-op, baseline and candidate windows with matched starting state, and vary case order when it could bias the result. Treat deltas within baseline variation as inconclusive. Recheck decision-critical results when runtime, hardware, scene or workload changes.
+- Repeat matched trials. For frame comparisons, interleave no-op, baseline and candidate windows with matched starting state, and vary case order when it could bias the result. Set every pass mark from a no-change control's own spread and treat deltas inside it as inconclusive; `test_compare` reports that spread. Treat a measure whose behavior shifts mid-run as telemetry. Confirm a result that varies between runs with several from-source runs. Recheck decision-critical results when runtime, hardware, scene or workload changes.
 
 ## Collect and report
 

@@ -37,7 +37,15 @@ enum Action {
         #[arg(long)]
         port: Option<i64>,
     },
-    Status,
+    /// Report watcher and Studio connection state; optionally write Edit digest-check Luau.
+    Status {
+        /// Write Luau that compares stopped-Edit script sources with the files on disk.
+        #[arg(long)]
+        digest_luau: Option<PathBuf>,
+        /// Project file name for --digest-luau; defaults to the only `*.project.json`.
+        #[arg(long, requires = "digest_luau")]
+        project: Option<String>,
+    },
     Stop,
     Map {
         name: String,
@@ -415,7 +423,77 @@ fn status() -> Value {
     if !running {
         v["supervisorPid"] = Value::Null
     }
+    let connected: Vec<Value> = v["projects"]
+        .as_object()
+        .map(|projects| {
+            projects
+                .values()
+                .filter(|p| running && p["state"] == "connected")
+                .map(|p| p["name"].clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    v["studioConnected"] = json!(!connected.is_empty());
+    v["connectedProjects"] = json!(connected);
     v
+}
+
+/// Luau for stopped Edit that digests each mapped script's Source and reports files whose
+/// Studio copy differs from disk or is missing.
+pub fn digest_luau(root: &Path, project: Option<&str>) -> Result<(String, usize)> {
+    let project = match project {
+        Some(name) => project_path(root, name)?,
+        None => {
+            let found: Vec<PathBuf> = fs::read_dir(root)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".project.json"))
+                })
+                .collect();
+            match found.as_slice() {
+                [one] => one.clone(),
+                _ => bail!("Select a project with --project; found {} project files", found.len()),
+            }
+        }
+    };
+    let scripts = crate::source_digest::project_scripts(&project)?;
+    let mut rows = Vec::new();
+    for mapped in &scripts {
+        let segments = mapped
+            .instance
+            .iter()
+            .map(|s| luau_literal(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let file = mapped.file.strip_prefix(root).unwrap_or(&mapped.file);
+        rows.push(format!(
+            "\t{{ Path = {{ {segments} }}, File = {}, Digest = {} }},",
+            luau_literal(&file.to_string_lossy()),
+            luau_literal(&crate::source_digest::digest(&fs::read(&mapped.file)?))
+        ));
+    }
+    let codec = include_str!("../shared/test_support/Codec.luau").trim_end();
+    Ok((
+        format!(
+            "local RunService = game:GetService(\"RunService\")\nassert(RunService:IsStudio() and not RunService:IsRunning(), \"Select stopped Edit\")\nlocal Codec = (function()\n{codec}\nend)()\nlocal Expected = {{\n{}\n}}\nlocal Report = {{ Status = \"match\", Checked = #Expected, Matched = 0, Mismatched = {{}}, Missing = {{}}, MismatchCount = 0, MissingCount = 0 }}\nfor _, Entry in Expected do\n\tlocal Target = game\n\tfor _, Segment in Entry.Path do\n\t\tTarget = Target and Target:FindFirstChild(Segment)\n\tend\n\tif not Target or not Target:IsA(\"LuaSourceContainer\") then\n\t\tReport.MissingCount += 1\n\t\tif #Report.Missing < 50 then\n\t\t\ttable.insert(Report.Missing, Entry.File)\n\t\tend\n\telse\n\t\tlocal Actual = Codec.digest(Target.Source)\n\t\tif Actual == Entry.Digest then\n\t\t\tReport.Matched += 1\n\t\telse\n\t\t\tReport.MismatchCount += 1\n\t\t\tif #Report.Mismatched < 50 then\n\t\t\t\ttable.insert(Report.Mismatched, {{ File = Entry.File, Instance = Target:GetFullName(), Disk = Entry.Digest, Studio = Actual }})\n\t\t\tend\n\t\tend\n\tend\nend\nif Report.MismatchCount > 0 or Report.MissingCount > 0 then\n\tReport.Status = \"mismatch\"\nend\nreturn Report\n",
+            rows.join("\n")
+        ),
+        scripts.len(),
+    ))
+}
+fn luau_literal(s: &str) -> String {
+    let mut out = String::from("\"");
+    for b in s.bytes() {
+        if b < 32 || b > 126 || b == b'"' || b == b'\\' {
+            out.push_str(&format!("\\{b:03}"));
+        } else {
+            out.push(b as char);
+        }
+    }
+    out.push('"');
+    out
 }
 fn launch(root: &Path) -> Result<u32> {
     if let Some(pid) = read_json(&state_dir().join("supervisor.json"))
@@ -819,7 +897,16 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     }
     let result = match parsed.action {
         Action::Ensure { project, port } => ensure(&root, project, port),
-        Action::Status => Ok(status()),
+        Action::Status {
+            digest_luau: Some(output),
+            project,
+        } => digest_luau(&root, project.as_deref()).and_then(|(code, count)| {
+            fs::write(&output, code)?;
+            let mut v = status();
+            v["digestLuau"] = json!({"path": output.display().to_string(), "scripts": count});
+            Ok(v)
+        }),
+        Action::Status { .. } => Ok(status()),
         Action::Stop => stop(),
         Action::Map { name, place_id } => map_place(&root, &name, place_id),
         Action::Supervisor => unreachable!(),

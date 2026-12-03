@@ -31,6 +31,12 @@ pub struct Metric {
     pub window_us: u64,
     pub spikes: Vec<(u64, u64)>,
 }
+/// One spec or subject source recorded with a run: escaped instance path and digest.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceDigest {
+    pub instance: String,
+    pub digest: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BufferResult {
     pub id: String,
@@ -40,6 +46,8 @@ pub struct BufferResult {
     pub skipped: u64,
     pub reason: String,
     pub metrics: Vec<Metric>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceDigest>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
@@ -131,6 +139,7 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
         skipped: integer(r[5], 0)?,
         reason: reason(r[6])?.into(),
         metrics: Vec::new(),
+        sources: Vec::new(),
     };
     if result.status == "pass" && (result.failed != 0 || result.passed == 0) {
         bail!("empty or failed pass")
@@ -213,6 +222,23 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
             if g.spikes.len() > 256 {
                 bail!("spike storage limit")
             }
+        } else if r[0] == "S" && r.len() == 3 {
+            let (instance, digest) = (r[1], r[2]);
+            if instance.is_empty()
+                || instance.len() > 400
+                || !instance.bytes().all(|b| (32..=126).contains(&b) && b != b'|')
+                || !crate::source_digest::valid_digest(digest)
+                || result.sources.iter().any(|s| s.instance == instance)
+            {
+                bail!("invalid source digest")
+            }
+            if result.sources.len() >= 128 {
+                bail!("source digest limit")
+            }
+            result.sources.push(SourceDigest {
+                instance: instance.into(),
+                digest: digest.into(),
+            });
         } else {
             bail!("unsupported payload row")
         }
@@ -453,11 +479,21 @@ pub(crate) fn compare_evidence(
     records: &[Record],
     baseline: &str,
     candidate: &str,
+    controls: &[String],
 ) -> Result<Value> {
     token(baseline)?;
     token(candidate)?;
     if baseline == candidate {
         bail!("comparison methods must differ")
+    }
+    if controls.len() > 8 {
+        bail!("at most 8 control methods")
+    }
+    for (i, c) in controls.iter().enumerate() {
+        token(c)?;
+        if c == baseline || c == candidate || controls[..i].contains(c) {
+            bail!("control methods must differ from each other, the baseline and the candidate")
+        }
     }
     let mut groups = Vec::new();
     let mut models = Vec::new();
@@ -487,6 +523,24 @@ pub(crate) fn compare_evidence(
                 bail!("comparison count/threshold mismatch")
             }
         }
+        let mut arms = Vec::new();
+        for control in controls {
+            let arm: BTreeMap<_, _> = v
+                .metrics
+                .iter()
+                .filter(|m| &m.method == control)
+                .map(|m| ((m.workload.as_str(), m.kind.as_str()), m))
+                .collect();
+            if !before.keys().eq(arm.keys()) {
+                bail!("control {control} requires the baseline's workload/kind groups")
+            }
+            for (k, b) in &before {
+                if (arm[k].count, arm[k].threshold_us) != (b.count, b.threshold_us) {
+                    bail!("control {control} count/threshold mismatch")
+                }
+            }
+            arms.push(arm);
+        }
         for ((workload, kind), b) in &before {
             let a = after[&(*workload, *kind)];
             let base = avg(b);
@@ -496,10 +550,22 @@ pub(crate) fn compare_evidence(
             let candidate_us = f(&avg(a));
             let max_delta_us = a.max_us as i64 - b.max_us as i64;
             let spike_delta = a.spike_count as i64 - b.spike_count as i64;
+            let (noise_us, within_noise) = if arms.is_empty() {
+                (None, None)
+            } else {
+                let averages: Vec<BigRational> = std::iter::once(base.clone())
+                    .chain(arms.iter().map(|arm| avg(arm[&(*workload, *kind)])))
+                    .collect();
+                let low = averages.iter().min().unwrap();
+                let high = averages.iter().max().unwrap();
+                let spread = high - low;
+                (Some(f(&spread)), Some(change.abs() <= spread))
+            };
             groups.push(serde_json::json!({
                 "workload": workload, "kind": kind, "count": b.count, "threshold_us": b.threshold_us,
                 "base_us": f(&base), "candidate_us": candidate_us, "delta_us": f(&change),
                 "delta_percent": delta_percent, "max_delta_us": max_delta_us, "spike_delta": spike_delta,
+                "noise_us": noise_us, "within_noise": within_noise,
             }));
         }
         let workloads: std::collections::BTreeSet<_> = before.keys().map(|(w, _)| *w).collect();
@@ -533,7 +599,12 @@ pub(crate) fn compare_evidence(
         bail!("missing comparison results")
     }
     let limits = "Timing arithmetic only; require equivalent results or accepted error, comparable data/environment/batching, production frequency/reuse, memory/GC, bytes, and actual consuming-path evidence before selecting a representation";
-    Ok(serde_json::json!({"groups": groups, "timing_models": models, "limits": limits}))
+    let noise = if controls.is_empty() {
+        serde_json::json!({"status": "unavailable", "requires": "a no-change control arm in the same run"})
+    } else {
+        serde_json::json!({"status": "measured", "controls": controls, "band": "max minus min of the baseline and control averages; a delta inside it is within noise"})
+    };
+    Ok(serde_json::json!({"groups": groups, "noise": noise, "timing_models": models, "limits": limits}))
 }
 
 pub fn historical(text: &str) -> Result<Vec<Value>> {

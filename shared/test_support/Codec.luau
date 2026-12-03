@@ -15,6 +15,38 @@ function Codec.reason(value)
 	return string.sub(string.gsub(tostring(value), "[^ -~]", " "):gsub("|", "/"), 1, 160)
 end
 
+-- FNV-1a 32 over the source with each CRLF read as LF; src/source_digest.rs computes the same.
+function Codec.digest(source)
+	assert(type(source) == "string", "source must be a string")
+	local text = (string.gsub(source, "\r\n", "\n"))
+	local hash = 2166136261
+	for start = 1, #text, 1024 do
+		for _, byte in { string.byte(text, start, math.min(start + 1023, #text)) } do
+			hash = bit32.bxor(hash, byte)
+			hash = (bit32.lshift(hash, 24) + hash * 403) % 4294967296
+		end
+	end
+	return string.format("fnv1a32:%08x:%d", hash, #text)
+end
+
+-- Escaped `/`-joined instance path from the service down.
+function Codec.instancePath(instance)
+	local segments = {}
+	local current = instance
+	while current and current ~= game do
+		local escaped = string.gsub(current.Name, ".", function(character)
+			local byte = string.byte(character)
+			if byte < 32 or byte > 126 or character == "%" or character == "/" or character == "|" then
+				return string.format("%%%02X", byte)
+			end
+			return nil
+		end)
+		table.insert(segments, 1, escaped)
+		current = current.Parent
+	end
+	return table.concat(segments, "/")
+end
+
 function Codec.encode(result)
 	local rows = { "HTB1", table.concat({ "R", token(result.id), result.status, integer(result.passed), integer(result.failed), integer(result.skipped), result.reason or "-" }, "\t") }
 	for _, metric in result.metrics do
@@ -24,6 +56,11 @@ function Codec.encode(result)
 		for _, spike in metric.spikes do
 			table.insert(rows, table.concat({ "P", metric.method, metric.workload, metric.kind, integer(spike[1]), integer(spike[2]) }, "\t"))
 		end
+	end
+	for _, source in result.sources or {} do
+		assert(#source.instance > 0 and #source.instance <= 400 and not string.find(source.instance, "[^ -{}~]"), "invalid source path")
+		assert(string.match(source.digest, "^fnv1a32:%x+:%d+$"), "invalid source digest")
+		table.insert(rows, table.concat({ "S", source.instance, source.digest }, "\t"))
 	end
 	local text = table.concat(rows, "\n") .. "\n"
 	assert(#text <= 65536, "payload limit")

@@ -17,6 +17,6 @@ Inspect GUI owners, stack, devices and behavior. Create a GUI module with `write
 | Unicode slicing | [luau.md](../rblx-writer/references/luau.md) |
 | Unresolved appearance/input | [visual-tests.md](references/visual-tests.md) |
 | Prior research scope | [coverage.md](references/coverage.md) |
-| Beneficial subagent task split | [handoffs](../rblx-plan/references/delegation.md) |
+| Requested harness agents | [handoffs](../rblx-plan/references/delegation.md) |
 
 Inspect simple text/spacing edits directly. Logs cannot prove visual acceptance.

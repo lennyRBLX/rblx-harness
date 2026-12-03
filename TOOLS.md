@@ -166,14 +166,16 @@ See the [shared tool rules](shared/CORE.md#tools).
 | Cmd | Effect |
 |---|---|
 | `harness studio reload <action> --side <side> --session <id> --output <file>` | Generate Luau for bootstrap, patch, undo, status, or poll |
+| `… patch --mode singleton --pairs <file> --expected <file> --revision <n> --audited` | Rebind a singleton's functions from find-and-replace pairs |
 
 - Select a running Studio `Server` or `Client`. Follow the [hot reload procedure](shared/skills/rblx-test/references/hot-reload.md).
+- Singleton mode takes `--pairs`, a JSON array of 1–64 `{"find", "replace"}` objects, applied in order to the live source the bridge holds. A pair that matches zero or several times refuses the patch before a candidate exists. The bridge rebinds changed functions onto the live table and keeps state fields; undo restores the previous functions and source. A target stays in the mode of its first patch.
 - Session IDs use 1–48 ASCII letters, digits, underscores or hyphens. The runtime folder is `__HarnessHotReload_<id>`.
-- The bridge updates a mutable, flat, string-keyed export table in place. Supported values are functions, strings, booleans, numbers excluding NaN, Vector2, Vector3, CFrame, Color3, EnumItem, UDim, UDim2 and NumberRange. Exports must have no metatable.
+- Flat mode (default) updates a mutable, flat, string-keyed export table in place. Supported values are functions, strings, booleans, numbers excluding NaN, Vector2, Vector3, CFrame, Color3, EnumItem, UDim, UDim2 and NumberRange. Exports must have no metatable.
 - Each bridge accepts one mutation request at a time. The 8-second request watchdog faults the bridge if work is still pending when it fires.
 - Each bridge retains up to 24 candidates, including failed evaluations.
 - Undo restores one patch per target and advances that target's revision.
-- Target operations take `--path-file <file>` or `--path <json>`. Patch adds `--source <file> --expected <file> --revision <n> --audited`. Both stored and editor source must match `--expected`. Undo adds `--revision <n>`.
+- Target operations take `--path-file <file>` or `--path <json>`. Flat patch adds `--source <file> --expected <file> --revision <n> --audited`. Both stored and editor source must match `--expected`. Undo adds `--revision <n>`.
 
 ## Bundled toolchain
 
@@ -186,6 +188,8 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 - Both setup modes install Lute 1.0.0, Argon 2.0.29 and Luau LSP 1.70.1 from their upstream GitHub releases. Setup verifies each archive's SHA-256.
 - Automatic download supports macOS arm64, Linux arm64/x86_64, and Windows x86_64.
+- Both setup modes print `harness-binary|STALE|…` with the install command when the `harness` on `PATH` is older than the checkout's `src/`, `shared/`, `tools/` or Cargo files.
+- Lute takes only relative and alias requires, cannot climb past the filesystem root, cannot read stdin and runs interpreted. Keep its scratch in an unmapped project folder and remove it afterwards.
 
 ## MicroProfiler
 
@@ -268,11 +272,13 @@ See the [shared tool rules](shared/CORE.md#tools).
 | Cmd | Effect |
 |---|---|
 | `harness argon ensure [--project <name> --port <port>]` | Register the root and start the user-level watcher |
-| `harness argon status` | Report MCP, PlaceId, server, connection, and port state |
+| `harness argon status` | Report MCP, PlaceId, server, connection, and port state, and `studioConnected` |
+| `… status --digest-luau <file> [--project <name>]` | Write stopped-Edit Luau that compares each mapped script's Source digest with disk |
 | `harness argon stop` | Close the watcher's servers |
 | `harness argon map <name> <place_id>` | Record a developer-confirmed mapping after verifying it against the open universe |
 
 - Setup also starts the watcher. Mapping requires Studio MCP and updates the managed places block in `AGENTS.md`. The watcher retries without restarting the agent.
+- The digest Luau returns `Status` (`match` or `mismatch`), counts, and up to 50 mismatched and 50 missing files. Run it through `execute_luau` in stopped Edit. It defaults to the only `*.project.json` at the root.
 - Serve only Edit-mode places with one matching map. MCP loss, place changes, and ambiguous or missing maps stop or block sync.
 - Argon owns both sync directions. Configure the existing Studio plugin on the port reported by the status command. Install the plugin separately.
 - Host is `localhost`. Ports start at 8000 and remain unique per canonical project path in `~/.argon/harness/ports.json`, outside temporary caches.
@@ -284,9 +290,12 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 | Cmd | Effect |
 |---|---|
-| `require(TestSupport.JestDriver).RunAsync(roots, { runId = "edit-1", testPathPattern = "Signal[.]spec$", testNamePattern = "Fire" })` | Run matching specs and print their HTB1 result |
+| `require(TestSupport.JestDriver).Start(roots, { runId = "edit-1", testPathPattern = "Signal[.]spec$", testNamePattern = "Fire" })` | Start matching specs in a spawned thread and return the run ID at once |
+| `… .RunAsync(roots, options)` | Run in the calling thread and return the result |
 
 - Mount `shared/test_support` as `TestSupport` and the bundled packages at `ReplicatedStorage.Packages`. Pass a nonempty array of project roots, each with a `jest.config` ModuleScript. The bundled package root already has one.
+- `Start` keeps the connector call short for a suite of any length. Collect the result with `harness studio output --wait`.
+- Each run records the source digests of every `*.spec` module under the roots, each spec's same-named sibling, and any `subjects` modules, at most 128. `test_decode` reports the run `stale` when one differs from disk.
 - Both patterns are optional Jest regular expressions. Use a unique `runId` for each invocation. Decode the saved log with `test_decode`, using script `JestDriver`, the emitted side, and that run ID. A filter that runs zero tests reports `unrun`. See [testing practice](shared/skills/rblx-test/references/practice.md) and the [buffer protocol](shared/skills/rblx-test/references/buffer.md).
 
 ## Test results and captures

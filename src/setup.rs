@@ -53,6 +53,62 @@ fn harness() -> PathBuf {
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
+/// Newest modification among the checkout files a `harness` build embeds or compiles.
+fn newest_source(checkout: &Path) -> Option<(std::time::SystemTime, PathBuf)> {
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut consider = |path: &Path| {
+        if let Ok(modified) = fs::metadata(path).and_then(|m| m.modified()) {
+            if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
+                newest = Some((modified, path.to_owned()));
+            }
+        }
+    };
+    consider(&checkout.join("Cargo.toml"));
+    consider(&checkout.join("Cargo.lock"));
+    for dir in ["src", "shared", "tools"] {
+        let bin = checkout.join("tools/bin");
+        for entry in WalkDir::new(checkout.join(dir))
+            .into_iter()
+            .filter_entry(|e| e.path() != bin)
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            consider(entry.path());
+        }
+    }
+    newest
+}
+
+/// A report line when the installed binary predates the checkout's sources, with the install
+/// command that refreshes it.
+pub fn stale_binary(checkout: &Path, installed: &Path) -> Option<String> {
+    let built = fs::metadata(installed).and_then(|m| m.modified()).ok()?;
+    let (changed, file) = newest_source(checkout)?;
+    (changed > built).then(|| {
+        format!(
+            "harness-binary|STALE|{} predates {}; run `{}/tools/cargo-clean.sh install --path {} --locked`",
+            installed.display(),
+            file.strip_prefix(checkout).unwrap_or(&file).display(),
+            checkout.display(),
+            checkout.display()
+        )
+    })
+}
+
+fn report_stale_binary(checkout: &Path) {
+    if std::env::var("RBLX_HARNESS_TESTING").as_deref() == Ok("1") {
+        return;
+    }
+    let name = format!("harness{}", std::env::consts::EXE_SUFFIX);
+    let installed = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(&name))
+            .find(|candidate| candidate.is_file())
+    });
+    if let Some(line) = installed.and_then(|bin| stale_binary(checkout, &bin)) {
+        println!("{line}");
+    }
+}
 fn text(p: &Path) -> String {
     fs::read_to_string(p).unwrap_or_default()
 }
@@ -1275,6 +1331,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         let root = harness();
         ensure_toolchain(&root)?;
         support(&root, true)?;
+        report_stale_binary(&root);
         println!(
             "setup-harness|READY|hosts=codex,claude|agents={}|skills={},rblx-new-game",
             AGENTS.join(","),
@@ -1296,6 +1353,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         bail!("{} must contain an object", path.display());
     }
     install(&project, &mut doc)?;
+    report_stale_binary(&harness());
     if fs::canonicalize(&path).ok() == fs::canonicalize(&default).ok() {
         put_json(&path, &doc)?;
     }

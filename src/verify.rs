@@ -6,6 +6,7 @@ const CASES: &[&str] = &[
     "repository surface is eight skills and five agents for Codex and Claude Code",
     "harness setup rebuilds ignored Codex and Claude Code support and all source skills",
     "project setup installs shared rules and preserves tool reference",
+    "setup reports a stale harness binary with the install command",
     "project setup preserves alternate module forms",
     "setup registers both MCP hosts and keeps server configuration",
     "setup preserves an unrelated MCP server with the reserved name",
@@ -37,8 +38,12 @@ const CASES: &[&str] = &[
     "style autofixes preserve const and source trivia",
     "Luau contracts: const, profile/parallel pairing, codecs and remote ownership",
     "test buffer, capture coverage, collection and cleanup boundaries",
+    "test decode reports stale sources and test compare marks control noise",
+    "Jest codec source digests round trip to the decoder",
     "Collisions package registry ownership and lifecycle",
     "hot reload and source persistence refuse stale state and preserve callers",
+    "hot reload singleton patch undo and refused pairs",
+    "Argon status digest Luau reports Edit source mismatch",
     "PlayerData scaffold departure cleanup and optional packages",
 ];
 
