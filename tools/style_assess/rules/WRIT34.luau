@@ -4,11 +4,12 @@ local name = "WRIT34"
 
 local function lint(ast, sourcepath)
 	local source = lib.read(ast, sourcepath)
-	local groups, header = lib.header(ast, lib.bindings(ast), source)
+	local groups, header, placement = lib.header(ast, lib.bindings(ast), source)
 	local out, previous = {}, {}
 	local highest = 0
 	for _, stat in ast.statements do
-		local group = groups[stat]
+		local placed = placement[stat]
+		local group = if placed then placed.group else groups[stat]
 		if not group then
 			continue
 		end
@@ -19,6 +20,11 @@ local function lint(ast, sourcepath)
 		if group < highest or group >= 5 and not header[stat] then
 			table.insert(out, lib.violation(name, loc, "header group is out of order",
 				"order constants, services, requires, type requires, cyclic dependencies, types, then m", sourcepath))
+		elseif placed and placed.dependent then
+			-- A declaration that reads an earlier header binding keeps its place
+			-- after that binding and leaves the longest-first run unchanged.
+			highest = math.max(highest, group)
+			continue
 		elseif previous[group] and width > previous[group] then
 			table.insert(out, lib.violation(name, loc, "longer declaration follows a shorter one",
 				"order lines longest first within this header group", sourcepath))

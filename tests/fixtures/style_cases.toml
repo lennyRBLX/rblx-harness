@@ -442,6 +442,56 @@ consume(LOW, HIGH_LIMIT)
 '''
 
 [[case]]
+id = "WRIT34"
+name = "dependent_length"
+pass = '''
+const HEADER = 4
+const MAX_PACKET = 900 - HEADER
+consume(HEADER, MAX_PACKET)
+'''
+fail = '''
+const LOW = 4
+const MAX_PACKET = 900
+consume(LOW, MAX_PACKET)
+'''
+
+[[case]]
+id = "WRIT34"
+name = "derived_alias"
+pass = '''
+const Enums = require(script.Enums)
+const causes = Enums.Cause
+const m = {}
+consume(causes)
+return m
+'''
+fail = '''
+const Players = game:GetService("Players")
+const Enums = require(script.Enums)
+const Player = Players.LocalPlayer
+const m = {}
+consume(Enums, Player)
+return m
+'''
+
+[[case]]
+id = "WRIT34"
+name = "type_dependent_constant"
+pass = '''
+const Data = require(script.Data)
+const DEFAULT_STATE: Data.State = {}
+consume(DEFAULT_STATE)
+reset(DEFAULT_STATE)
+'''
+fail = '''
+const Data = require(script.Data)
+type Result = Data.Result
+const DEFAULT_STATE: Data.State = {}
+consume(DEFAULT_STATE :: Result)
+reset(DEFAULT_STATE)
+'''
+
+[[case]]
 id = "WRIT35"
 name = "dynamic_require"
 pass = '''

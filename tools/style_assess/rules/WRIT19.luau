@@ -5,7 +5,7 @@ local name = "WRIT19"
 local function lint(ast, sourcepath)
 	local source = lib.read(ast, sourcepath)
 	local bindings = lib.bindings(ast)
-	local groups, header = lib.header(ast, bindings, source)
+	local groups, header, placement = lib.header(ast, bindings, source)
 	local firstGroup = 1
 	for _, stat in ast.statements do
 		local group = groups[stat]
@@ -20,7 +20,8 @@ local function lint(ast, sourcepath)
 	for decl, entry in bindings do
 		if entry.stat and entry.stat.tag == "local" and lib.constant(entry) then
 			local remedy
-			if not header[entry.stat] or decl.location.beginLine >= firstGroup then
+			local dependent = header[entry.stat] and placement[entry.stat].dependent
+			if not header[entry.stat] or decl.location.beginLine >= firstGroup and not dependent then
 				remedy = "move the constant to the top of the file"
 			elseif not lib.constantName(decl.name.text) then
 				remedy = "name the constant in LOUD_SNAKE_CASE"

@@ -590,26 +590,61 @@ local function headerGroup(stat, bindings)
 	return group
 end
 
+local function readsWithin(entry, location)
+	for _, list in { entry.reads, entry.typeReads } do
+		for _, node in list do
+			if syntax.span.subsumes(location, node.location) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- Returns each statement's own group, the header statements, and each header
+-- statement's placement: the group it sorts in and whether it reads an earlier
+-- header binding. A dependent statement sorts in the group of the latest
+-- binding it reads, or its own group when that is later.
 function lib.header(ast, bindings, source)
-	local groups, inHeader = {}, {}
+	local groups, inHeader, placement = {}, {}, {}
 	local open = true
 	local dividers = lib.dividers(ast, source)
 	local boundary = math.min(dividers.privates or math.huge, dividers.publics or math.huge,
 		dividers.events or math.huge)
+	local earlier = {}
 	for _, stat in ast.statements do
 		local group = headerGroup(stat, bindings)
 		groups[stat] = group
-		if not group or stat.location.beginLine >= boundary then
+		local latest
+		if open and stat.tag == "local" then
+			for i = #earlier, 1, -1 do
+				if readsWithin(earlier[i].entry, stat.location) then
+					latest = earlier[i]
+					break
+				end
+			end
+		end
+		local placed = group
+		if latest and latest.group ~= 7 then
+			placed = math.max(group or latest.group, latest.group)
+		end
+		if not placed or stat.location.beginLine >= boundary then
 			open = false
 		end
 		if open then
 			inHeader[stat] = true
+			placement[stat] = { group = placed, dependent = latest ~= nil and latest.group ~= 7 }
+			if stat.tag == "local" then
+				for _, pair in stat.variables do
+					table.insert(earlier, { entry = bindings[pair.node], group = placed })
+				end
+			end
 		end
-		if group == 7 then
+		if placed == 7 then
 			open = false
 		end
 	end
-	return groups, inHeader
+	return groups, inHeader, placement
 end
 
 function lib.optional(annotation)
