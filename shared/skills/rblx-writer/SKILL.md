@@ -7,7 +7,7 @@ description: Write or change Roblox Luau gameplay, services, controllers, and pl
 
 Follow project `AGENTS.md` and use the [shared rules](../../CORE.md) when it lacks Roblox guidance.
 
-Before writing a helper, search with `lsp_symbols` (kind `workspace`) by the names the job suggests, and read header and doc comments with `lsp_inspect` hover before reading source. Reuse a module that does the job; a duplicate is a review finding. Locate Luau declarations with `lsp_symbols` and follow them with `lsp_navigate`. Inspect owners and callers. Reuse same-side math, helpers, APIs and packages (WRIT20). Edit scripts with the Studio MCP's `multi_edit` in stopped Edit. Use `write_boilerplate` with `studio_id` for a new script or module, and `types write --studio-id` for coordinated data and public type edits. Follow the [source style](references/style.md).
+Before writing a helper, search with `lsp_symbols` (kind `workspace`) by the names the job suggests, and read header and doc comments with `lsp_inspect` hover before reading source. Reuse a module that does the job; a duplicate is a review finding. Locate Luau declarations with `lsp_symbols` and follow them with `lsp_navigate`. Inspect owners and callers. Reuse same-side math, helpers, APIs and packages (WRIT20). Edit scripts with the Studio MCP's `multi_edit` in stopped Edit, and follow the [rename rule](references/luau.md#renames). Use `write_boilerplate` with `studio_id` for a new script or module, and `types write --studio-id` for coordinated data and public type edits. Follow the [source style](references/style.md).
 
 | Change | Guidance |
 |---|---|

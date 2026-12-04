@@ -1,6 +1,7 @@
 """Fake StudioMCP for the guard tests: the studio_link fake's place, reads, commits, probes,
 package probes and transfers, the broker's `shared.__HarnessLsp` diff program, place identity,
-`return game.PlaceId`, an empty part census, console output and play toggles, all over one
+`return game.PlaceId`, replace_all remnant counts (a script's optional `editor` text is
+its draft), an empty part census, console output and play toggles, all over one
 state file outside the project."""
 import json, os, sys
 
@@ -10,7 +11,17 @@ exec(_link[:_link.index("\nfor line in sys.stdin:")])
 _lsp = open(os.path.join(HERE, "..", "lsp", "fake_studio.py")).read()
 exec(_lsp[_lsp.index("\ndef sync("):_lsp.index("\nfor line in sys.stdin:")])
 
-PROGRAMS = [("shared.__HarnessLsp", "sync", sync), ("shared.__HarnessRead", "read", read),
+def remnants(state, req):
+    found = matches(state, req["path"])
+    if len(found) != 1:
+        return reply({"missing": "ambiguous" if found else "missing"})
+    stored = found[0]["source"]
+    editor = found[0].get("editor", stored)
+    return reply({"counts": [{"stored": stored.count(n), "editor": editor.count(n)}
+                             for n in req["needles"]]})
+
+
+PROGRAMS = [("__HarnessRemnants", "remnants", remnants), ("shared.__HarnessLsp", "sync", sync), ("shared.__HarnessRead", "read", read),
             ("shared.__HarnessProbe", "probe", probe), ("shared.__HarnessPackages", "packages", packages)]
 
 

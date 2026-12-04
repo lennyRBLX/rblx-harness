@@ -15,6 +15,8 @@ Call these tools on the project's `rblx_harness` MCP server. Scripts are named b
 
 Read the lines a lookup returns with the Studio MCP's `script_read`. A closed place answers `place-not-connected`; open it in Studio and retry. Sibling scripts with the same name answer `ambiguous`; rename one.
 
+<a name="renames"></a>Rename identifiers with `lsp_edit` kind `rename`. Use `multi_edit` `replace_all` only for dot-free text: with a `.` in `old_string` it can leave matches in the editor draft while reporting success, and the edit hook blocks when any remain.
+
 ## Language behavior
 
 - `const` prevents rebinding, not mutation. Freeze nested config where required; clone/freeze are shallow. Handle cycles in deep traversal.

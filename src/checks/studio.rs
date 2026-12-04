@@ -1,13 +1,17 @@
 //! `harness check studio`: checks scripts in an open Studio place without files. The place's
 //! language server reports type errors and Luau lints (its broker syncs the touched scripts
 //! first), and the rule families run over a `SourceSet` read into memory. `--changed` reads a
-//! `PostToolUse` hook event for `mcp__Roblox_Studio__multi_edit` from stdin.
+//! `PostToolUse` hook event for `mcp__Roblox_Studio__multi_edit` from stdin, and blocks when a
+//! `replace_all` edit's `old_string` is still in the script's stored source or editor draft.
 use super::source_set::{check_source_set, SourceCheck};
 use crate::source::{Scope, SourceCache, SourceSet};
 use crate::studio_write::{escape_segment, StudioTarget};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::{ffi::OsString, io::Read, path::Path};
+
+const REMNANTS_LUAU: &str = include_str!("remnants.luau");
+const REMNANT_ROUTE: &str = "Rename identifiers with lsp_edit rename; use multi_edit replace_all only for dot-free text. Re-read the script and finish the edit.";
 
 const USAGE: &str = "usage: harness check studio (--changed | --studio-id <id> --path <instance path>...) [--place <name>] [--only <families>] [--mcp-cmd <cmd>]";
 
@@ -27,6 +31,8 @@ struct Request {
     place: Option<String>,
     families: Vec<String>,
     hook: bool,
+    /// Hook runs only: each `replace_all` edit's `old_string` that its `new_string` lacks.
+    remnants: Vec<String>,
 }
 
 fn parse(mut args: Vec<OsString>) -> Result<Request> {
@@ -73,6 +79,17 @@ fn parse(mut args: Vec<OsString>) -> Result<Request> {
             .as_str()
             .context("the hook event has no tool_input.studio_id")?;
         paths.push(dot_path(file));
+        let mut remnants: Vec<String> = Vec::new();
+        for edit in tool_input["edits"].as_array().into_iter().flatten() {
+            let (Some(old), new) = (edit["old_string"].as_str(), edit["new_string"].as_str())
+            else {
+                continue;
+            };
+            let replaced = edit["replace_all"] == true && !old.is_empty();
+            if replaced && !new.unwrap_or("").contains(old) && !remnants.iter().any(|r| r == old) {
+                remnants.push(old.to_string());
+            }
+        }
         let mcp_cmd = target.and_then(|t| t.mcp_cmd);
         return Ok(Request {
             target: StudioTarget {
@@ -83,6 +100,7 @@ fn parse(mut args: Vec<OsString>) -> Result<Request> {
             place,
             families,
             hook: true,
+            remnants,
         });
     }
     let target = target.ok_or_else(|| anyhow!("--studio-id is required\n{USAGE}"))?;
@@ -93,6 +111,7 @@ fn parse(mut args: Vec<OsString>) -> Result<Request> {
         place,
         families,
         hook: false,
+        remnants: Vec::new(),
     })
 }
 
@@ -165,6 +184,42 @@ fn check(root: &Path, request: &Request) -> Result<Value> {
         "rules": rules,
         "source": report.get("source").cloned().unwrap_or(json!({"read": "broker"})),
     }))
+}
+
+/// One line per `replace_all` needle still in the hook's script, counting its stored source and
+/// editor draft. Only counts leave Studio.
+fn remnants(request: &Request) -> Result<Vec<String>> {
+    let path = &request.paths[0];
+    let mut rpc = request.target.connect()?;
+    let code = crate::studio_link::luau_request(
+        REMNANTS_LUAU,
+        &json!({"path": path, "needles": request.remnants}),
+    );
+    let raw = rpc.call(
+        "execute_luau",
+        json!({"code": code, "datamodel_type": "Edit"}),
+        Some(&request.target.studio_id),
+    )?;
+    let reply = crate::studio_link::decode_reply(&raw)?;
+    if let Some(cause) = reply["missing"].as_str() {
+        bail!("{path} is {cause}");
+    }
+    let mut lines = Vec::new();
+    for (needle, row) in request
+        .remnants
+        .iter()
+        .zip(reply["counts"].as_array().into_iter().flatten())
+    {
+        let stored = row["stored"].as_u64().unwrap_or(0);
+        let editor = row["editor"].as_u64();
+        if stored > 0 || editor.unwrap_or(0) > 0 {
+            let editor = editor.map_or("an unreadable".to_string(), |n| n.to_string());
+            lines.push(format!(
+                "{path}: `{needle}` left {stored} in stored source, {editor} in editor draft"
+            ));
+        }
+    }
+    Ok(lines)
 }
 
 /// Rule findings for `paths` over `set`: `{present, status, rules}`. `modules` runs only on
@@ -274,24 +329,41 @@ pub fn run(root: &Path, args: &[OsString]) -> Result<i32> {
         return Ok(0);
     }
     let request = parse(args.to_vec())?;
+    // The remnant check runs first and alone, so a failed rule check cannot hide it.
+    let left = (request.hook && !request.remnants.is_empty()).then(|| remnants(&request));
     let result = check(root, &request);
     if request.hook {
-        let message = match &result {
-            Ok(report) if report["status"] == "clear" && report["lsp"]["total"] == 0 => {
-                return {
-                    println!("{{}}");
-                    Ok(0)
-                }
+        let mut parts = Vec::new();
+        let mut blocked = false;
+        match left {
+            Some(Ok(lines)) if !lines.is_empty() => {
+                blocked = true;
+                parts.push(format!(
+                    "multi_edit replace_all left matches behind:\n{}\n{REMNANT_ROUTE}",
+                    lines.join("\n")
+                ));
             }
-            Ok(report) => format!(
-                "harness check studio {} ({}):\n{}",
-                report["paths"][0].as_str().unwrap_or(""),
-                report["status"].as_str().unwrap_or(""),
-                summary(report)
-            ),
-            Err(error) => format!("harness check studio unavailable: {error:#}"),
-        };
-        let blocked = matches!(&result, Ok(r) if r["status"] == "blocked");
+            Some(Err(error)) => parts.push(format!("replace_all check unavailable: {error:#}")),
+            _ => {}
+        }
+        match &result {
+            Ok(report) if report["status"] == "clear" && report["lsp"]["total"] == 0 => {}
+            Ok(report) => {
+                blocked |= report["status"] == "blocked";
+                parts.push(format!(
+                    "harness check studio {} ({}):\n{}",
+                    report["paths"][0].as_str().unwrap_or(""),
+                    report["status"].as_str().unwrap_or(""),
+                    summary(report)
+                ));
+            }
+            Err(error) => parts.push(format!("harness check studio unavailable: {error:#}")),
+        }
+        if parts.is_empty() {
+            println!("{{}}");
+            return Ok(0);
+        }
+        let message = parts.join("\n\n");
         let mut out = json!({"hookSpecificOutput": {
             "hookEventName": "PostToolUse",
             "additionalContext": message,

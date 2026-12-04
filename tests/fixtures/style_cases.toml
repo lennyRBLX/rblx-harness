@@ -359,6 +359,61 @@ consume(Wrong)
 '''
 
 [[case]]
+id = "WRIT29"
+name = "required_signal_fire"
+pass = '''
+const Signal = require(script.Signal)
+const changed = Signal.new()
+changed:Fire(1)
+'''
+fail = '''
+const Workspace = game:GetService("Workspace")
+Workspace.Bindable:Fire()
+'''
+
+[[case]]
+id = "WRIT29"
+name = "required_signal_field"
+pass = '''
+const Signal = require(script.Signal)
+run(function(self)
+	self._changed = Signal.new()
+	self._changed:Fire()
+	self._changed = nil
+end)
+'''
+fail = '''
+run(function(self)
+	self._changed = Instance.new("BindableEvent")
+	self._changed:Fire()
+	self._changed = nil
+end)
+'''
+
+[[case]]
+id = "WRIT29"
+name = "required_module_field"
+pass = '''
+const Signal = require(script.Signal)
+const created = Signal.new()
+const broke = Signal.new()
+run(function(isCreated)
+	const event = if isCreated then created else broke
+	event:Fire()
+	Signal.Shared:Fire()
+end)
+'''
+fail = '''
+const Signal = require(script.Signal)
+const created = Signal.new()
+const broke = Instance.new("BindableEvent")
+run(function(isCreated)
+	const event = if isCreated then created else broke
+	event:Fire()
+end)
+'''
+
+[[case]]
 id = "WRIT34"
 name = "header_order"
 pass = '''

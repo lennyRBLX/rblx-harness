@@ -111,6 +111,22 @@ const COMMANDS: &[Case] = &[
         Accept::Codes(&[0]),
     ),
     (
+        "check studio --changed (multi_edit replace_all remnants)",
+        |_| {
+            let event = json!({"hook_event_name": "PostToolUse",
+                "tool_name": "mcp__Roblox_Studio__multi_edit",
+                "tool_input": {"file_path": "game.ReplicatedStorage.Modules.Sentinel",
+                               "studio_id": "fake", "datamodel_type": "Edit",
+                               "edits": [{"old_string": "Sentinel.value", "new_string": "x",
+                                          "replace_all": true}]}});
+            Invocation::Cli(
+                vec!["check".into(), "studio".into(), "--changed".into()],
+                Some(event.to_string()),
+            )
+        },
+        Accept::Codes(&[0]),
+    ),
+    (
         "studio census",
         |_| cli(&["studio", "census", "--studio-id", "fake"]),
         Accept::Codes(&[0]),
@@ -1231,4 +1247,50 @@ fn studio_writes_refuse_local_and_unsaved_places() {
     rpc.set_target("other");
     let error = rpc.apply_batch(&[shop_edit()]).unwrap_err().to_string();
     assert!(error.starts_with("unknown-studio"), "{error}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guard 5: multi_edit replace_all remnants
+
+fn replace_all_event(old: &str, new: &str) -> String {
+    json!({"hook_event_name": "PostToolUse",
+        "tool_name": "mcp__Roblox_Studio__multi_edit",
+        "tool_input": {"file_path": "game.ReplicatedStorage.Shop", "studio_id": "fake",
+                       "datamodel_type": "Edit",
+                       "edits": [{"old_string": old, "new_string": new, "replace_all": true}]}})
+    .to_string()
+}
+
+#[test]
+fn multi_edit_hook_blocks_replace_all_remnants() {
+    let place = Place::new(json!({"id": "fake", "name": "Game", "mode": "Edit",
+        "placeId": 4242, "persistedToCloud": true}));
+    // Studio's replace_all renamed the stored source but left the editor draft untouched.
+    let mut state = place.state();
+    state["scripts"][0]["source"] = json!("return {Schema.num, Schema.num, barToken}\n");
+    state["scripts"][0]["editor"] = json!("return {Schema.number, Schema.number, barToken}\n");
+    fs::write(&place.state, state.to_string()).unwrap();
+
+    let out = place.harness(
+        &["check", "studio", "--changed"],
+        Some(&replace_all_event("Schema.number", "Schema.num")),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let hook: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(hook["decision"], "block", "{hook}");
+    let reason = hook["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(
+            "ReplicatedStorage/Shop: `Schema.number` left 0 in stored source, 2 in editor draft"
+        ),
+        "{reason}"
+    );
+
+    // A dot-free rename that replaced every match passes this check.
+    let out = place.harness(
+        &["check", "studio", "--changed"],
+        Some(&replace_all_event("fooToken", "barToken")),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(!text(&out).contains("replace_all left"), "{}", text(&out));
 }

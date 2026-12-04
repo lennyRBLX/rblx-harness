@@ -153,7 +153,7 @@ fn home() -> &'static Path {
         fs::create_dir_all(&cache).unwrap();
         fs::write(
             cache.join("api_globals.luau"),
-            r#"return { services = { "Players", "Workspace" } }"#,
+            r#"return { services = { "Players", "Workspace" }, throws = { ["BindableEvent:Fire"] = true } }"#,
         )
         .unwrap();
         std::env::set_var("HOME", dir.path());
