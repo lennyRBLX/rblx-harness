@@ -186,7 +186,7 @@ See the [shared tool rules](shared/CORE.md#tools).
 | Cmd | Effect |
 |---|---|
 | `harness check studio --studio-id <id> --only performance --path <instance path>` | Check Studio scripts for performance findings |
-| `performance_audit` (MCP) | Check up to 32 harness `packages/` source files |
+| `performance_audit` (MCP) | Check up to 32 Studio scripts by instance path |
 
 - OPT24 requires destroying each MicroProfiler client on every exit. OPT25 rejects `CaptureAsync` in per-frame and non-yielding bodies. OPT26 advises turning the profiler off after capture.
 - OPT27 flags logging, string formatting and JSON encoding in per-frame callbacks.

@@ -44,4 +44,4 @@
 
 - Run affected specs through the [shared Jest driver](../../../../TOOLS.md#jest-driver) in stopped Edit, filtered with `testPathPattern` or `testNamePattern`. Run the full suite for broad changes or on request.
 - Judge acceptance from source on a fresh run. `test_decode` reports a run `stale` when its recorded spec or subject digests differ from the scripts in the Studio named by `studio_id`.
-- Decode results with `test_decode`, then report them as [CORE.md](../../../CORE.md) directs.
+- Decode results with `test_decode`, then report them as the [shared rules](../../../CORE.md#reporting) direct.

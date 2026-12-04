@@ -17,7 +17,9 @@ Before writing a helper, search with `lsp_symbols` (kind `workspace`) by the nam
 | Luau lookup, templates and type diagnostics | [Project tools](references/luau.md#project-tools) |
 | Types, collections, text | [Language behavior](references/luau.md#language-behavior) |
 | Codecs, remotes, HTTP | [Network](references/network.md) |
+| Module layout, startup, players, cleanup, replicated values | [Module patterns](references/runtime.md#module-patterns) |
 | Lifecycle, tasks, Signals, PlayerData, Actors, profiling, assets | [Runtime](references/runtime.md) |
+| Logs and diagnostics | [Logging](references/logging.md) |
 | GUI behavior | [GUI](../rblx-gui/SKILL.md) |
 | Test selection or source | [Testing](../rblx-test/SKILL.md) |
 | Subagent assignments | [Delegation](../rblx-plan/references/delegation.md) |

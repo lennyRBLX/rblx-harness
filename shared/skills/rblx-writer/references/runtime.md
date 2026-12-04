@@ -1,8 +1,25 @@
 # Runtime contracts
 
+## Module patterns
+
+Follow the [module architecture](../../../CORE.md#modules) first.
+
+- Name public APIs in PascalCase and internal colon methods in lowerCamelCase. Keep data helpers, cleanup callbacks and callback adapters local. Name Troves `_t`, or the first letter of the clearest name when `_t` is taken.
+- Start children with `task.spawn(Child.Start, Child)`.
+- `:Start()` takes only `self`, wires startup and enumerates existing state. It returns nothing unless a caller needs it. Declare cyclic dependencies as `nil` locals beside the other dependencies and assign them in `:Start()`. Loop with `while shared.Running do`.
+- Use internal `playerAdded` and `characterAdded` methods and local `cleanupPlayer` and `cleanupCharacter` helpers. Enumerate existing players with `task.spawn(self.playerAdded, self, player)` before connecting `Players.PlayerAdded`. Keep `playerAdded` independent of profile readiness; use `PlayerData.Ready` only for work that needs a loaded profile.
+- Use `DEFAULT_STATE` for player and NPC state and `DEFAULT_CHARACTER_STATE` for state reset on respawn. Use `m.State` for one player and `m.__players` with `GetState` for several.
+- Gate data access with `PlayerData:Valid(player)`. Check PlayerData and getter results by truthiness.
+- Release owned connections, tasks and instances when their gameplay lifetime ends. Skip module teardown, shutdown cleanup, `BindToClose` and cleanup of permanent `Start()` connections. Create collections and subscriptions when first needed. Pass context as the third argument of `EntityCleanup:Add`.
+- Call connection handlers directly unless order, batching or concurrency needs scheduling. Yielding alone does not justify `task.defer`.
+- Use `Event` for remotes, `Global` for shared ValueObjects and `Exclusive` for player-private ValueObjects, kept out of `PlayerGui`. Name the method behind `Exclusive:Set()` `updatePlayerReplicatedInfo` and call it through `self`. Leave Player-owned replicated Instances to the Player lifecycle; skip departure-removal flags.
+- Before mutating on a remote, validate its types, sizes, finite ranges and ownership. Keep sends and receives free of varargs and new rate limits.
+
+## Contracts
+
 Use [engine evidence](engine.md) for streaming, signals, replication, persistence, module caches and API thread safety.
 
-- Follow the [module startup rules](../../../CORE.md#modules) for players. Connect other lifecycle and tag signals before enumeration. Handle removal during setup and subscribe readiness waiters without missing prior completion or immediate delivery.
+- Follow the [module patterns](#module-patterns) for players. Connect other lifecycle and tag signals before enumeration. Handle removal during setup and subscribe readiness waiters without missing prior completion or immediate delivery.
 - Make repeatable attachment setup idempotent. For services and controllers started once by their startup owner, rely on that lifecycle contract. Add startup guards only when repeated startup is supported or can occur.
 - Register owned cleanup helpers with `EntityCleanup:Add`. Leave automatic lifecycle dispatch to the `Server` and `Client` entry scripts; do not call `EntityCleanup:Remove` or duplicate dispatch in services, controllers, or their children. Never wrap an `EntityCleanup` API call in `pcall` or `xpcall`, including through closures or method references.
 - Define owner operations at module scope, including operations called only during startup. Keep short signal adapters inline in `Start()` and call owner methods through the captured `self`.
@@ -19,6 +36,6 @@ Use [engine evidence](engine.md) for streaming, signals, replication, persistenc
 - Keep persistence transforms repeatable; coordinate leave/shutdown saves. Bound retries with backoff/jitter, cancellation and deadlines; resolve ambiguous success before retrying non-idempotent work. MemoryStore is temporary; messaging is notification. Query current quotas.
 - Check EditableImage/EditableMesh permissions and budgets; handle creation failure and release resources. Reuse buffers; batch drawing when measured useful. At startup, preload only assets needed for loading or spawn and check status. Use private seeded Random streams for determinism.
 
-For a static audit of parallel calls or profile scopes, run `harness check studio --only performance` on the changed scripts. OPT15 and OPT20 check direct calls and structural flow. Review aliases, helper effects, throws, cancellation, Actor ancestry, thread safety and correlated branch conditions separately. Use the [measurement guide](../../rblx-optimize/references/measurement.md) to investigate runtime cost.
+For a static audit of parallel calls or profile scopes, run `performance_audit` on the changed scripts. OPT15 and OPT20 check direct calls and structural flow. Review aliases, helper effects, throws, cancellation, Actor ancestry, thread safety and correlated branch conditions separately. Use the [measurement guide](../../rblx-optimize/references/measurement.md) to investigate runtime cost.
 
 Sources: [parallel](https://create.roblox.com/docs/scripting/multithreading), [profiles](https://create.roblox.com/docs/studio/microprofiler/tag-code), [lifecycle](https://create.roblox.com/docs/players).
