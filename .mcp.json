@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "rblx_harness": {
+      "type": "stdio",
+      "command": "/Users/jweaver/Desktop/Work/lua/rblx-harness/.agents/bin/harness",
+      "args": [
+        "--root",
+        "/Users/jweaver/Desktop/Work/lua/rblx-harness",
+        "mcp"
+      ]
+    }
+  }
+}
