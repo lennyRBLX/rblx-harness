@@ -1,0 +1,396 @@
+//! `packages record`, `packages status` and the package states of Studio-layout `check project`
+//! against a fake StudioMCP whose place, including `PackageLink` children, lives in a state file.
+use rblx_harness::project_gate::{validate_report, StudioOptions};
+use rblx_harness::source_digest::digest;
+use rblx_harness::studio_link::content_digest;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/studio_organize"
+);
+const ROOTS: [&str; 8] = [
+    "ReplicatedStorage/Packages",
+    "ReplicatedStorage/Modules",
+    "ReplicatedStorage/Types",
+    "ServerScriptService/Services",
+    "ServerScriptService/Modules",
+    "StarterPlayer/StarterPlayerScripts/Controllers",
+    "ServerScriptService/Server",
+    "StarterPlayer/StarterPlayerScripts/Client",
+];
+
+struct Game {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    state: PathBuf,
+}
+
+impl Game {
+    fn new(place_id: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game");
+        fs::create_dir_all(&root).unwrap();
+        for name in ["manifest.json", "AGENTS.md"] {
+            fs::copy(Path::new(FIXTURE).join(name), root.join(name)).unwrap();
+        }
+        let state = dir.path().join("studio.json");
+        let value =
+            json!({"place_id": place_id, "scripts": [], "instances": [], "strict_parents": true});
+        fs::write(&state, value.to_string()).unwrap();
+        let game = Self {
+            _dir: dir,
+            root,
+            state,
+        };
+        let out = game.run(&["studio", "organize", "--place", "Lobby"]);
+        assert!(out.status.success(), "{}", text(&out));
+        game
+    }
+
+    fn mcp_cmd(&self) -> String {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/studio_link/fake_studio.py");
+        format!(
+            "/usr/bin/python3 '{}' '{}'",
+            script.display(),
+            self.state.display()
+        )
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let cmd = self.mcp_cmd();
+        let mut argv: Vec<&str> = args.to_vec();
+        argv.extend(["--mcp-cmd", &cmd]);
+        Command::new(env!("CARGO_BIN_EXE_harness"))
+            .arg("--root")
+            .arg(&self.root)
+            .args(&argv)
+            .env("RBLX_HARNESS_TESTING", "1")
+            .output()
+            .unwrap()
+    }
+
+    fn state(&self) -> Value {
+        serde_json::from_str(&fs::read_to_string(&self.state).unwrap()).unwrap()
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut Value)) {
+        let mut state = self.state();
+        change(&mut state);
+        fs::write(&self.state, state.to_string()).unwrap();
+    }
+
+    /// Gives each root a PackageLink: ids 101..108, all at `version`.
+    fn link_all(&self, version: u64) {
+        self.edit(|state| {
+            let instances = state["instances"].as_array_mut().unwrap();
+            for (i, root) in ROOTS.iter().enumerate() {
+                instances.push(json!({"path": format!("{root}/PackageLink"), "class": "PackageLink",
+                    "package_id": format!("rbxassetid://{}", 101 + i), "version": version, "attributes": {}}));
+            }
+        });
+    }
+
+    fn set_link(&self, root: &str, key: &str, value: Value) {
+        self.edit(|state| {
+            for node in state["instances"].as_array_mut().unwrap() {
+                if node["path"] == format!("{root}/PackageLink") {
+                    node[key] = value.clone();
+                }
+            }
+        });
+    }
+
+    fn manifest(&self) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.root.join("manifest.json")).unwrap()).unwrap()
+    }
+
+    fn calls(&self, prefix: &str) -> usize {
+        self.state()["calls"].as_array().map_or(0, |c| {
+            c.iter()
+                .filter(|c| c.as_str().unwrap().starts_with(prefix))
+                .count()
+        })
+    }
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn expected_digest(state: &Value, root: &str) -> String {
+    let pairs: Vec<(String, String)> = state["scripts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            let p = s["path"].as_str().unwrap();
+            p == root || p.starts_with(&format!("{root}/"))
+        })
+        .map(|s| {
+            (
+                s["path"].as_str().unwrap().to_string(),
+                digest(s["source"].as_str().unwrap().as_bytes()),
+            )
+        })
+        .collect();
+    content_digest(&pairs)
+}
+
+#[test]
+fn packages_record_writes_ids_versions_and_digests_into_the_manifest() {
+    let game = Game::new(1001);
+    let before = game.manifest();
+
+    // No PackageLink yet: every root prints the conversion step and nothing is written.
+    let out = game.run(&["packages", "record", "--place", "Lobby"]);
+    let log = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{log}");
+    assert_eq!(log.matches("|MISSING|").count(), 8, "{log}");
+    assert!(log.contains("packages-step|Lobby|ReplicatedStorage.Packages|In Studio, right-click ReplicatedStorage.Packages → Convert to Package"), "{log}");
+    assert_eq!(game.manifest(), before, "nothing recorded");
+
+    game.link_all(3);
+    let probes = game.calls("packages:");
+    let out = game.run(&["packages", "record", "--place", "Lobby"]);
+    let log = text(&out);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(game.calls("packages:"), probes + 1, "one probe per place");
+    assert!(
+        log.contains("packages-record|Lobby|DONE|recorded=8|failed=0"),
+        "{log}"
+    );
+    let manifest = game.manifest();
+    let state = game.state();
+    for (i, root) in ROOTS.iter().enumerate() {
+        let entry = &manifest["packages"][root.replace('/', ".")];
+        assert_eq!(
+            entry,
+            &json!({"id": 101 + i, "version": 3, "digest": expected_digest(&state, root)}),
+            "{root}"
+        );
+    }
+    let services = &manifest["packages"]["ServerScriptService.Services"]["digest"];
+    assert_ne!(services, &json!(digest(b"")), "Services holds scripts");
+    for key in [
+        "assets",
+        "controllers",
+        "gameplay",
+        "harness",
+        "places",
+        "schema",
+        "services",
+    ] {
+        assert_eq!(manifest[key], before[key], "{key} preserved");
+    }
+    assert_eq!(manifest["schema"], 1);
+    assert!(!log.contains("source"), "no script text in output");
+
+    let again = game.run(&["packages", "record", "--place", "Lobby"]);
+    assert!(
+        text(&again).contains("recorded=0|failed=0"),
+        "{}",
+        text(&again)
+    );
+
+    // A new published version is recorded; an unpublished edit is refused.
+    game.set_link("ServerScriptService/Server", "version", json!(4));
+    game.edit(|state| {
+        for s in state["scripts"].as_array_mut().unwrap() {
+            if s["path"] == "ServerScriptService/Services/Combat" {
+                s["source"] = json!("return {}\n");
+            }
+        }
+    });
+    let out = game.run(&["packages", "record", "--place", "Lobby"]);
+    let log = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{log}");
+    assert!(
+        log.contains("ServerScriptService.Server|RECORDED|id=107|version=4"),
+        "{log}"
+    );
+    assert!(
+        log.contains("ServerScriptService.Services|REFUSED|changed:"),
+        "{log}"
+    );
+    let manifest = game.manifest();
+    assert_eq!(
+        manifest["packages"]["ServerScriptService.Server"]["version"],
+        4
+    );
+    assert_eq!(
+        manifest["packages"]["ServerScriptService.Services"]["digest"],
+        *services
+    );
+
+    // A different PackageId needs --replace-id.
+    game.set_link(
+        "ReplicatedStorage/Types",
+        "package_id",
+        json!("rbxassetid://999"),
+    );
+    let log = text(&game.run(&["packages", "record", "--place", "Lobby"]));
+    assert!(
+        log.contains("ReplicatedStorage.Types|REFUSED|foreign:"),
+        "{log}"
+    );
+    let log = text(&game.run(&["packages", "record", "--place", "Lobby", "--replace-id"]));
+    assert!(
+        log.contains("ReplicatedStorage.Types|RECORDED|id=999"),
+        "{log}"
+    );
+
+    let out = game.run(&["packages", "record", "--place", "Match"]);
+    assert!(
+        text(&out).contains("packages-record|Match|REFUSED|no-studio"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[test]
+fn packages_status_reports_each_state_and_check_project_flags_missing_and_behind() {
+    let game = Game::new(1001);
+    game.link_all(3);
+    let out = game.run(&["packages", "record", "--place", "Lobby"]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    let out = game.run(&["packages", "status"]);
+    let log = text(&out);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(log.matches("|current|").count(), 8, "{log}");
+    assert!(
+        log.contains("packages-status|Match|NOT-CHECKED|place 1002 is not open in Studio"),
+        "{log}"
+    );
+
+    // missing, behind, changed, foreign, place code and ahead, one root each.
+    game.edit(|state| {
+        let instances = state["instances"].as_array_mut().unwrap();
+        instances.retain(|i| i["path"] != "ReplicatedStorage/Modules/PackageLink");
+        instances.push(
+            json!({"path": "ReplicatedStorage/Packages/Lobby", "class": "Folder",
+            "attributes": {"HarnessPlace": "Lobby"}}),
+        );
+        state["scripts"].as_array_mut().unwrap().push(json!({
+            "path": "StarterPlayer/StarterPlayerScripts/Controllers/Movement",
+            "class": "ModuleScript", "source": "return {}\n"}));
+        for s in state["scripts"].as_array_mut().unwrap() {
+            if s["path"] == "ServerScriptService/Services/Combat" {
+                s["source"] = json!("return { edited = true }\n");
+            }
+        }
+    });
+    game.set_link("ReplicatedStorage/Types", "version", json!(2));
+    game.set_link(
+        "ServerScriptService/Modules",
+        "package_id",
+        json!("rbxassetid://999"),
+    );
+    game.set_link(
+        "StarterPlayer/StarterPlayerScripts/Client",
+        "version",
+        json!(5),
+    );
+
+    let out = game.run(&["packages", "status", "--place", "Lobby"]);
+    let log = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{log}");
+    for line in [
+        "packages-status|Lobby|ReplicatedStorage.Modules|missing|id=-|version=-|no PackageLink at the root",
+        "packages-status|Lobby|ReplicatedStorage.Types|behind|id=103|version=2|",
+        "packages-status|Lobby|ServerScriptService.Services|changed|id=104|version=3|",
+        "packages-status|Lobby|ServerScriptService.Modules|foreign|id=999|version=3|PackageId 999, but manifest.json records 105",
+        "packages-status|Lobby|ReplicatedStorage.Packages|place-code-in-package|id=101|version=3|place-specific code under the root: ReplicatedStorage/Packages/Lobby",
+        "packages-status|Lobby|StarterPlayer.StarterPlayerScripts.Controllers|changed,place-code-in-package|id=106|",
+        "packages-status|Lobby|StarterPlayer.StarterPlayerScripts.Client|ahead|id=108|version=5|",
+        "packages-status|Lobby|ServerScriptService.Server|current|id=107|version=3|",
+    ] {
+        assert!(log.contains(line), "{line}\n{log}");
+    }
+    assert!(log.contains("packages-step|Lobby|ReplicatedStorage.Modules|In Studio, delete the unlinked ReplicatedStorage.Modules, then insert package 102 from the Toolbox"), "{log}");
+    assert!(log.contains("packages-step|Lobby|ReplicatedStorage.Types|Reopen Lobby in Studio so AutoUpdate applies"), "{log}");
+    assert!(log.contains("packages-step|Lobby|ServerScriptService.Services|When checks pass, right-click ServerScriptService.Services → Publish to Package"), "{log}");
+    assert!(!log.contains("NOT-CHECKED"), "--place selects one place");
+
+    let mut manifest = game.manifest();
+    manifest["layout"] = json!("studio");
+    fs::write(game.root.join("manifest.json"), manifest.to_string()).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let options = StudioOptions {
+        studio_id: None,
+        mcp_cmd: Some(game.mcp_cmd()),
+        home: Some(home.path().to_path_buf()),
+    };
+    let (errors, notes) = validate_report(&game.root, &options);
+    let packages: Vec<&String> = errors
+        .iter()
+        .filter(|e| e.starts_with("packages Lobby:"))
+        .collect();
+    let flagged = |root: &str, state: &str| {
+        packages
+            .iter()
+            .any(|e| e.starts_with(&format!("packages Lobby: {root} is {state}")))
+    };
+    assert!(
+        flagged("ReplicatedStorage.Modules", "missing"),
+        "{packages:?}"
+    );
+    assert!(flagged("ReplicatedStorage.Types", "behind"), "{packages:?}");
+    assert!(
+        flagged("ServerScriptService.Modules", "foreign"),
+        "{packages:?}"
+    );
+    assert!(
+        flagged("ReplicatedStorage.Packages", "place-code-in-package"),
+        "{packages:?}"
+    );
+    assert_eq!(packages.len(), 5, "{packages:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("packages Lobby: ServerScriptService.Services is changed")),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.starts_with("studio:Match|SKIPPED")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn check_project_without_recorded_packages_only_notes_the_conversion() {
+    let game = Game::new(1001);
+    let mut manifest = game.manifest();
+    manifest["layout"] = json!("studio");
+    fs::write(game.root.join("manifest.json"), manifest.to_string()).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let options = StudioOptions {
+        studio_id: None,
+        mcp_cmd: Some(game.mcp_cmd()),
+        home: Some(home.path().to_path_buf()),
+    };
+    let probes = game.calls("packages:");
+    let (errors, notes) = validate_report(&game.root, &options);
+    assert!(
+        !errors.iter().any(|e| e.starts_with("packages")),
+        "{errors:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("packages:Lobby|NONE-RECORDED")),
+        "{notes:?}"
+    );
+    assert_eq!(game.calls("packages:"), probes, "no probe without records");
+}

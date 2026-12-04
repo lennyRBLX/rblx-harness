@@ -1,5 +1,5 @@
 mod boilerplate;
-pub(crate) use boilerplate::{write_boilerplate, BoilerplateKind};
+pub(crate) use boilerplate::{write_boilerplate_studio, BoilerplateKind};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -10,16 +10,16 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use walkdir::WalkDir;
 
 const SCAFFOLD: &str = "scaffold";
 const BOILER: &str = "boiler";
 const MODULE_HELP: &str = r#"Usage:
-  harness [--root PROJECT] scaffold module --test <Mode>.<Name> --place <Place> [--side server|client]
-  harness [--root PROJECT] scaffold module --expand <Name> [--place <Place>]
+  harness [--root PROJECT] scaffold module --test <Mode>.<Name> --place <Place> --studio-id <id> [--side server|client]
 
---test creates a disabled test driver for a mapped side. Modes are Fix, Diagnose, Measure and LIVE.
---expand moves an existing flat service or controller into its folder as init.luau."#;
+--test creates a disabled test driver in that Studio under ServerScriptService.Tests or
+StarterPlayer.StarterPlayerScripts.Tests in one batch commit, and pushes TestSupport beside it
+when absent. Modes are Fix, Diagnose, Measure and LIVE. The Studio's PlaceId must match the
+AGENTS.md `## places` entry for --place."#;
 const SERVER_ENTRY: &str = r#"const ServerScriptService = game:GetService("ServerScriptService")
 const ReplicatedStorage = game:GetService("ReplicatedStorage")
 const Players = game:GetService("Players")
@@ -146,6 +146,19 @@ fn frame(src: &str, name: &str) -> String {
     (BOILER,"TEST_FRAME")=>TEST_FRAME.into(),
     _=>unreachable!()
 }
+}
+/// A scaffold template compiled into the binary: `SERVER_ENTRY`, `CLIENT_ENTRY`,
+/// `SERVICE_FRAME` or `CONTROLLER_FRAME`.
+pub fn template(name: &str) -> String {
+    frame(SCAFFOLD, name)
+}
+/// The interview's place list, validated.
+pub(crate) fn parse_places(text: &str) -> Result<Vec<String>> {
+    places(text)
+}
+/// `shared: Name; Place: Name` scopes and names, validated against `places`.
+pub(crate) fn parse_components(text: &str, places: &[String]) -> Result<Vec<(String, String)>> {
+    components(text, places)
 }
 fn safe(s: &str) -> bool {
     let mut b = s.bytes();
@@ -294,7 +307,7 @@ fn assets(s: &str) -> Result<Vec<String>> {
         .collect::<Vec<_>>()
         .join(" ");
     if ["all", "accept all", "yes all", "yes to all"].contains(&normalized.as_str()) {
-        return Ok(["packages", "services", "controllers", "plugins"]
+        return Ok(["packages", "services", "controllers"]
             .iter()
             .map(|s| s.to_string())
             .collect());
@@ -308,7 +321,6 @@ fn assets(s: &str) -> Result<Vec<String>> {
             "package" | "packages" => "packages",
             "service" | "services" => "services",
             "controller" | "controllers" => "controllers",
-            "plugin" | "plugins" => "plugins",
             "support" | "and" => continue,
             _ => bail!("unknown asset choice: {}", t),
         };
@@ -325,144 +337,58 @@ fn yes(s: &str) -> Result<bool> {
         _ => bail!("harness answer must be Yes or No"),
     }
 }
-fn module_dest(root: &Path, category: &str, scope: &str, name: &str) -> PathBuf {
-    let base = if scope == "shared" {
-        root.join("shared")
-    } else {
-        root.join("places").join(scope)
-    };
-    base.join(if category == "services" {
-        "src/ServerScriptService/Services"
-    } else {
-        "src/StarterPlayer/StarterPlayerScripts/Controllers"
-    })
-    .join(format!("{}.luau", name))
-}
 fn clean_name(s: &str) -> &str {
-    for suffix in [
-        ".server.luau",
-        ".client.luau",
-        ".server.lua",
-        ".client.lua",
-        ".luau",
-        ".lua",
-    ] {
+    for suffix in [".luau", ".lua"] {
         if let Some(n) = s.strip_suffix(suffix) {
             return n;
         }
     }
-    s.rsplit_once('.').map_or(s, |(n, _)| n)
+    s
 }
-pub(crate) fn inspect(root: &Path, confine_place_links: bool) -> Result<Value> {
+/// Manifest place names, from a list or the interview's comma-separated answer.
+fn manifest_places(manifest: &Value) -> Vec<String> {
+    match &manifest["places"] {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+        Value::String(text) => places(text).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+/// The project as the manifest and the AGENTS.md places block describe it. Services and
+/// controllers are the manifest's choices with the instance path organize gives each; scripts
+/// themselves live in Studio, and `project_inspect` with a place reads them there.
+pub(crate) fn inspect(root: &Path) -> Result<Value> {
     let root = canonical(root)?;
-    let mut ps = BTreeSet::new();
-    let place_path = |path: PathBuf| {
-        if confine_place_links {
-            path.canonicalize()
-                .ok()
-                .filter(|target| target.starts_with(&root))
-        } else {
-            Some(path)
-        }
-    };
-    if let Some(entries) = place_path(root.join("places")).and_then(|path| fs::read_dir(path).ok())
-    {
-        for e in entries.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if safe(&n) && place_path(e.path()).is_some_and(|path| path.is_dir()) {
-                ps.insert(n);
-            }
-        }
+    let manifest: Value = fs::read(root.join("manifest.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or(json!({}));
+    let declared = manifest_places(&manifest);
+    let mut ps: BTreeSet<String> = declared.iter().cloned().collect();
+    if let Ok(mapped) = crate::studio::read_places_block(&root.join("AGENTS.md")) {
+        ps.extend(mapped.into_keys());
     }
-    let mut project_files = false;
-    for e in fs::read_dir(&root)?.flatten() {
-        let n = e.file_name().to_string_lossy().to_string();
-        if let Some(p) = n.strip_suffix(".project.json") {
-            project_files = true;
-            if n != "default.project.json" && safe(p) {
-                ps.insert(p.to_string());
-            }
+    let mut found: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    for (cat, shared, local) in [
+        (
+            "services",
+            crate::studio_write::SERVICES,
+            crate::studio_write::PLACE_SERVICES,
+        ),
+        (
+            "controllers",
+            crate::studio_write::CONTROLLERS,
+            crate::studio_write::PLACE_CONTROLLERS,
+        ),
+    ] {
+        let text = manifest[cat].as_str().unwrap_or("none");
+        for (scope, name) in components(text, &declared).unwrap_or_default() {
+            let parent = if scope == "shared" { shared } else { local };
+            let path = crate::studio_write::child(parent, &name);
+            found.entry(cat).or_default().push(
+                json!({"name":name,"scope":scope,"path":path,"kind":"manifest","category":cat}),
+            );
         }
-    }
-    let mut found: BTreeMap<String, BTreeMap<(String, String, String), Value>> = BTreeMap::new();
-    let mut count = 0;
-    let skip = [
-        ".git",
-        "rblx-harness",
-        ".agents",
-        ".claude",
-        ".codex",
-        ".serena",
-        "plugin",
-        "plugins",
-        "__pycache__",
-    ];
-    for e in WalkDir::new(&root)
-        .follow_links(false)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| {
-            e.depth() == 0
-                || !e.file_type().is_dir()
-                || !skip.contains(&e.file_name().to_string_lossy().as_ref())
-        })
-    {
-        let e = e?;
-        if !e.file_type().is_file() {
-            continue;
-        }
-        let filename = e.file_name().to_string_lossy();
-        if !(filename.ends_with(".lua") || filename.ends_with(".luau")) {
-            continue;
-        }
-        count += 1;
-        let rel = e.path().strip_prefix(&root)?;
-        let parts: Vec<String> = rel
-            .iter()
-            .map(|x| x.to_string_lossy().to_string())
-            .collect();
-        let cat = if parts.iter().any(|p| p.eq_ignore_ascii_case("services")) {
-            "services"
-        } else if parts.iter().any(|p| p.eq_ignore_ascii_case("controllers")) {
-            "controllers"
-        } else {
-            continue;
-        };
-        let idx = parts
-            .iter()
-            .rposition(|p| p.eq_ignore_ascii_case(cat))
-            .unwrap();
-        if idx + 1 >= parts.len() {
-            continue;
-        }
-        let name = clean_name(&parts[idx + 1]);
-        if !safe(name)
-            || ["tests", "placeservices", "placecontrollers"]
-                .iter()
-                .any(|x| name.eq_ignore_ascii_case(x))
-        {
-            continue;
-        }
-        let scope = parts
-            .iter()
-            .position(|p| p.eq_ignore_ascii_case("places"))
-            .and_then(|i| parts.get(i + 1))
-            .cloned()
-            .unwrap_or("shared".into());
-        let path = parts[..=idx + 1].join("/");
-        let kind = if root.join(&path).is_dir() {
-            "directory"
-        } else {
-            "file"
-        };
-        let rec = json!({"name":name,"scope":scope,"path":path,"kind":kind,"category":cat});
-        if scope != "shared" {
-            ps.insert(scope.clone());
-        }
-        found
-            .entry(cat.into())
-            .or_default()
-            .insert((scope.to_lowercase(), name.to_lowercase(), path), rec);
     }
     let mut harness = json!({});
     for (cat, dir) in [
@@ -473,7 +399,7 @@ pub(crate) fn inspect(root: &Path, confine_place_links: bool) -> Result<Value> {
         ),
     ] {
         let mut names = BTreeSet::new();
-        if let Ok(es) = fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)) {
+        if let Ok(es) = fs::read_dir(crate::gates::harness_root().join(dir)) {
             for e in es.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
                 let name = if e.path().is_dir() {
@@ -494,11 +420,17 @@ pub(crate) fn inspect(root: &Path, confine_place_links: bool) -> Result<Value> {
     }
     let mut p: Vec<_> = ps.into_iter().collect();
     p.sort_by_key(|s| s.to_lowercase());
-    let plugins = root.join("plugin").is_dir() || root.join("plugins").is_dir();
-    let existing = count > 0 || !p.is_empty() || project_files || plugins;
-    Ok(
-        json!({"root":root,"project":if existing{"existing"}else{"new"},"git":root.join(".git").exists(),"harness":root.join("rblx-harness").exists(),"plugins":plugins,"places":p,"services":found.remove("services").unwrap_or_default().into_values().collect::<Vec<_>>(),"controllers":found.remove("controllers").unwrap_or_default().into_values().collect::<Vec<_>>(),"harness_assets":harness}),
-    )
+    let existing = root.join("manifest.json").is_file() || !p.is_empty();
+    Ok(json!({
+        "root": root,
+        "project": if existing { "existing" } else { "new" },
+        "git": root.join(".git").exists(),
+        "harness": root.join("rblx-harness").exists(),
+        "places": p,
+        "services": found.remove("services").unwrap_or_default(),
+        "controllers": found.remove("controllers").unwrap_or_default(),
+        "harness_assets": harness,
+    }))
 }
 fn project(root: &Path, args: &[String]) -> Result<i32> {
     let cmd = args.first().map(String::as_str).unwrap_or("");
@@ -567,7 +499,10 @@ fn project(root: &Path, args: &[String]) -> Result<i32> {
             println!("ANSWERED|{}|{}", field, normalized);
             Ok(0)
         }
-        "emit" => emit(root),
+        "emit" => match &args[1..] {
+            [] => emit(root),
+            _ => bail!("usage: scaffold project emit"),
+        },
         _ => bail!("unknown project command: {}", cmd),
     }
 }
@@ -583,38 +518,9 @@ fn sorted(v: Value) -> Value {
         x => x,
     }
 }
-fn snapshot(root: &Path, inspection: &Value) -> Result<Vec<(Value, Vec<(PathBuf, Vec<u8>)>)>> {
-    let mut out = Vec::new();
-    for cat in ["services", "controllers"] {
-        for rec in inspection[cat].as_array().unwrap() {
-            let p = root.join(rec["path"].as_str().unwrap());
-            if fs::symlink_metadata(&p)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            let mut files = Vec::new();
-            if p.is_dir() {
-                for e in WalkDir::new(&p).follow_links(false) {
-                    let e = e?;
-                    if e.file_type().is_file() {
-                        files.push((
-                            e.path().strip_prefix(&p)?.to_path_buf(),
-                            fs::read(e.path())?,
-                        ));
-                    }
-                }
-            } else {
-                files.push((PathBuf::new(), fs::read(&p)?));
-            }
-            if !files.is_empty() {
-                out.push((rec.clone(), files));
-            }
-        }
-    }
-    Ok(out)
-}
+/// `emit`: writes `manifest.json` and `.gitignore`, then project setup writes the guidance
+/// files. No script, place or test is written; `harness studio organize` builds each place in
+/// Studio.
 fn emit(root: &Path) -> Result<i32> {
     let root = canonical(root)?;
     let state = load(&root);
@@ -627,148 +533,18 @@ fn emit(root: &Path) -> Result<i32> {
         bail!("missing interview answers: {}", missing.join(", "))
     }
     let ps = places(state["places"].as_str().unwrap())?;
-    let services = components(state["services"].as_str().unwrap(), &ps)?;
-    let controllers = components(state["controllers"].as_str().unwrap(), &ps)?;
-    let mut a = assets(state["assets"].as_str().unwrap())?;
+    components(state["services"].as_str().unwrap(), &ps)?;
+    components(state["controllers"].as_str().unwrap(), &ps)?;
+    let a = assets(state["assets"].as_str().unwrap())?;
     let harness = yes(state["harness"].as_str().unwrap())?;
-    if (root.join("plugin").is_dir() || root.join("plugins").is_dir())
-        && !a.iter().any(|x| x == "plugins")
-    {
-        a.push("plugins".into())
-    }
-    if !harness
-        && a.iter()
-            .any(|x| ["packages", "services", "controllers"].contains(&x.as_str()))
-    {
+    if !harness && !a.is_empty() {
         bail!("harness packages, services, and controllers require rblx-harness")
     }
     if harness && !root.join("rblx-harness/Cargo.toml").is_file() {
         bail!("rblx-harness submodule is absent; run harness dependency setup --yes")
     }
-    let legacy = root.join("plugin");
-    let plugins = root.join("plugins");
-    if let Ok(m) = fs::symlink_metadata(&legacy) {
-        if fs::symlink_metadata(&plugins).is_ok() {
-            bail!("both legacy plugin/ and plugins/ exist; merge them before scaffolding")
-        }
-        if m.file_type().is_symlink() || !m.is_dir() {
-            bail!("legacy plugin/ must be a regular directory")
-        }
-        fs::rename(&legacy, &plugins)?;
-    }
-    let ins = inspect(&root, false)?;
-    let snapshots = snapshot(&root, &ins)?;
     ignore(&root)?;
-    for d in [
-        "shared/src/ReplicatedStorage",
-        "shared/src/ServerScriptService/Services",
-        "shared/src/ServerScriptService/Modules",
-        "shared/src/StarterPlayer/StarterPlayerScripts/Controllers",
-    ] {
-        fs::create_dir_all(root.join(d))?
-    }
-    for p in &ps {
-        for d in [
-            format!("places/{}/src/ServerScriptService/Services", p),
-            format!(
-                "places/{}/src/StarterPlayer/StarterPlayerScripts/Controllers",
-                p
-            ),
-            format!("tests/{}/server", p),
-            format!("tests/{}/client", p),
-        ] {
-            let d = root.join(d);
-            fs::create_dir_all(&d)?;
-            if fs::read_dir(&d)?.next().is_none() {
-                fs::write(d.join(".gitkeep"), "")?
-            }
-        }
-    }
-    put(
-        &root.join("shared/src/ServerScriptService/Server.server.luau"),
-        &frame(SCAFFOLD, "SERVER_ENTRY"),
-        false,
-    )?;
-    put(
-        &root.join("shared/src/StarterPlayer/StarterPlayerScripts/Client.client.luau"),
-        &frame(SCAFFOLD, "CLIENT_ENTRY"),
-        false,
-    )?;
-    for (category, records) in [("services", services), ("controllers", controllers)] {
-        for (scope, name) in records {
-            let dest = module_dest(&root, category, &scope, &name);
-            if !dest.exists() && !dest.with_extension("").is_dir() {
-                put(
-                    &dest,
-                    &frame(
-                        SCAFFOLD,
-                        if category == "services" {
-                            "SERVICE_FRAME"
-                        } else {
-                            "CONTROLLER_FRAME"
-                        },
-                    ),
-                    true,
-                )?;
-            }
-        }
-    }
-    let mut restored = Vec::new();
-    for (rec, files) in snapshots {
-        let s = rec["scope"].as_str().unwrap();
-        let scope = if s.eq_ignore_ascii_case("shared") {
-            Some("shared")
-        } else {
-            ps.iter()
-                .find(|p| p.eq_ignore_ascii_case(s))
-                .map(String::as_str)
-        };
-        let Some(scope) = scope else { continue };
-        let cat = rec["category"].as_str().unwrap();
-        let name = rec["name"].as_str().unwrap();
-        let flat = module_dest(&root, cat, scope, name);
-        if rec["kind"] == "directory" {
-            if flat.exists() && !fs::symlink_metadata(&flat)?.file_type().is_symlink() {
-                fs::remove_file(&flat)?
-            }
-            let dest = flat.with_extension("");
-            for (rel, data) in files {
-                let p = dest.join(rel);
-                fs::create_dir_all(p.parent().unwrap())?;
-                fs::write(p, data)?;
-            }
-        } else {
-            let dir = flat.with_extension("");
-            if dir.is_dir() && !fs::symlink_metadata(&dir)?.file_type().is_symlink() {
-                fs::remove_dir_all(dir)?
-            }
-            fs::create_dir_all(flat.parent().unwrap())?;
-            fs::write(flat, &files[0].1)?;
-        }
-        restored.push(format!("{}:{}:{}", cat, scope, name));
-    }
-    let project = root.file_name().unwrap_or_default().to_string_lossy();
-    for (i, p) in ps.iter().enumerate() {
-        let doc = json!({"name":format!("{}_{}",project.to_lowercase(),p.to_lowercase()),"tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"shared/src/ReplicatedStorage"},"ServerScriptService":{"$path":"shared/src/ServerScriptService","PlaceServices":{"$path":format!("places/{}/src/ServerScriptService/Services",p)},"Tests":{"$path":format!("tests/{}/server",p)}},"StarterPlayer":{"StarterPlayerScripts":{"$path":"shared/src/StarterPlayer/StarterPlayerScripts","PlaceControllers":{"$path":format!("places/{}/src/StarterPlayer/StarterPlayerScripts/Controllers",p)},"Tests":{"$path":format!("tests/{}/client",p)}}}}});
-        json_put(&root.join(format!("{}.project.json", p)), &doc)?;
-        if i == 0 {
-            json_put(&root.join("default.project.json"), &doc)?
-        }
-    }
-    if a.iter().any(|x| x == "plugins") {
-        if let Ok(m) = fs::symlink_metadata(&plugins) {
-            if m.file_type().is_symlink() || !m.is_dir() {
-                bail!("plugins/ must be a regular directory")
-            }
-        }
-        fs::create_dir_all(&plugins)?;
-        if fs::read_dir(&plugins)?.next().is_none() {
-            fs::write(plugins.join(".gitkeep"), "")?
-        }
-    }
-    let manifest = sorted(
-        json!({"schema":1,"gameplay":state["gameplay"],"places":ps,"services":state["services"],"controllers":state["controllers"],"assets":a,"harness":harness}),
-    );
+    let manifest = sorted(json!({"schema":1,"gameplay":state["gameplay"],"places":ps,"services":state["services"],"controllers":state["controllers"],"assets":a,"harness":harness}));
     json_put(&root.join("manifest.json"), &manifest)?;
     if harness {
         let args = [
@@ -777,26 +553,21 @@ fn emit(root: &Path) -> Result<i32> {
             OsString::from("--from-state"),
         ];
         if !matches!(crate::setup::run(&args), Ok(0)) {
-            bail!("project integration failed; keep the emitted files and manifest.json; do not rerun scaffold; retry integration with: harness setup --project {} --from-state",root.display())
+            bail!("project integration failed; keep manifest.json; do not rerun scaffold; retry integration with: harness setup --project {} --from-state",root.display())
         }
     } else {
-        put(&root.join("AGENTS.md"),&format!("# Project\n\nGameplay loop: {}\n\nServices: {}\n\nControllers: {}\n\n## Places\n\n{}\n\n## Assets\n\n{}\n",state["gameplay"].as_str().unwrap(),state["services"].as_str().unwrap(),state["controllers"].as_str().unwrap(),ps.iter().map(|p|format!("- {}",p)).collect::<Vec<_>>().join("\n"),if a.is_empty(){"none".into()}else{a.join(", ")}),false)?
+        put(&root.join("AGENTS.md"),&format!("# Project\n\nGameplay loop: {}\n\nServices: {}\n\nControllers: {}\n\n## places\n\n{}\n\n## Assets\n\nnone\n",state["gameplay"].as_str().unwrap(),state["services"].as_str().unwrap(),state["controllers"].as_str().unwrap(),ps.iter().map(|p|format!("- {}",p)).collect::<Vec<_>>().join("\n")),false)?
     }
+    let project = root.file_name().unwrap_or_default().to_string_lossy();
     println!(
-        "EMITTED|{}|places={}|assets={}|preserved={}",
+        "EMITTED|{}|places={}|assets={}",
         project,
         ps.join(","),
-        if a.is_empty() {
-            "none".into()
-        } else {
-            a.join(",")
-        },
-        if restored.is_empty() {
-            "none".into()
-        } else {
-            restored.join(",")
-        }
+        if a.is_empty() { "none".into() } else { a.join(",") }
     );
+    for p in &ps {
+        println!("NEXT|open {p} in Studio and run: harness studio map {p}; then: harness studio organize --place {p}");
+    }
     Ok(0)
 }
 
@@ -975,124 +746,11 @@ fn dependency(root: &Path, args: &[String]) -> Result<i32> {
         _ => bail!("unknown dependency command: {}", command),
     }
 }
-fn existing_places(root: &Path) -> Vec<String> {
-    let mut v: Vec<_> = fs::read_dir(root.join("places"))
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-    v.sort();
-    v
-}
 fn refused_name(n: &str) -> i32 {
     println!("create_boilerplate: REFUSED\n\n{}|GATE2|name is not one safe path component|use letters and digits, beginning with a letter",n);
     2
 }
-fn refused_place(root: &Path, p: &str) -> i32 {
-    let v = existing_places(root);
-    println!("create_boilerplate: REFUSED\n\n{}|GATE2|places/{}/ absent|existing: {} - the scaffold creates place trees",p,p,if v.is_empty(){"none".into()}else{v.join(", ")});
-    2
-}
-fn relative(from: &Path, to: &Path) -> PathBuf {
-    let a: Vec<_> = from.components().collect();
-    let b: Vec<_> = to.components().collect();
-    let n = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
-    let mut p = PathBuf::new();
-    for _ in n..a.len() {
-        p.push("..")
-    }
-    for c in &b[n..] {
-        p.push(c.as_os_str())
-    }
-    p
-}
-fn display_path(root: &Path, p: &Path) -> String {
-    let rel = p
-        .strip_prefix(root)
-        .unwrap_or(p)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let mut parts: Vec<_> = rel
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    if parts.first() == Some(&"places") && parts.len() >= 2 {
-        parts.remove(0);
-    }
-    if parts.len() < 2 {
-        return parts.join("/");
-    }
-    let dirs = &parts[1..parts.len() - 1];
-    let omitted = dirs.len().saturating_sub(2);
-    let mut out = vec![parts[0].to_string()];
-    if omitted > 0 {
-        out.push(".".repeat(omitted));
-    }
-    out.extend(dirs[omitted..].iter().map(|x| x.to_string()));
-    out.push(parts.last().unwrap().to_string());
-    out.join("/")
-}
-
-fn test_module(root: &Path, spec: &str, place: Option<&str>, side: Option<&str>) -> Result<i32> {
-    let re = regex::Regex::new(r"^(Fix|Diagnose|Measure|LIVE)\.[A-Za-z0-9]+$")?;
-    if !re.is_match(spec) {
-        println!("create_boilerplate: REFUSED\n\n{}|DEBUG2|test name is <Mode>.<Name>|Fix.Shop, Diagnose.Pets, LIVE.Shop",spec);
-        return Ok(2);
-    }
-    let Some(place) = place else {
-        println!("create_boilerplate: REFUSED\n\n{}|DEBUG2|--place required|tests live in tests/<Place>/",spec);
-        return Ok(2);
-    };
-    let pr = regex::Regex::new(r"^[A-Za-z][A-Za-z0-9_-]*$")?;
-    if !pr.is_match(place) || !matches!(side, None | Some("server") | Some("client")) {
-        return Ok(refused_name(place));
-    }
-    let side = side.unwrap_or("server");
-    let dest = root.join(format!("tests/{}/{}/{}.{}.luau", place, side, spec, side));
-    if dest.exists() {
-        println!("create_boilerplate: REFUSED|test exists; preserve source and edit explicitly");
-        return Ok(2);
-    }
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("shared/test_support");
-    let wanted = json!({"$path":relative(&fs::canonicalize(root)?,&source).to_string_lossy().replace('\\',"/")});
-    let mut mappings = Vec::new();
-    for name in [
-        format!("{}.project.json", place),
-        "default.project.json".into(),
-    ] {
-        let p = root.join(name);
-        if !p.is_file() {
-            continue;
-        }
-        let mut doc: Value = serde_json::from_slice(&fs::read(&p)?)?;
-        let tests = if side == "server" {
-            &mut doc["tree"]["ServerScriptService"]["Tests"]
-        } else {
-            &mut doc["tree"]["StarterPlayer"]["StarterPlayerScripts"]["Tests"]
-        };
-        if tests["$path"] != format!("tests/{}/{}", place, side) {
-            continue;
-        }
-        if !tests["TestSupport"].is_null() && tests["TestSupport"] != wanted {
-            println!("create_boilerplate: REFUSED|TestSupport mapping belongs to another source");
-            return Ok(2);
-        }
-        tests["TestSupport"] = wanted.clone();
-        mappings.push((p, doc));
-    }
-    if mappings.is_empty() {
-        println!(
-            "create_boilerplate: REFUSED|map tests/{}/{} through Argon before authoring",
-            place, side
-        );
-        return Ok(2);
-    }
-    for (p, v) in mappings {
-        json_put(&p, &v)?
-    }
+fn test_text(spec: &str) -> String {
     let live = spec.starts_with("LIVE.");
     let mut text = frame(BOILER, "TEST_FRAME");
     if live {
@@ -1106,19 +764,119 @@ fn test_module(root: &Path, spec: &str, place: Option<&str>, side: Option<&str>)
                 "game.PlaceId ~= STAGING_PLACE_ID or STAGING_PLACE_ID == 0",
             );
     }
-    text=text.replace("{what}","state one question and its stopping condition").replace("{how}",if live{"Set the staging PlaceId, RunId and confirmed Ready before an authorized staging run."}else{"In stopped Edit set RunId and confirmed Ready, enable, then MCP Play; collect with studio output."}).replace("{id}",spec).replace("{{","{").replace("}}","}");
-    put(&dest, &text, true)?;
-    println!(
-        "create_boilerplate: EMITTED\n\n{}",
-        display_path(root, &dest)
-    );
+    text.replace("{what}","state one question and its stopping condition").replace("{how}",if live{"Set the staging PlaceId, RunId and confirmed Ready before an authorized staging run."}else{"In stopped Edit set RunId and confirmed Ready, enable, then MCP Play; collect with studio output."}).replace("{id}",spec).replace("{{","{").replace("}}","}")
+}
+/// `module --test` against Studio: one batch creates the Tests folder when absent and the
+/// driver script; TestSupport is pushed beside it when absent. Nothing is written to disk.
+fn test_module_studio(
+    root: &Path,
+    spec: &str,
+    place: Option<&str>,
+    side: Option<&str>,
+    studio_id: &str,
+    mcp_cmd: Option<&str>,
+) -> Result<i32> {
+    use crate::organize;
+    use crate::studio_link::{AttributeValue, BatchEntry, Create, SetAttribute, StudioRpc};
+    let re = regex::Regex::new(r"^(Fix|Diagnose|Measure|LIVE)\.[A-Za-z0-9]+$")?;
+    if !re.is_match(spec) {
+        println!("create_boilerplate: REFUSED\n\n{}|DEBUG2|test name is <Mode>.<Name>|Fix.Shop, Diagnose.Pets, LIVE.Shop",spec);
+        return Ok(2);
+    }
+    let Some(place) = place else {
+        println!("create_boilerplate: REFUSED\n\n{}|DEBUG2|--place required|the place must match the open Studio",spec);
+        return Ok(2);
+    };
+    if !safe(place) || !matches!(side, None | Some("server") | Some("client")) {
+        return Ok(refused_name(place));
+    }
+    let side = side.unwrap_or("server");
+    let (tests, class_name, parent): (&str, &str, &[&str]) = if side == "server" {
+        (organize::SERVER_TESTS, "Script", &["ServerScriptService", "Tests"])
+    } else {
+        (
+            organize::CLIENT_TESTS,
+            "LocalScript",
+            &["StarterPlayer", "StarterPlayerScripts", "Tests"],
+        )
+    };
+    let expected = organize::mapped_place_id(root, place)?;
+    let mut rpc = StudioRpc::new(mcp_cmd, 120)?;
+    let studio = organize::select_studio(&mut rpc, expected, Some(studio_id))?;
+    rpc.set_target(&studio);
+    rpc.set_datamodel("Edit");
+    let path = format!("{tests}/{}", crate::studio_write::escape_segment(spec));
+    let support = format!("{tests}/TestSupport");
+    let probes = organize::probe(
+        &mut rpc,
+        &[tests.to_string(), path.clone(), support.clone()],
+        expected,
+    )?;
+    let present = |p: &str| probes.get(p).is_some_and(|e| e.status != "missing");
+    if present(&path) {
+        println!("create_boilerplate: REFUSED|test exists; preserve source and edit explicitly");
+        return Ok(2);
+    }
+    let mut batch = Vec::new();
+    let mut attributes = Vec::new();
+    if !present(tests) {
+        let (grand, _) = tests.rsplit_once('/').unwrap();
+        batch.push(BatchEntry {
+            instance_path: tests.into(),
+            expected_digest: None,
+            new_text: String::new(),
+            create: Some(Create {
+                class_name: crate::studio_link::FOLDER_CLASS.into(),
+                parent: grand.into(),
+            }),
+        });
+        attributes.push(SetAttribute {
+            instance_path: tests.into(),
+            name: organize::MANAGED.into(),
+            value: AttributeValue::Bool(true),
+        });
+        attributes.push(SetAttribute {
+            instance_path: tests.into(),
+            name: organize::PLACE.into(),
+            value: AttributeValue::String(place.into()),
+        });
+    } else if probes[tests].class_name.as_deref() != Some("Folder") {
+        println!("create_boilerplate: REFUSED|{tests} is not a Folder");
+        return Ok(2);
+    }
+    batch.push(BatchEntry {
+        instance_path: path.clone(),
+        expected_digest: None,
+        new_text: test_text(spec),
+        create: Some(Create {
+            class_name: class_name.into(),
+            parent: tests.into(),
+        }),
+    });
+    organize::commit(&mut rpc, &batch, &attributes)?;
+    let mut pushed = "present".to_string();
+    if !present(&support) {
+        let harness = crate::gates::harness_root();
+        let packages = crate::transfer::discover(&harness)?;
+        let package = crate::transfer::resolve(&packages, "TestSupport")?.clone();
+        let parent: Vec<String> = parent.iter().map(|s| s.to_string()).collect();
+        let revision = crate::transfer::revision(&harness);
+        let mut transport = organize::RpcTransport {
+            rpc: &mut rpc,
+            studio_id: studio.clone(),
+        };
+        organize::push_package(&mut transport, &package, &parent, &revision)?;
+        pushed = "pushed".into();
+    }
+    println!("create_boilerplate: EMITTED\n\n{path}|{class_name}|place={place}|TestSupport={pushed}");
     Ok(0)
 }
 fn module(root: &Path, args: &[String]) -> Result<i32> {
     let mut place = None;
     let mut side = None;
     let mut test = None;
-    let mut expand = None;
+    let mut studio_id = None;
+    let mut mcp_cmd = None;
     if args == ["--help"] || args == ["-h"] {
         println!("{MODULE_HELP}");
         return Ok(0);
@@ -1129,7 +887,8 @@ fn module(root: &Path, args: &[String]) -> Result<i32> {
             "--place" => &mut place,
             "--side" => &mut side,
             "--test" => &mut test,
-            "--expand" => &mut expand,
+            "--studio-id" => &mut studio_id,
+            "--mcp-cmd" => &mut mcp_cmd,
             _ => {
                 println!("{MODULE_HELP}");
                 return Ok(2);
@@ -1141,51 +900,17 @@ fn module(root: &Path, args: &[String]) -> Result<i32> {
         println!("{MODULE_HELP}");
         return Ok(2);
     }
-    if let Some(t) = test {
-        return test_module(root, t, place, side);
+    match (test, studio_id) {
+        (Some(t), Some(id)) => test_module_studio(root, t, place, side, id, mcp_cmd),
+        (Some(t), None) => {
+            println!("create_boilerplate: REFUSED\n\n{t}|DEBUG2|--studio-id required|test drivers are created in the open Studio place");
+            Ok(2)
+        }
+        _ => {
+            println!("{MODULE_HELP}");
+            Ok(2)
+        }
     }
-    if let Some(name) = expand {
-        if !safe(name) {
-            return Ok(refused_name(name));
-        }
-        if let Some(p) = place {
-            if !existing_places(root).iter().any(|x| x == p) {
-                return Ok(refused_place(root, p));
-            }
-        }
-        let prefix = place
-            .map(|p| format!("places/{}/src", p))
-            .unwrap_or("shared/src".into());
-        for dir in [
-            "ServerScriptService/Services",
-            "StarterPlayer/StarterPlayerScripts/Controllers",
-        ] {
-            let flat = root.join(&prefix).join(dir).join(format!("{}.luau", name));
-            if flat.exists() {
-                let folder = flat.with_extension("");
-                if folder.exists() {
-                    println!("create_boilerplate: REFUSED\n\n{}|GATE2|folder form already exists|nothing moved",name);
-                    return Ok(2);
-                }
-                fs::create_dir_all(&folder)?;
-                let target = folder.join("init.luau");
-                fs::rename(&flat, &target)?;
-                println!(
-                    "create_boilerplate: EXPANDED\n\n{} -> {}",
-                    display_path(root, &flat),
-                    display_path(root, &target)
-                );
-                return Ok(0);
-            }
-        }
-        println!(
-            "create_boilerplate: REFUSED\n\n{}|GATE2|no flat module found|emit it first",
-            name
-        );
-        return Ok(2);
-    }
-    println!("{MODULE_HELP}");
-    Ok(2)
 }
 pub fn run(args: &[OsString]) -> Result<i32> {
     let family = args.first().and_then(|s| s.to_str()).unwrap_or("");

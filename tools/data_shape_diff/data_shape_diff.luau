@@ -1,9 +1,11 @@
 -- data_shape_diff — one verdict, ALLOW or BLOCK. Schema changes are reported
 -- directly; only configured hard boundaries block. The baseline is the
--- current file, not git.
+-- current Default module in Studio, not git.
 --
---   lute run data_shape_diff.luau <baseline-default> <proposed-default>
---       [--migrations <dir>]
+--   lute run data_shape_diff.luau --loopback <url>
+--
+-- GET <url>/input returns JSON with baseline, proposed and proposed_path texts
+-- and a migrations list of {path, source}.
 --
 --   retype              ALLOW + compatibility note
 --   add                 ALLOW — backfilled from the template
@@ -14,13 +16,18 @@
 --
 -- The generated export type block is not diffed — it is derived from the
 -- shape being compared. Fails closed.
-local fs = require("@std/fs")
+local json = require("@std/json")
 local luau = require("@std/luau")
+local net = require("@std/net")
 local process = require("@std/process")
 local syntax = require("@std/syntax")
 local visitor = require("@std/syntax/visitor")
 
 local ARGS = { ... }
+assert(ARGS[2] == "--loopback" and ARGS[3], "usage: lute run data_shape_diff.luau --loopback <url>")
+local response = net.request(ARGS[3] .. "/input")
+assert(response.ok, "loopback input unavailable")
+local INPUT = json.deserialize(response.body) :: any
 
 local reasons = {}
 local verdict = "ALLOW"
@@ -69,8 +76,7 @@ end
 
 -- --------------------------------------------- non-literal default (DATA4) --
 
-local function checkLiterals(filePath)
-	local source = fs.readFileToString(filePath)
+local function checkLiterals(source)
 	local parsed = syntax.parse(source)
 	local violations = 0
 	local function checkExpr(node)
@@ -116,56 +122,48 @@ end
 
 -- --------------------------------------------------- Pre-fix migration scan --
 
-local function migrationWritesKey(dir, keyName)
-	if dir == nil or not fs.exists(dir) then
+local function sourceWritesKey(source, keyName)
+	local parsedOk, parsed = pcall(syntax.parse, source)
+	if not parsedOk then
 		return false
 	end
-	for _, entry in fs.listDirectory(dir) do
-		local p = dir .. "/" .. entry.name
-		if entry.type == "dir" then
-			if migrationWritesKey(p, keyName) then
-				return true
+	local found = false
+	local v = visitor.create()
+	v.visitExprCall = function(call)
+		local f = call.func
+		if f.tag == "indexname" and f.index.text == "AddSetup" then
+			local args = {}
+			for _, pair in call.arguments do
+				table.insert(args, pair.node)
 			end
-		elseif entry.name:match("%.luau$") or entry.name:match("%.lua$") then
-			local ok, source = pcall(fs.readFileToString, p)
-			if ok then
-				local parsedOk, parsed = pcall(syntax.parse, source)
-				if parsedOk then
-					local found = false
-					local v = visitor.create()
-					v.visitExprCall = function(call)
-						local f = call.func
-						if f.tag == "indexname" and f.index.text == "AddSetup" then
-							local args = {}
-							for _, pair in call.arguments do
-								table.insert(args, pair.node)
-							end
-							local phase = args[1]
-							if phase ~= nil and phase.tag == "string" and phase.token.text == "Pre" then
-								local cb = args[2]
-								if cb ~= nil and cb.tag == "function" then
-									local vv = visitor.create()
-									vv.visitStatAssign = function(stat)
-										for _, vpair in stat.variables do
-											local t = vpair.node
-											if t.tag == "indexname" and t.index.text == keyName then
-												found = true
-											end
-										end
-										return true
-									end
-									visitor.visitBlock(cb.body, vv)
-								end
+			local phase = args[1]
+			if phase ~= nil and phase.tag == "string" and phase.token.text == "Pre" then
+				local cb = args[2]
+				if cb ~= nil and cb.tag == "function" then
+					local vv = visitor.create()
+					vv.visitStatAssign = function(stat)
+						for _, vpair in stat.variables do
+							local t = vpair.node
+							if t.tag == "indexname" and t.index.text == keyName then
+								found = true
 							end
 						end
 						return true
 					end
-					visitor.visitBlock(parsed.root, v)
-					if found then
-						return true
-					end
+					visitor.visitBlock(cb.body, vv)
 				end
 			end
+		end
+		return true
+	end
+	visitor.visitBlock(parsed.root, v)
+	return found
+end
+
+local function migrationWritesKey(keyName)
+	for _, migration in INPUT.migrations or {} do
+		if sourceWritesKey(migration.source, keyName) then
+			return true
 		end
 	end
 	return false
@@ -173,24 +171,21 @@ end
 
 -- ------------------------------------------------------------------- main --
 
-local baselinePath, proposedPath = ARGS[2], ARGS[3]
-local migrationsDir = nil
-for i = 4, #ARGS do
-	if ARGS[i] == "--migrations" then
-		migrationsDir = ARGS[i + 1]
-	end
-end
-assert(baselinePath ~= nil and proposedPath ~= nil, "usage: lute run data_shape_diff.luau <baseline> <proposed> [--migrations <dir>]")
+local proposedPath = INPUT.proposed_path or "proposed"
 
--- per-place fork is a path test [R DATA5]
-if proposedPath:gsub("\\", "/"):find("/places/", 1, true) then
+-- per-place fork is an instance-path test [R DATA5]: one template serves every place
+if proposedPath:find("/PlaceServices/", 1, true) or proposedPath:find("^PlaceServices/") then
 	block("per-place template fork - one template serves every place [DATA5]")
 end
 
-checkLiterals(proposedPath)
+local function loadText(source, name)
+	return luau.load(luau.compile(source), name)()
+end
 
-local okBase, base = pcall(luau.loadModule, baselinePath)
-local okProp, proposed = pcall(luau.loadModule, proposedPath)
+checkLiterals(INPUT.proposed)
+
+local okBase, base = pcall(loadText, INPUT.baseline, "baseline")
+local okProp, proposed = pcall(loadText, INPUT.proposed, "proposed")
 if not okBase or typeof(base) ~= "table" then
 	block("baseline module will not load: " .. tostring(base):gsub("\n", " "):sub(1, 100))
 elseif not okProp or typeof(proposed) ~= "table" then
@@ -200,7 +195,7 @@ else
 	diffShapes(shapeOf(base), shapeOf(proposed), "", drops)
 	for _, dropped in drops do
 		local keyName = dropped:match("([^.]+)$")
-		if migrationWritesKey(migrationsDir, keyName) then
+		if migrationWritesKey(keyName) then
 			table.insert(reasons, dropped .. " dropped with Pre-fix migration - stored value survives")
 		else
 			note(dropped .. " dropped with no Pre-fix migration writing the paired new key")

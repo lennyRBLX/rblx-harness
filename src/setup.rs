@@ -1,12 +1,11 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    process::Command,
 };
 use walkdir::WalkDir;
 
@@ -26,7 +25,7 @@ const SKILLS: &[&str] = &[
     "rblx-review",
     "rblx-test",
 ];
-const ORDER: &[&str] = &["packages", "services", "controllers", "plugins"];
+const ORDER: &[&str] = &["packages", "services", "controllers"];
 const GB: &str = "<!-- BEGIN rblx-harness project guidance -->";
 const GE: &str = "<!-- END rblx-harness project guidance -->";
 const CB: &str = "<!-- BEGIN rblx-harness Claude Code import -->";
@@ -166,47 +165,24 @@ fn rel(from: &Path, to: &Path) -> PathBuf {
     }
     r
 }
-fn real_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-}
-fn link(src: &Path, dst: &Path, dir: bool, replace: bool) -> Result<&'static str> {
+/// Links a harness skill folder into an agent host's skills folder, replacing an older link or
+/// copy.
+fn link(src: &Path, dst: &Path) -> Result<&'static str> {
     if !src.exists() {
         bail!("harness asset is absent: {}", src.display())
     }
-    if !dir
-        && dst.extension().is_some_and(|ext| ext == "luau")
-        && dst.file_stem().is_some_and(|stem| stem != "init")
-        && real_file(&dst.with_extension("").join("init.luau"))
-    {
-        return Ok("preserved");
-    }
     fs::create_dir_all(dst.parent().unwrap())?;
     if let Ok(m) = fs::symlink_metadata(dst) {
-        if m.file_type().is_symlink() {
-            if fs::canonicalize(dst).ok() == fs::canonicalize(src).ok() {
-                return Ok("exact");
-            }
-            remove(dst)?
-        } else if replace {
-            remove(dst)?
-        } else {
-            return Ok("preserved");
+        if m.file_type().is_symlink() && fs::canonicalize(dst).ok() == fs::canonicalize(src).ok() {
+            return Ok("exact");
         }
+        remove(dst)?
     }
     let target = rel(dst.parent().unwrap(), src);
     #[cfg(unix)]
-    {
-        let _ = dir;
-        std::os::unix::fs::symlink(&target, dst)?;
-    }
+    std::os::unix::fs::symlink(&target, dst)?;
     #[cfg(windows)]
-    {
-        if dir {
-            std::os::windows::fs::symlink_dir(&target, dst)?
-        } else {
-            std::os::windows::fs::symlink_file(&target, dst)?
-        }
-    }
+    std::os::windows::fs::symlink_dir(&target, dst)?;
     Ok("linked")
 }
 fn managed(p: &Path, begin: &str, end: &str, lines: &[String]) -> Result<()> {
@@ -228,58 +204,6 @@ fn managed(p: &Path, begin: &str, end: &str, lines: &[String]) -> Result<()> {
             block
         ),
     )
-}
-fn tree(src: &Path, dst: &Path, replace: bool) -> Result<BTreeMap<String, usize>> {
-    if !src.is_dir() {
-        bail!("harness asset root is absent: {}", src.display())
-    }
-    fs::create_dir_all(dst)?;
-    let mut count = BTreeMap::from([
-        ("linked".into(), 0),
-        ("exact".into(), 0),
-        ("preserved".into(), 0),
-    ]);
-    let mut ignored = BTreeSet::new();
-    let mut entries = WalkDir::new(src)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| e.file_name() != "__pycache__");
-    while let Some(item) = entries.next() {
-        let e = item?;
-        let r = e.path().strip_prefix(src)?;
-        let target = dst.join(r);
-        if e.file_type().is_dir() {
-            if e.depth() > 0 && e.path().join("init.luau").is_file() {
-                let mut flat = target.as_os_str().to_os_string();
-                flat.push(".luau");
-                if real_file(Path::new(&flat)) {
-                    *count.get_mut("preserved").unwrap() += 1;
-                    entries.skip_current_dir();
-                    continue;
-                }
-            }
-            fs::create_dir_all(&target)?;
-            continue;
-        }
-        let n = e.file_name().to_string_lossy();
-        if [".DS_Store", ".gitignore", ".luaurc"].contains(&n.as_ref()) || n.ends_with(".pyc") {
-            continue;
-        }
-        let state = link(e.path(), &target, false, replace)?;
-        *count.get_mut(state).unwrap() += 1;
-        if state != "preserved" {
-            if let Some(c) = r.components().next() {
-                ignored.insert(c.as_os_str().to_string_lossy().into_owned());
-            }
-        }
-    }
-    managed(
-        &dst.join(".gitignore"),
-        "# BEGIN rblx-harness links",
-        "# END rblx-harness links",
-        &ignored.into_iter().collect::<Vec<_>>(),
-    )?;
-    Ok(count)
 }
 fn copy(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst.parent().unwrap())?;
@@ -446,7 +370,7 @@ fn merge_claude_mcp(existing: &str, command: &str, args: &[&str]) -> Result<Stri
     json_text(&doc)
 }
 
-fn project_executable(project: &Path) -> Result<PathBuf> {
+pub(crate) fn project_executable(project: &Path) -> Result<PathBuf> {
     let exe = std::env::current_exe()?.canonicalize()?;
     // Cargo keeps the profile lock beside its executable, including custom target dirs.
     if !exe
@@ -640,38 +564,38 @@ fn hook_command(argv: &[String]) -> String {
             .join(" ")
     }
 }
-fn installed_cleanup(entry: &Value) -> bool {
-    let command = match entry["hooks"][0]["command"].as_str() {
-        Some(s) => s,
-        None => return false,
-    };
-    let Ok(mut args) = shell_words::split(command) else {
-        return false;
-    };
+/// The argv of a hook entry's first command, decoding the Windows PowerShell form.
+fn hook_argv(entry: &Value) -> Option<Vec<String>> {
+    let command = entry["hooks"][0]["command"].as_str()?;
+    let mut args = shell_words::split(command).ok()?;
     if cfg!(windows)
         && args.len() == 4
         && args[..3] == ["powershell.exe", "-NoProfile", "-EncodedCommand"]
     {
         use base64::Engine;
-        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&args[3]) else {
-            return false;
-        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&args[3])
+            .ok()?;
         if bytes.len() % 2 != 0 {
-            return false;
+            return None;
         }
         let words: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|x| u16::from_le_bytes([x[0], x[1]]))
             .collect();
-        let Ok(expr) = String::from_utf16(&words) else {
-            return false;
-        };
+        let expr = String::from_utf16(&words).ok()?;
         let re = regex::Regex::new(r"'((?:[^']|'')*)'").unwrap();
         args = re
             .captures_iter(&expr)
             .map(|m| m[1].replace("''", "'"))
             .collect();
     }
+    Some(args)
+}
+fn installed_cleanup(entry: &Value) -> bool {
+    let Some(args) = hook_argv(entry) else {
+        return false;
+    };
     let native = args.len() == 3 && (args[1] == "hook" || args[1] == "hooks") && args[2] == "coord";
     let python = args.len() == 4
         && args[1] == "-B"
@@ -720,6 +644,103 @@ fn coord_hooks(p: &Path, exe: &Path) -> Result<()> {
         changed |= *arr != old;
     }
     if changed {
+        put_json(p, &doc)?;
+    }
+    Ok(())
+}
+const SESSION_START_TIMEOUT: u64 = 60;
+fn installed_session_start(entry: &Value) -> bool {
+    hook_argv(entry).is_some_and(|args| {
+        args.len() == 3
+            && args[1] == "hook"
+            && args[2] == "session-start"
+            && *entry
+                == json!({"hooks":[{"type":"command","command":hook_command(&args),"timeout":SESSION_START_TIMEOUT}]})
+    })
+}
+/// Install the Claude Code SessionStart hook, replacing an earlier harness copy and keeping
+/// every other entry.
+fn session_start_hook(p: &Path, exe: &Path) -> Result<()> {
+    let raw = text(p);
+    let mut doc: Value = if raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&raw)?
+    };
+    let hm = doc
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("project hooks must contain an object"))?
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("project hooks must contain an object"))?;
+    let command = hook_command(&[
+        exe.to_string_lossy().into_owned(),
+        "hook".into(),
+        "session-start".into(),
+    ]);
+    let entry =
+        json!({"hooks":[{"type":"command","command":command,"timeout":SESSION_START_TIMEOUT}]});
+    let arr = hm
+        .entry("SessionStart")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("project hook entries must contain hooks arrays"))?;
+    if arr.iter().any(|x| !x.is_object() || !x["hooks"].is_array()) {
+        bail!("project hook entries must contain hooks arrays");
+    }
+    let old = arr.clone();
+    arr.retain(|x| !installed_session_start(x));
+    arr.push(entry);
+    if *arr != old {
+        put_json(p, &doc)?;
+    }
+    Ok(())
+}
+const STUDIO_EDIT_MATCHER: &str = "^mcp__Roblox_Studio__multi_edit$";
+const STUDIO_EDIT_TIMEOUT: u64 = 120;
+fn installed_studio_edit(entry: &Value) -> bool {
+    entry["matcher"] == STUDIO_EDIT_MATCHER
+        && hook_argv(entry).is_some_and(|args| {
+            args.len() == 4 && args[1..] == ["check", "studio", "--changed"]
+        })
+}
+/// Install the Claude Code PostToolUse hook that checks each Studio `multi_edit` (guard 5),
+/// replacing an earlier harness copy and keeping every other entry.
+fn studio_edit_hook(p: &Path, exe: &Path) -> Result<()> {
+    let raw = text(p);
+    let mut doc: Value = if raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&raw)?
+    };
+    let hm = doc
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("project hooks must contain an object"))?
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("project hooks must contain an object"))?;
+    let command = hook_command(&[
+        exe.to_string_lossy().into_owned(),
+        "check".into(),
+        "studio".into(),
+        "--changed".into(),
+    ]);
+    let entry = json!({"matcher": STUDIO_EDIT_MATCHER,
+        "hooks":[{"type":"command","command":command,"timeout":STUDIO_EDIT_TIMEOUT}]});
+    let arr = hm
+        .entry("PostToolUse")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("project hook entries must contain hooks arrays"))?;
+    if arr.iter().any(|x| !x.is_object() || !x["hooks"].is_array()) {
+        bail!("project hook entries must contain hooks arrays");
+    }
+    let old = arr.clone();
+    arr.retain(|x| !installed_studio_edit(x));
+    arr.push(entry);
+    if *arr != old {
         put_json(p, &doc)?;
     }
     Ok(())
@@ -793,6 +814,8 @@ fn support(project: &Path, checkout: bool) -> Result<()> {
             )?;
             put(&p, &merged)?;
             coord_hooks(&p, &exe)?;
+            session_start_hook(&p, &exe)?;
+            studio_edit_hook(&p, &exe)?;
         }
         let skills = if host == "codex" {
             project.join(".agents/skills")
@@ -808,12 +831,7 @@ fn support(project: &Path, checkout: bool) -> Result<()> {
             .copied()
             .chain(checkout.then_some("rblx-new-game"))
         {
-            link(
-                &h.join("shared/skills").join(name),
-                &skills.join(name),
-                true,
-                true,
-            )?;
+            link(&h.join("shared/skills").join(name), &skills.join(name))?;
         }
     }
     let rules = project.join(".claude/rules");
@@ -1002,44 +1020,30 @@ fn install(project: &Path, manifest: &mut Value) -> Result<()> {
         })
         .collect::<Result<_>>()?;
     ensure_toolchain(&harness())?;
-    let legacy = project.join("plugin");
-    let plugins = project.join("plugins");
-    if fs::symlink_metadata(&legacy).is_ok() {
-        if fs::symlink_metadata(&plugins).is_ok() {
-            bail!("both legacy plugin/ and plugins/ exist; merge them before setup")
-        }
-        if fs::symlink_metadata(&legacy)?.file_type().is_symlink() || !legacy.is_dir() {
-            bail!("legacy plugin/ must be a regular directory")
-        }
-        fs::rename(legacy, &plugins)?
-    }
-    let raw = manifest
-        .get("assets")
-        .filter(|v| !v.is_null())
-        .cloned()
-        .unwrap_or(json!([]));
-    let mut selected = BTreeSet::new();
-    for v in raw
-        .as_array()
-        .ok_or_else(|| anyhow!("manifest assets must be a list of names"))?
-    {
+    install_studio(&project, manifest, &places)
+}
+
+/// The project holds only manifest.json, the AGENTS.md block, CLAUDE.md, README.md, TOOLS.md and
+/// `.gitignore`, plus the ignored agent-host support. No script trees or package links;
+/// `harness studio organize` builds each place in Studio.
+fn install_studio(project: &Path, manifest: &mut Value, places: &[String]) -> Result<()> {
+    let mut assets = Vec::new();
+    for v in manifest["assets"].as_array().cloned().unwrap_or_default() {
         let s = v
             .as_str()
             .ok_or_else(|| anyhow!("manifest assets must be a list of names"))?;
-        let n = if s == "plugin" { "plugins" } else { s };
-        if !ORDER.contains(&n) {
+        // Older manifests may still list the retired plugins asset; it selects nothing.
+        if s == "plugins" || s == "plugin" {
+            continue;
+        }
+        if !ORDER.contains(&s) {
             bail!("unknown harness asset: {}", s)
         }
-        selected.insert(n.to_string());
+        if !assets.iter().any(|a| a == s) {
+            assets.push(s.to_string());
+        }
     }
-    if plugins.is_dir() {
-        selected.insert("plugins".into());
-    }
-    let assets: Vec<String> = ORDER
-        .iter()
-        .filter(|x| selected.contains(**x))
-        .map(|x| x.to_string())
-        .collect();
+    assets.sort_by_key(|a| ORDER.iter().position(|o| o == a));
     manifest["assets"] = json!(assets);
     managed(
         &project.join(".gitignore"),
@@ -1065,73 +1069,29 @@ fn install(project: &Path, manifest: &mut Value) -> Result<()> {
     } else {
         put(&marker, "")?
     }
-    for p in &places {
-        fs::create_dir_all(
-            project
-                .join("places")
-                .join(p)
-                .join("src/ServerScriptService/Services"),
-        )?;
-        fs::create_dir_all(
-            project
-                .join("places")
-                .join(p)
-                .join("src/StarterPlayer/StarterPlayerScripts/Controllers"),
-        )?;
-    }
-    let base = project.join("rblx-harness/packages");
-    let dest = project.join("shared/src");
-    let mut linked = BTreeMap::new();
-    for (asset, name, sub, replace) in [
-        ("packages", "packages", "ReplicatedStorage/Packages", true),
-        ("packages", "modules", "ServerScriptService/Modules", true),
-        ("services", "types", "ReplicatedStorage/Types", false),
-        (
-            "services",
-            "services",
-            "ServerScriptService/Services",
-            false,
-        ),
-        (
-            "controllers",
-            "controllers",
-            "StarterPlayer/StarterPlayerScripts/Controllers",
-            false,
-        ),
-    ] {
-        if selected.contains(asset) {
-            linked.insert(name, tree(&base.join(sub), &dest.join(sub), replace)?);
-        }
-    }
-    if selected.contains("plugins") {
-        if let Ok(m) = fs::symlink_metadata(&plugins) {
-            if m.file_type().is_symlink() || !m.is_dir() {
-                bail!("plugins/ must be a regular directory")
+    support(project, false)?;
+    let exe = project_executable(&project.canonicalize()?)?;
+    match crate::guards::install_precommit_with(project, &exe)? {
+        crate::guards::Precommit::Installed { chained, .. } => println!(
+            "precommit|INSTALLED|file guard{}",
+            if chained {
+                "|chained=pre-commit.local"
+            } else {
+                ""
             }
-        }
-        fs::create_dir_all(&plugins)?;
-        if fs::read_dir(&plugins)?.next().is_none() {
-            put(&plugins.join(".gitkeep"), "")?
+        ),
+        crate::guards::Precommit::Current { .. } => println!("precommit|CURRENT|file guard"),
+        crate::guards::Precommit::NoRepository => {
+            println!("precommit|SKIPPED|the project is not a git repository root; rerun setup after git init")
         }
     }
-    support(&project, false)?;
-    render(&project, manifest, &places, &assets)?;
-    for (name, write) in [
-        (
-            "TOOLS.md",
-            crate::docs::write_tools as fn(&Path) -> Result<bool>,
+    render(project, manifest, places, &assets)?;
+    match crate::docs::write_tools(project) {
+        Ok(written) => println!(
+            "docs|{}|TOOLS.md",
+            if written { "WRITTEN" } else { "CURRENT" }
         ),
-        ("PACKAGES.md", crate::docs::write_packages),
-    ] {
-        match write(&project) {
-            Ok(written) => println!(
-                "docs|{}|{name}",
-                if written { "WRITTEN" } else { "CURRENT" }
-            ),
-            Err(error) => {
-                println!("docs|WAITING|{name}|{error:#}; run `harness docs` after fixing it")
-            }
-        }
+        Err(error) => println!("docs|WAITING|TOOLS.md|{error:#}; run `harness docs tools` after fixing it"),
     }
     println!(
         "setup-project|READY|places={}|assets={}",
@@ -1142,14 +1102,17 @@ fn install(project: &Path, manifest: &mut Value) -> Result<()> {
             assets.join(",")
         }
     );
-    for (name, c) in linked {
-        println!(
-            "links|{}|linked={}|exact={}|preserved={}",
-            name, c["linked"], c["exact"], c["preserved"]
-        )
+    let mapped = crate::studio::read_places_block(&project.join("AGENTS.md")).unwrap_or_default();
+    for p in places {
+        if mapped.contains_key(p) {
+            println!("setup-project|NEXT|open {p} in Studio and run: harness studio organize --place {p}");
+        } else {
+            println!("setup-project|NEXT|open {p} in Studio and run: harness studio map {p}; then: harness studio organize --place {p}");
+        }
     }
     Ok(())
 }
+
 fn add_missing(cur: &mut Value, defaults: &Value, label: &str) -> Result<bool> {
     let m = cur
         .as_object_mut()
@@ -1244,48 +1207,6 @@ fn permissions(args: &[OsString]) -> Result<i32> {
     }
     Ok(0)
 }
-fn argon_ensure(project: &Path) -> Result<Option<std::process::Output>> {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("--root")
-        .arg(project)
-        .args(["argon", "ensure"])
-        .current_dir(project)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let out = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = stdout.read_to_end(&mut v);
-        v
-    });
-    let err = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = stderr.read_to_end(&mut v);
-        v
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    Ok(Some(std::process::Output {
-        status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
-    }))
-}
 pub fn run(args: &[OsString]) -> Result<i32> {
     if let Some(first) = args.first().and_then(|a| a.to_str()) {
         match first {
@@ -1357,31 +1278,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     if fs::canonicalize(&path).ok() == fs::canonicalize(&default).ok() {
         put_json(&path, &doc)?;
     }
-    if std::env::var("RBLX_HARNESS_TESTING").as_deref() != Ok("1") {
-        match argon_ensure(&project) {
-            Ok(Some(o)) if o.status.success() => {
-                println!("argon|READY|registered project and started supervisor")
-            }
-            Ok(Some(o)) => {
-                let detail = if o.stderr.is_empty() {
-                    o.stdout
-                } else {
-                    o.stderr
-                };
-                let s = String::from_utf8_lossy(&detail);
-                println!(
-                    "argon|WAITING|{}",
-                    if s.trim().is_empty() {
-                        "start `harness argon ensure` to retry"
-                    } else {
-                        s.trim()
-                    }
-                );
-            }
-            Ok(None) => println!("argon|WAITING|command timed out after 10 seconds"),
-            Err(e) => println!("argon|WAITING|{}", e),
-        }
-    }
+    crate::session_start::run_quiet(&project, false);
     Ok(0)
 }
 

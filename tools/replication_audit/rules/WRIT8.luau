@@ -7,8 +7,7 @@ local lib = require("../lib")
 local name = "WRIT8"
 
 local function lint(ast, sourcepath, context)
-	local p = lib.pathString(sourcepath)
-	if p:match("/Packages/Event%.luau$") or p:match("/Packages/Event%.lua$") or p:match("/Packages/Event/") then
+	if lib.inPaths(sourcepath, { "Packages/Event/" }) then
 		return {}
 	end
 	local out = {}

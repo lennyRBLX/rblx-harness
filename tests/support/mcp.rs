@@ -25,8 +25,22 @@ fn reply(stream: &mut impl BufRead, id: u32) -> Value {
     }
 }
 
+#[allow(dead_code)]
 pub fn call(root: &Path, home: &Path, name: &str, arguments: Value) -> Value {
+    call_env(root, home, &[], name, arguments)
+}
+
+/// `call` with extra environment variables for the server.
+#[allow(dead_code)]
+pub fn call_env(
+    root: &Path,
+    home: &Path,
+    envs: &[(&str, &str)],
+    name: &str,
+    arguments: Value,
+) -> Value {
     let mut server = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .envs(envs.iter().copied())
         .env("HOME", home)
         .env("USERPROFILE", home)
         .arg("--root")

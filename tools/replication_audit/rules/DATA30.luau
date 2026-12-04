@@ -6,8 +6,7 @@ local lib = require("../lib")
 local name = "DATA30"
 
 local function lint(ast, sourcepath, context)
-	local p = lib.pathString(sourcepath)
-	if p:match("/Services/PlayerData/") or p:match("/Services/PlayerData%.luau$") or p:match("/Services/PlayerData%.lua$") or p:match("/Modules/") then
+	if lib.inPaths(sourcepath, { "Services/PlayerData/", "Modules/" }) then
 		return {}
 	end
 	local requires = lib.resolveBindings(ast)

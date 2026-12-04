@@ -8,8 +8,7 @@ local lib = require("../lib")
 local name = "DES2"
 
 local function lint(ast, sourcepath, context)
-	local p = lib.pathString(sourcepath)
-	if p:match("/Services/Payments") then
+	if lib.inPaths(sourcepath, { "Services/Payments" }) then
 		return {}
 	end
 	local _, services = lib.resolveBindings(ast)

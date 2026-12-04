@@ -30,12 +30,21 @@ struct Args {
 #[derive(Subcommand)]
 enum Mode {
     Diff {
-        #[arg(long = "path", required = true)]
+        #[arg(long = "path", required_unless_present = "studio")]
         paths: Vec<String>,
         #[arg(long, default_value = "HEAD")]
         base: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "studio")]
         overlap: bool,
+        /// Compare a Studio place's scripts with the baseline the broker holds in memory.
+        #[arg(long, conflicts_with = "paths")]
+        studio: bool,
+        /// Place name from the AGENTS.md places block, with --studio.
+        #[arg(long, requires = "studio")]
+        place: Option<String>,
+        /// Baseline key: a `coord begin` owner, or the session (default).
+        #[arg(long, requires = "studio")]
+        key: Option<String>,
     },
 }
 fn sha(bytes: &[u8]) -> String {
@@ -166,57 +175,6 @@ fn literal(paths: &[String]) -> Vec<OsString> {
         .map(|p| OsString::from(format!(":(literal){p}")))
         .collect()
 }
-fn read_item(root: &Path, path: &Path, span: Option<(usize, usize)>) -> Result<Value> {
-    let name = path.strip_prefix(root)?.to_string_lossy();
-    if fs::metadata(path)?.len() > LIMIT {
-        bail!("source exceeds 8 MiB: {name}")
-    }
-    let raw = fs::read(path)?;
-    if raw.contains(&0) {
-        bail!("binary source: {name}")
-    }
-    let source = std::str::from_utf8(&raw)?;
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut it = source.char_indices().peekable();
-    while let Some((pos, ch)) = it.next() {
-        if matches!(
-            ch,
-            '\n' | '\r'
-                | '\u{b}'
-                | '\u{c}'
-                | '\u{1c}'
-                | '\u{1d}'
-                | '\u{1e}'
-                | '\u{85}'
-                | '\u{2028}'
-                | '\u{2029}'
-        ) {
-            let mut end = pos + ch.len_utf8();
-            if ch == '\r' && it.peek().is_some_and(|(_, c)| *c == '\n') {
-                end = it.next().unwrap().0 + 1;
-            }
-            lines.push(&source[start..end]);
-            start = end;
-        }
-    }
-    if start < source.len() {
-        lines.push(&source[start..]);
-    }
-    let (first, last) = span.unwrap_or((1, lines.len()));
-    if span.is_some() && (first == 0 || last < first || last > lines.len()) {
-        bail!("invalid source span: {name}:{first}:{last}")
-    }
-    let excerpt = if lines.is_empty() {
-        String::new()
-    } else {
-        lines[first - 1..last].concat()
-    };
-    Ok(
-        json!({"path":name,"first":first,"last":last,"file_sha256":sha(&raw),"sha256":sha(excerpt.as_bytes()),"text":excerpt}),
-    )
-}
-
 fn diff_items(root: &Path, paths: &[String], base: &str) -> Result<Vec<Value>> {
     for p in paths {
         relative(root, p)?;
@@ -702,7 +660,17 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
         paths,
         base,
         overlap,
+        studio,
+        place,
+        key,
     } = &args.mode;
+    if *studio {
+        // Script text stays in memory: the result goes to stdout and no pack is cached.
+        let key = key.clone().unwrap_or_else(crate::lsp::session_key);
+        let mut report = crate::lsp::changes(&root, &key, place.as_deref())?;
+        report["schema"] = json!("harness-studio-diff-v1");
+        return Ok((report, 0));
+    }
     let items = diff_items(&root, paths, base)?;
     let mut pack = context_pack(&root, "diff", items);
     if *overlap {
@@ -759,16 +727,6 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
 
 fn context_pack(root: &Path, mode: &str, items: Vec<Value>) -> Value {
     json!({"schema":"harness-context-v1","root":root.to_string_lossy(),"mode":mode,"items":items})
-}
-
-pub(crate) fn source_preview(
-    root: &Path,
-    path: &Path,
-    span: Option<(usize, usize)>,
-) -> Result<Value> {
-    let item = read_item(root, path, span)?;
-    let pack = context_pack(root, "read", vec![item]);
-    Ok(preview(&pack, DEFAULT_MAX_CHARS, None, None)?.0)
 }
 
 fn preview(

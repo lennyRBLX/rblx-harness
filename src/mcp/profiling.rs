@@ -64,9 +64,10 @@ impl Harness {
 #[tool_router(router = profiling_tools, vis = "pub(super)")]
 impl Harness {
     /// Use after editing Luau on a hot path, or when reviewing performance, to flag costly source
-    /// patterns in chosen files. Static rules only: measure with a capture before claiming a cost
-    /// or a gain, and use `harness check source` for correctness and style. Returns findings with
-    /// path, line, rule ID and severity, up to 200 inline and the rest in report_path.
+    /// patterns in chosen Studio scripts. Static rules only: measure with a capture before
+    /// claiming a cost or a gain, and use `harness check studio` for correctness and style.
+    /// Returns findings with instance path, line, rule ID and severity, up to 200 inline and the
+    /// rest in report_path.
     #[tool(
         annotations(
             read_only_hint = true,
@@ -90,9 +91,10 @@ impl Harness {
     }
 
     /// Use when a saved Studio output log holds errors or warnings to trace, such as after a
-    /// failed playtest. Pages events with their Luau stack frames; pass next_line as start_line
-    /// for the next page. For live output use the Studio MCP's console tool, and to map a frame
-    /// to its function use find_function with path and line. Returns events and next_line.
+    /// failed playtest. Groups identical events and gives first/last log lines, counts, and
+    /// Luau frames as instance path and line; with a place open in Studio, each frame names its
+    /// enclosing function. Read the lines with the Studio MCP's script_read. Pass next_line as
+    /// start_line for the next page. For live output use the Studio MCP's console tool.
     #[tool(
         annotations(
             read_only_hint = true,
@@ -298,8 +300,12 @@ impl Harness {
         &self,
         Parameters(input): Parameters<studio_stats::Sample>,
     ) -> CallToolResult {
-        native_call(move || reply::<results::StatsCapture>(studio_stats::sample(input)?, false))
-            .await
+        let root = self.root.clone();
+        native_call(move || {
+            crate::session_start::ensure_ready(&root)?;
+            reply::<results::StatsCapture>(studio_stats::sample(input)?, false)
+        })
+        .await
     }
 
     /// Use during a running Studio session to capture a frame-time window, or to save a test
@@ -322,6 +328,7 @@ impl Harness {
     ) -> CallToolResult {
         let root = self.root.clone();
         native_call(move || {
+            crate::session_start::ensure_ready(&root)?;
             reply::<results::Snapshot>(microprofiler_snapshot::capture(&root, input)?, false)
         })
         .await

@@ -9,7 +9,7 @@ Follow project `AGENTS.md` and use the [shared rules](../../CORE.md) when it lac
 
 Assess source, plans and runtime evidence. You may capture profiling evidence in the selected Studio datamodel. Keep source and place read-only.
 
-For a source review, call the project's `rblx_harness` MCP tool `performance_audit` with the affected Luau paths. Report each relevant finding's rule, location and how to measure its cost.
+For a source review, run `harness check studio --studio-id <id> --only performance --path <instance path>` on the affected scripts. Report each relevant finding's rule, location and how to measure its cost.
 
 | Work | Guidance |
 |---|---|

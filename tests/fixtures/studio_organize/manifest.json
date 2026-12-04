@@ -1,0 +1,15 @@
+{
+  "assets": [
+    "services",
+    "controllers"
+  ],
+  "controllers": "shared: Camera; Match: Movement",
+  "gameplay": "Players win matches for loot",
+  "harness": true,
+  "places": [
+    "Lobby",
+    "Match"
+  ],
+  "schema": 1,
+  "services": "shared: Combat, Payments; Match: Round"
+}

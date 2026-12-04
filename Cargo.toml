@@ -18,20 +18,20 @@ base64 = "0.22"
 cap-std = "4"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-ctrlc = "3"
 dirs = "6"
-fancy-regex = "0.16"
 filetime = "0.2"
 flate2 = "1"
 font8x8 = "0.3"
 fs2 = "0.4"
-globset = "0.4"
 hex = "0.4"
 libc = "0.2"
 num-bigint = "0.4"
 num-rational = { version = "0.4", features = ["num-bigint"] }
 num-traits = "0.2"
 png = "0.18"
+rbx_binary = "3.0.1"
+rbx_dom_weak = "4.2.0"
+rbx_reflection_database = "3.0.1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip"] }
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io"] }

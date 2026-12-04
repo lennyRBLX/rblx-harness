@@ -9,7 +9,7 @@ local name = "BC7"
 
 local function lint(ast, sourcepath, context)
 	local entry = context.options or {}
-	local paths = entry.paths or { "ServerScriptService/", "ServerStorage/", ".server.luau", ".server.lua" }
+	local paths = entry.paths or { "ServerScriptService/", "ServerStorage/", "ClassName=Script" }
 	if not lib.inPaths(sourcepath, paths) then
 		return {}
 	end

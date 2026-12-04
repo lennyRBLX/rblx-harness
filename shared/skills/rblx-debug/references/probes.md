@@ -25,3 +25,29 @@ Select only cases that can resolve the question; no full matrix or duplicate pas
 | Signals | Record human editor setting separately from event timing; timing proves neither configured setting nor Default mapping. Calibration applies only to that event/run. Use `api_access` for an uncertain diagnostic member. |
 | Workspace | Test documented Gravity writes with a falling part and separate-process observations. Configure streaming before fresh Play; keep read/write denials separate. Security metadata alone does not establish startup timing. |
 | Modules | Query `harness api behavior modules` for existing runtime evidence. Compare require identity within one caller, then server/client/MCP separately. While stopped, compare source-edited and destroyed/recreated owned instances; retain old references. Fresh Play is a separate case. MCP cache lifetime needs caller-specific evidence. |
+
+## Console transport limits
+
+Studio 0.749.0.7491426, stopped Edit. Clear the disposable place's output before
+printing each ASCII line with `TAB % TAB END SPACE` at the end. Read it with both
+`harness studio output --contains <marker> --max-chars 100000` and Studio MCP
+`get_console_output`. Length includes the marker and final space.
+
+| Characters | Intact (CLI / MCP) | TAB kept | % kept | Trailing space kept |
+| ---: | --- | --- | --- | --- |
+| 1,024 | yes / yes | yes | yes | yes |
+| 2,048 | yes / yes | yes | yes | yes |
+| 4,096 | yes / yes | yes | yes | yes |
+| 8,192 | yes / yes | yes | yes | yes |
+| 16,384 | yes / yes | yes | yes | yes |
+| 20,000 | yes / yes | yes | yes | yes |
+| 20,001 | absent / truncated | — | — | — |
+| 24,576 | absent / truncated | — | — | — |
+| 32,768 | absent / truncated | — | — | — |
+| 49,152 | absent / truncated | — | — | — |
+| 65,536 | absent / truncated | — | — | — |
+
+Studio MCP retained the 20,000-character line and replaced the 20,001-character
+line with a truncation marker. `execute_luau` returned 100,000 ASCII characters intact and
+truncated 100,001 to 100,000 plus a marker. Use plain 8,192-byte buffer
+chunks and read bulk data in 32,768-byte pages (65,536 hex characters).

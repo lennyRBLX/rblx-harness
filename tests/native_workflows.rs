@@ -59,14 +59,14 @@ fn project_validation_boot_output_and_verification_selection() {
     assert!(errors
         .iter()
         .any(|e| e.contains("marker: .roblox is absent")));
-    assert!(errors.iter().any(|e| e.contains("legacy plugin asset")));
-    assert!(errors.iter().any(|e| e.contains("unknown assets")));
-    assert!(errors.iter().any(|e| e.contains("project Main")));
+    assert!(errors
+        .iter()
+        .any(|e| e == "manifest has unknown assets: plugin, unknown"), "{errors:?}");
     let boot = cli(root, &["studio", "boot"]);
     assert_eq!(boot.status.code(), Some(3));
     let verdict = response(&boot);
     assert_eq!(verdict["pass"], false);
-    assert_eq!(verdict["environment"]["cause"], "no-project");
+    assert_eq!(verdict["environment"]["cause"], "no-places");
     let list = cli(
         root,
         &["check", "harness", "--list", "--case", "BOOT OUTPUT"],
@@ -141,24 +141,8 @@ fn session_audit_bounded_context_and_console_deltas() {
             .sum::<u64>(),
         1
     );
-    let long_line = "a".repeat(12_001);
-    fs::write(
-        root.join("source.luau"),
-        format!("one\n{long_line}\nthree\n"),
-    )
-    .unwrap();
-    let bounded = mcp::call(
-        root,
-        root,
-        "source_read",
-        json!({"path":"source.luau","first":2,"last":2}),
-    );
-    assert_ne!(bounded["isError"], true);
-    let pack = &bounded["structuredContent"];
-    assert_eq!(pack["preview_complete"], false);
-    assert_eq!(pack["items"][0]["text"], "a".repeat(12_000));
-    assert_eq!(pack["items"][0]["omitted_chars"], 2);
-    let outside = mcp::call(root, root, "source_read", json!({"path":"../outside"}));
+    fs::write(root.join("source.luau"), "one\n").unwrap();
+    let outside = mcp::call(root, root, "debug_console", json!({"path":"../outside"}));
     assert_eq!(outside["isError"], true);
     assert!(!cli(root, &["inspect", "read", "--file", "source.luau"])
         .status
@@ -308,6 +292,57 @@ fn local_atc_overlap_concurrent_scope_leases_and_lifecycle_cleanup() {
 }
 
 #[test]
+fn studio_scope_leases_conflict_across_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main");
+    fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    fs::write(main.join("README.md"), "x\n").unwrap();
+    git(&main, &["add", "."]);
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    let other = dir.path().join("other");
+    git(&main, &["worktree", "add", "-q", other.to_str().unwrap()]);
+    let other = other.canonicalize().unwrap();
+    let begin = |root: &Path, owner: &str, instance: &str| {
+        response(&cli(
+            root,
+            &[
+                "coord", "begin", "--owner", owner, "--place-id", "42", "--instance", instance,
+            ],
+        ))
+    };
+    let first = begin(&main, "one", "ServerScriptService/Services/Shop");
+    assert_eq!(first["state"], "owned", "{first}");
+    assert_eq!(first["snapshot"]["status"], "unmapped", "{first}");
+    // The same place is shared, so a nested scope from another worktree is busy.
+    let second = begin(&other, "two", "ServerScriptService/Services/Shop/Cart");
+    assert_eq!(second["state"], "busy", "{second}");
+    assert_eq!(second["owners"], json!(["one"]));
+    // A disjoint instance path, or a file path in another worktree, stays free.
+    assert_eq!(begin(&other, "three", "ServerScriptService/Services/Bank")["state"], "owned");
+    let files = cli(&other, &["coord", "begin", "--owner", "four", "--path", "src"]);
+    assert_eq!(response(&files)["state"], "owned");
+    let checked = cli(
+        &other,
+        &["coord", "check", "--place-id", "42", "--instance", "ServerScriptService/Services"],
+    );
+    assert_eq!(response(&checked)["state"], "busy");
+    let bad = begin(&main, "five", "ServerScriptService//Shop");
+    assert_eq!(bad["state"], "unknown");
+}
+
+#[test]
 fn test_buffer_capture_coverage_collection_and_cleanup_boundaries() {
     let raw = b"HTB1\nR\tcase\tpass\t1\t0\t0\t-\nM\trun\tload\tscript\t2\t15\t10\t8\t1\t0\t100\nP\trun\tload\tscript\t2\t10\nM\tcandidate\tload\tscript\t2\t10\t5\t8\t0\t0\t100\n";
     let mut large = String::from("HTB1\nR\tcase\tpass\t1\t0\t0\t-\n");
@@ -404,21 +439,225 @@ fn test_buffer_capture_coverage_collection_and_cleanup_boundaries() {
 }
 
 #[test]
-fn test_decode_reports_stale_sources_and_test_compare_marks_control_noise() {
+fn plain_transport_is_compact_and_preserves_spaces_at_chunk_edges() {
+    use rblx_harness::buffer::summary;
+    let mut v1 = String::from("HTB1\nR\tcase\tpass\t1\t0\t0\t-\n");
+    for index in 0..32 {
+        let method = format!("method{index}{}", "x".repeat(80));
+        v1.push_str(&format!(
+            "M\t{method}\tload\tscript\t4\t4000\t1000\t500\t4\t0\t10000\n"
+        ));
+        for sample in 1..=4 {
+            v1.push_str(&format!("P\t{method}\tload\tscript\t{sample}\t1000\n"));
+        }
+    }
+    let v2 = v1.replacen("HTB1", "HTB2", 1);
+    let old = encode_records(v1.as_bytes(), "SERVER", "Driver", "case").unwrap();
+    let new = encode_records(v2.as_bytes(), "SERVER", "Driver", "case").unwrap();
+    let bytes = |chunks: &[String]| chunks.iter().map(|line| line.len() + 1).sum::<usize>();
+    println!("transport bytes {} -> {}", bytes(&old), bytes(&new));
+    assert!(new.len() > 1);
+    assert!(bytes(&new) * 100 <= bytes(&old) * 55);
+    let mut collector = Collector::new(None);
+    for line in new.iter().rev() {
+        collector.feed(&format!("12:34:56 {line} - Studio"));
+    }
+    assert_eq!(collector.finish().unwrap()[0].result.metrics.len(), 32);
+    let raw =
+        b"HTB2\nR\tcase\tfail\t0\t1\t0\tPERCENT % and a space \nF\tCHECK\tPERCENT % and a space \n";
+    let mut collector = Collector::new(None);
+    collector.feed(
+        &encode_records(raw, "SERVER", "Driver", "fail")
+            .unwrap()
+            .join("\n"),
+    );
+    assert_eq!(
+        collector.finish().unwrap()[0].result.reason,
+        "PERCENT % and a space "
+    );
+
+    let raw =
+        b"HTB2\nR\tcase\tpass\t1\t0\t0\t-\nM\trun\tload\tscript\t1\t1000\t1000\t2000\t0\t0\t0\n";
+    let mut collector = Collector::new(None);
+    collector.feed(
+        &encode_records(raw, "SERVER", "Driver", "pass")
+            .unwrap()
+            .join("\n"),
+    );
+    let report = summary(&collector.finish().unwrap());
+    assert_eq!(report.lines().count(), 2);
+    assert_eq!(report.matches("SERVER|Driver").count(), 1);
+    assert!(!report.contains("=0"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_decode_checks_freshness_against_studio_digests() {
+    use rblx_harness::source_digest::digest;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let studio = dir.path().join("studio");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&studio).unwrap();
+    let spec = "return function() end\n";
+    let subject = "return {}\n";
+    let raw = format!(
+        "HTB1\nR\tjest-1\tpass\t2\t0\t0\t-\nS\tReplicatedStorage/Packages/Signal.spec\t{}\nS\tReplicatedStorage/Packages/Signal\t{}\n",
+        digest(spec.as_bytes()),
+        digest(subject.as_bytes()),
+    );
+    let encode = |raw: &str| {
+        encode_records(raw.as_bytes(), "SERVER", "JestDriver", "jest-1")
+            .unwrap()
+            .join("\n")
+    };
+    fs::write(root.join("jest.log"), encode(&raw)).unwrap();
+    let state = studio.join("studio.json");
+    let write_state = |subject: &str, console: &str| {
+        let value = json!({
+            "place_id": 4242,
+            "studios": [{"id": "fake", "name": "Fake", "active": true}],
+            "console": console,
+            "scripts": [
+                {"path": "ReplicatedStorage/Packages/Signal.spec", "class": "ModuleScript", "source": spec},
+                {"path": "ReplicatedStorage/Packages/Signal", "class": "ModuleScript", "source": subject},
+            ],
+        });
+        fs::write(&state, value.to_string()).unwrap();
+    };
+    let calls = || -> Vec<String> {
+        let value: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+        value["calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| c.as_str().unwrap().to_string())
+            .collect()
+    };
+    let fake =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/studio_link/fake_studio.py");
+    let cmd = format!(
+        "/usr/bin/python3 '{}' '{}'",
+        fake.display(),
+        state.display()
+    );
+    let launcher = studio.join("studio-mcp");
+    fs::write(&launcher, format!("#!/bin/sh\nexec {cmd}\n")).unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let launcher = launcher.to_str().unwrap();
+    let envs = [("ROBLOX_STUDIO_MCP", launcher)];
+    let args = json!({"path":"jest.log","side":"SERVER","script":"JestDriver","run":"jest-1","studio_id":"fake"});
+    let home = dir.path();
+
+    write_state(subject, "");
+    let current = mcp::call_env(&root, home, &envs, "test_decode", args.clone());
+    assert_ne!(current["isError"], true, "{current}");
+    let freshness = &current["structuredContent"]["freshness"];
+    assert_eq!(freshness["status"], "current", "{current}");
+    assert_eq!(freshness["source"], "studio");
+    assert_eq!(freshness["checked"], 2);
+    // One digest call; no script text crosses the link.
+    assert_eq!(calls(), vec!["read:digests".to_string()]);
+
+    // Without studio_id a run that recorded digests cannot be judged; no file stands in.
+    let mut bare_args = args.clone();
+    bare_args.as_object_mut().unwrap().remove("studio_id");
+    let bare = mcp::call_env(&root, home, &envs, "test_decode", bare_args);
+    assert_eq!(bare["isError"], true, "{bare}");
+    assert!(bare.to_string().contains("pass studio_id"), "{bare}");
+
+    // A multi_edit in Studio after the run changes the subject: the run is stale.
+    let edited = "return {Changed = true}\n";
+    write_state(edited, &encode(&raw));
+    let stale = mcp::call_env(&root, home, &envs, "test_decode", args.clone());
+    assert_eq!(stale["isError"], true, "{stale}");
+    let freshness = &stale["structuredContent"]["freshness"];
+    assert_eq!(freshness["status"], "stale", "{stale}");
+    assert_eq!(freshness["stale"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        freshness["stale"][0]["instance"],
+        "ReplicatedStorage/Packages/Signal"
+    );
+    assert_eq!(
+        freshness["stale"][0]["studio"][0]["digest"],
+        digest(edited.as_bytes())
+    );
+
+    // The CLI decode of a Studio console reports the same Studio freshness.
+    let out = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .arg("--root")
+        .arg(&root)
+        .args(["studio", "output", "--studio-id", "fake", "--mcp-cmd", &cmd])
+        .args([
+            "--side",
+            "SERVER",
+            "--script",
+            "JestDriver",
+            "--run",
+            "jest-1",
+        ])
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(
+        text.contains("FRESHNESS|stale|source=studio|checked=2"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "STALE|ReplicatedStorage/Packages/Signal|recorded={}|studio={}",
+            digest(subject.as_bytes()),
+            digest(edited.as_bytes())
+        )),
+        "{text}"
+    );
+
+    // A recorded path that names no script in Studio is unresolved.
+    let moved = format!(
+        "HTB1\nR\tjest-1\tpass\t1\t0\t0\t-\nS\tReplicatedStorage/Packages/Gone\t{}\n",
+        digest(subject.as_bytes())
+    );
+    fs::write(root.join("jest.log"), encode(&moved)).unwrap();
+    write_state(subject, &encode(&moved));
+    let unresolved = mcp::call_env(&root, home, &envs, "test_decode", args.clone());
+    assert_ne!(unresolved["isError"], true, "{unresolved}");
+    let freshness = &unresolved["structuredContent"]["freshness"];
+    assert_eq!(freshness["status"], "unresolved", "{unresolved}");
+    assert_eq!(
+        freshness["unresolved"][0],
+        "ReplicatedStorage/Packages/Gone"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .arg("--root")
+        .arg(&root)
+        .args(["studio", "output", "--studio-id", "fake", "--mcp-cmd", &cmd])
+        .args([
+            "--side",
+            "SERVER",
+            "--script",
+            "JestDriver",
+            "--run",
+            "jest-1",
+        ])
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("UNRESOLVED|ReplicatedStorage/Packages/Gone"),
+        "{text}"
+    );
+}
+
+#[test]
+fn test_decode_requires_studio_for_recorded_digests_and_test_compare_marks_control_noise() {
     use rblx_harness::source_digest::digest;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    fs::create_dir_all(root.join("shared/src/ReplicatedStorage/Packages")).unwrap();
-    fs::write(
-        root.join("Main.project.json"),
-        r#"{"name":"Main","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"shared/src/ReplicatedStorage"}}}"#,
-    )
-    .unwrap();
-    let spec = root.join("shared/src/ReplicatedStorage/Packages/Signal.spec.luau");
-    let subject = root.join("shared/src/ReplicatedStorage/Packages/Signal.luau");
-    fs::write(&spec, "return function() end\r\n").unwrap();
-    fs::write(&subject, "return {}\n").unwrap();
-    // Studio holds LF text; the recorded digest must match the CRLF file on disk.
     let raw = format!(
         "HTB1\nR\tjest-1\tpass\t2\t0\t0\t-\nS\tReplicatedStorage/Packages/Signal.spec\t{}\nS\tReplicatedStorage/Packages/Signal\t{}\n",
         digest(b"return function() end\n"),
@@ -431,26 +670,9 @@ fn test_decode_reports_stale_sources_and_test_compare_marks_control_noise() {
     };
     write_log(&raw);
     let args = json!({"path":"jest.log","side":"SERVER","script":"JestDriver","run":"jest-1"});
-    let current = mcp::call(root, root, "test_decode", args.clone());
-    assert_ne!(current["isError"], true, "{current}");
-    let freshness = &current["structuredContent"]["freshness"];
-    assert_eq!(freshness["status"], "current", "{current}");
-    assert_eq!(freshness["checked"], 2);
-
-    // A subject edited after the run makes the run stale.
-    fs::write(&subject, "return {Changed = true}\n").unwrap();
-    let stale = mcp::call(root, root, "test_decode", args.clone());
-    assert_eq!(stale["isError"], true, "{stale}");
-    let freshness = &stale["structuredContent"]["freshness"];
-    assert_eq!(freshness["status"], "stale");
-    assert_eq!(
-        freshness["stale"][0]["instance"],
-        "ReplicatedStorage/Packages/Signal"
-    );
-    assert_eq!(
-        freshness["stale"][0]["disk"][0]["path"],
-        "shared/src/ReplicatedStorage/Packages/Signal.luau"
-    );
+    let recorded = mcp::call(root, root, "test_decode", args.clone());
+    assert_eq!(recorded["isError"], true, "{recorded}");
+    assert!(recorded.to_string().contains("pass studio_id"), "{recorded}");
 
     // A run without digests is reported unrecorded, not current.
     write_log("HTB1\nR\tjest-1\tpass\t1\t0\t0\t-\n");

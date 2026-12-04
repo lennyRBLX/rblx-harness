@@ -1,21 +1,49 @@
-use std::{fs, path::Path, process::Command};
+use rblx_harness::source_digest::digest;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
 
-fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_harness"))
-        .args(args)
-        .output()
-        .expect("start harness")
+fn run(args: &[&str]) -> Output {
+    run_in(None, args, None)
 }
 
-fn generate(args: &[&str], output: &Path) -> String {
-    let result = run(args);
+/// Runs the harness in `dir` (an otherwise empty directory when given), feeding `stdin`.
+fn run_in(dir: Option<&Path>, args: &[&str], stdin: Option<&[u8]>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let mut child = command.spawn().expect("start harness");
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(stdin.unwrap_or_default()).unwrap();
+    drop(pipe);
+    child.wait_with_output().unwrap()
+}
+
+/// The Luau a generator printed to stdout.
+fn generate_in(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> String {
+    let result = run_in(Some(dir), args, stdin);
     assert!(
         result.status.success(),
         "harness failed: {}{}",
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
-    fs::read_to_string(output).expect("generated command")
+    String::from_utf8(result.stdout).expect("generated command")
+}
+
+fn assert_empty(dir: &Path) {
+    let left: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+    assert!(left.is_empty(), "files written: {left:?}");
 }
 
 // Decode the quoted Luau literal following a generated assignment. This checks
@@ -57,21 +85,14 @@ fn before(command: &str, first: &str, second: &str) {
 
 #[test]
 fn hot_reload_and_source_persistence_refuse_stale_state_and_preserve_callers() {
+    // Inputs arrive inline or on stdin and the Luau leaves on stdout: the working directory
+    // stays empty throughout.
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let old = root.join("original.luau");
-    let new = root.join("changed.luau");
-    let target = root.join("target.json");
-    let output = root.join("command.luau");
+    let dir = tmp.path();
     let old_bytes = b"return {Value = \"old\"}\r\n";
     let new_bytes = "return {Value = \"炎\"}\r\n".as_bytes();
-    fs::write(&old, old_bytes).unwrap();
-    fs::write(&new, new_bytes).unwrap();
-    fs::write(&target, r#"["ReplicatedStorage", "Quoted\".炎"]"#).unwrap();
-    let old_path = old.to_str().unwrap();
-    let new_path = new.to_str().unwrap();
-    let target_path = target.to_str().unwrap();
-    let out_path = output.to_str().unwrap();
+    let old_digest = digest(old_bytes);
+    let target = r#"["ReplicatedStorage", "Quoted\".炎"]"#;
 
     let args = [
         "studio",
@@ -81,170 +102,98 @@ fn hot_reload_and_source_persistence_refuse_stale_state_and_preserve_callers() {
         "Server",
         "--session",
         "HR1",
-        "--path-file",
-        target_path,
+        "--path",
+        target,
         "--source",
-        new_path,
-        "--expected",
-        old_path,
+        "-",
+        "--expected-digest",
+        &old_digest,
         "--revision",
         "0",
         "--audited",
-        "--output",
-        out_path,
     ];
-    let patch = generate(&args, &output);
-    assert_eq!(assigned_bytes(&patch, "local Expected = "), old_bytes);
+    let patch = generate_in(dir, &args, Some(new_bytes));
+    assert_eq!(
+        assigned_bytes(&patch, "local ExpectedDigest = "),
+        old_digest.as_bytes()
+    );
     assert_eq!(assigned_bytes(&patch, "Candidate.Source = "), new_bytes);
     assert!(patch.contains("ExpectedRevision = 0"));
-    before(
-        &patch,
+    assert!(!patch.contains("return {Value = \\034old"), "expected source leaked");
+    for guard in [
         "assert(State.Revision == Request.ExpectedRevision",
-        "local Candidate = Target:Clone()",
-    );
-    before(
-        &patch,
-        "assert(Target.Source == Expected",
-        "local Candidate = Target:Clone()",
-    );
-    before(
-        &patch,
-        "assert(Editor:GetEditorSource(Target) == Expected",
-        "local Candidate = Target:Clone()",
-    );
-    before(
-        &patch,
+        "assert(Digest(Target.Source) == ExpectedDigest",
+        "assert(Editor:GetEditorSource(Target) == Target.Source",
         "assert(State.Status ~= \"Pending\"",
-        "local Candidate = Target:Clone()",
-    );
-    before(
-        &patch,
-        "Candidate.Source = ",
-        "Root.Command:Invoke(Request)",
-    );
+    ] {
+        before(&patch, guard, "local Candidate = Target:Clone()");
+    }
+    before(&patch, "local function Digest(", "assert(Digest(Target.Source)");
+    before(&patch, "Candidate.Source = ", "Root.Command:Invoke(Request)");
     assert!(patch.contains("if not Success then\n    Candidate:Destroy()"));
     assert!(!patch.contains("Target.Source = "));
     assert!(patch.contains("Ambiguous path segment"));
     assert!(patch.contains("Quoted\\034.\\231\\130\\142"));
+    // The inline form produces the same command apart from the request id.
+    let inline = {
+        let mut inline = args.to_vec();
+        let source = std::str::from_utf8(new_bytes).unwrap();
+        inline[10] = source;
+        generate_in(dir, &inline, None)
+    };
+    assert_eq!(
+        assigned_bytes(&inline, "Candidate.Source = "),
+        new_bytes,
+        "inline source"
+    );
 
-    let undo = generate(
+    let undo = generate_in(
+        dir,
         &[
-            "studio",
-            "reload",
-            "undo",
-            "--side",
-            "Server",
-            "--session",
-            "HR1",
-            "--path-file",
-            target_path,
-            "--revision",
-            "1",
-            "--output",
-            out_path,
+            "studio", "reload", "undo", "--side", "Server", "--session", "HR1", "--path", "-",
+            "--revision", "1",
         ],
-        &output,
+        Some(target.as_bytes()),
     );
     assert!(undo.contains("ExpectedRevision = 1"));
     assert!(undo.contains("Root.Command:Invoke(Request)"));
     assert!(!undo.contains("Target.Source = "));
-    let bootstrap = generate(
-        &[
-            "studio",
-            "reload",
-            "bootstrap",
-            "--side",
-            "Client",
-            "--session",
-            "HR1",
-            "--output",
-            out_path,
-        ],
-        &output,
+    let bootstrap = generate_in(
+        dir,
+        &["studio", "reload", "bootstrap", "--side", "Client", "--session", "HR1"],
+        None,
     );
     assert!(bootstrap.contains("PlayerScripts"));
     assert!(bootstrap.contains("Instance.new(\"LocalScript\")"));
-    let snapshot = generate(
-        &[
-            "studio",
-            "source",
-            "snapshot",
-            "--side",
-            "Edit",
-            "--path-file",
-            target_path,
-            "--output",
-            out_path,
-        ],
-        &output,
+    let snapshot = generate_in(
+        dir,
+        &["studio", "source", "snapshot", "--side", "Edit", "--path", target],
+        None,
     );
-    assert!(snapshot.contains("Stored = Target.Source, Editor = Editor:GetEditorSource(Target)"));
+    assert!(snapshot.contains("return {Path = Target:GetFullName(), StoredDigest = Digest(Stored), EditorDigest = Digest(Draft), DraftMatches = Draft == Stored}"));
     assert!(!snapshot.contains("Target.Source = "));
-    let persist = generate(
-        &[
-            "studio",
-            "source",
-            "persist",
-            "--side",
-            "Edit",
-            "--path-file",
-            target_path,
-            "--source",
-            new_path,
-            "--expected",
-            old_path,
-            "--expected-editor",
-            old_path,
-            "--output",
-            out_path,
-        ],
-        &output,
-    );
-    assert_eq!(assigned_bytes(&persist, "local Expected = "), old_bytes);
-    assert_eq!(
-        assigned_bytes(&persist, "local ExpectedEditor = "),
-        old_bytes
-    );
-    assert_eq!(assigned_bytes(&persist, "local NewSource = "), new_bytes);
-    before(
-        &persist,
-        "assert(not RunService:IsRunning()",
-        "Editor:UpdateSourceAsync",
-    );
-    before(
-        &persist,
-        "assert(Target.Source == Expected",
-        "Editor:UpdateSourceAsync",
-    );
-    before(
-        &persist,
-        "assert(Editor:GetEditorSource(Target) == ExpectedEditor",
-        "Editor:UpdateSourceAsync",
-    );
-    before(
-        &persist,
-        "if Current ~= ExpectedEditor or Target.Source ~= Expected then",
-        "return NewSource",
-    );
-    before(
-        &persist,
-        "assert(Editor:GetEditorSource(Target) == NewSource",
-        "Target.Source = NewSource",
-    );
-    before(
-        &persist,
-        "assert(Target.Source == Expected or Target.Source == NewSource",
-        "Target.Source = NewSource",
-    );
+    assert!(!snapshot.contains("Stored = Target.Source,"));
+    assert_empty(dir);
 
-    generate(&args, &output);
-    let original = fs::read(&output).unwrap();
+    // Persist goes through the batch writer and needs a Studio target.
+    let persist = run_in(
+        Some(dir),
+        &[
+            "studio", "source", "persist", "--path", target, "--expected-digest", &old_digest,
+            "--source", "-",
+        ],
+        Some(new_bytes),
+    );
+    assert_eq!(persist.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&persist.stdout).contains("--studio-id"));
+
+    let mut refusals: Vec<(String, Vec<&str>, Option<&[u8]>)> = Vec::new();
     for (flag, replacement) in [
         ("--session", Some("bad/ID")),
         ("--revision", Some("-1")),
         ("--side", Some("Edit")),
-        ("--path-file", Some(old_path)),
-        ("--output", Some(old_path)),
+        ("--expected-digest", Some("fnv1a32:zz:1")),
+        ("--path", Some("-")),
         ("--audited", None),
     ] {
         let mut invalid = args.to_vec();
@@ -254,32 +203,180 @@ fn hot_reload_and_source_persistence_refuse_stale_state_and_preserve_callers() {
         } else {
             invalid.remove(index);
         }
-        let result = run(&invalid);
-        assert!(!result.status.success(), "accepted invalid {flag}");
-        assert_eq!(
-            fs::read(&output).unwrap(),
-            original,
-            "invalid {flag} changed output"
-        );
-        assert_eq!(
-            fs::read(&old).unwrap(),
-            old_bytes,
-            "invalid {flag} changed input"
-        );
-        assert_eq!(
-            fs::read(&new).unwrap(),
-            new_bytes,
-            "invalid {flag} changed input"
-        );
+        refusals.push((flag.to_string(), invalid, Some(new_bytes)));
+    }
+    for removed in [["--expected", "x"], ["--path-file", "x"], ["--output", "x"]] {
+        let mut invalid = args.to_vec();
+        invalid.extend(removed);
+        refusals.push((removed[0].to_string(), invalid, Some(new_bytes)));
     }
     for invalid_path in ["[]", "[\"\"]", "[42]", "not-json"] {
-        fs::write(&target, invalid_path).unwrap();
-        assert!(
-            !run(&args).status.success(),
-            "accepted invalid path {invalid_path}"
-        );
-        assert_eq!(fs::read(&output).unwrap(), original);
+        let mut invalid = args.to_vec();
+        invalid[8] = invalid_path;
+        refusals.push((format!("path {invalid_path}"), invalid, Some(new_bytes)));
     }
+    let mut singleton_source = args.to_vec();
+    singleton_source.extend(["--mode", "singleton", "--pairs", "[{\"find\":\"a\",\"replace\":\"b\"}]"]);
+    refusals.push(("singleton with --source".into(), singleton_source, Some(new_bytes)));
+    for (name, invalid, stdin) in refusals {
+        let result = run_in(Some(dir), &invalid, stdin);
+        assert!(!result.status.success(), "accepted invalid {name}");
+        assert!(result.stdout.is_empty(), "invalid {name} printed Luau");
+    }
+    assert_empty(dir);
+}
+
+/// A fake StudioMCP over a JSON state file (tests/fixtures/studio_link/fake_studio.py).
+struct FakeStudio {
+    _dir: tempfile::TempDir,
+    state: std::path::PathBuf,
+}
+
+impl FakeStudio {
+    fn new(scripts: Value) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("studio.json");
+        fs::write(&state, json!({"place_id": 7, "scripts": scripts}).to_string()).unwrap();
+        Self { _dir: dir, state }
+    }
+
+    fn cmd(&self) -> String {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/studio_link/fake_studio.py");
+        format!("/usr/bin/python3 '{}' '{}'", script.display(), self.state.display())
+    }
+
+    fn state(&self) -> Value {
+        serde_json::from_str(&fs::read_to_string(&self.state).unwrap()).unwrap()
+    }
+
+    fn source(&self, path: &str) -> String {
+        self.state()["scripts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["path"] == path)
+            .map(|s| s["source"].as_str().unwrap().to_string())
+            .unwrap()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.state()["calls"]
+            .as_array()
+            .map(|c| c.iter().map(|v| v.as_str().unwrap().to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    fn clear_calls(&self) {
+        let mut state = self.state();
+        state["calls"] = json!([]);
+        fs::write(&self.state, state.to_string()).unwrap();
+    }
+
+    fn set_source(&self, path: &str, text: &str) {
+        let mut state = self.state();
+        for script in state["scripts"].as_array_mut().unwrap() {
+            if script["path"] == path {
+                script["source"] = json!(text);
+            }
+        }
+        fs::write(&self.state, state.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn source_persist_commits_once_through_the_batch_writer_with_digest_cas() {
+    let old = "local m = {}\r\nfunction m.Price()\r\n\treturn 10\r\nend\r\nreturn m\r\n";
+    let accepted = old.replace("return 10", "return 25");
+    let path = "ReplicatedStorage/Shop";
+    let fake = FakeStudio::new(json!([
+        {"path": path, "class": "ModuleScript", "source": old},
+        {"path": "ReplicatedStorage/Other", "class": "ModuleScript", "source": "return 1\n"},
+    ]));
+    let cwd = tempfile::tempdir().unwrap();
+    let cmd = fake.cmd();
+    let target = r#"["ReplicatedStorage","Shop"]"#;
+    let old_digest = digest(old.as_bytes());
+    let persist = |extra: &[&str], stdin: Option<&[u8]>| {
+        let mut args = vec![
+            "studio", "source", "persist", "--studio-id", "fake", "--mcp-cmd", &cmd, "--path",
+            target,
+        ];
+        args.extend_from_slice(extra);
+        run_in(Some(cwd.path()), &args, stdin)
+    };
+    let text = |o: &Output| {
+        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+    };
+
+    // Accepted source on stdin: one commit, carrying the expected digest.
+    let result = persist(
+        &["--expected-digest", &old_digest, "--source", "-"],
+        Some(accepted.as_bytes()),
+    );
+    assert!(result.status.success(), "{}", text(&result));
+    assert_eq!(fake.calls(), ["commit:commit"]);
+    assert_eq!(fake.source(path), accepted);
+    let reply: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(reply["status"], "committed");
+    assert_eq!(reply["digest"], digest(accepted.as_bytes()));
+    assert!(!text(&result).contains("return 25"), "source echoed");
+
+    // The same digest is now stale: the commit refuses and writes nothing.
+    fake.clear_calls();
+    let stale = persist(
+        &["--expected-digest", &old_digest, "--source", old],
+        None,
+    );
+    assert_eq!(stale.status.code(), Some(2), "{}", text(&stale));
+    assert!(text(&stale).contains("digest-mismatch"), "{}", text(&stale));
+    assert_eq!(fake.calls(), ["commit:commit"]);
+    assert_eq!(fake.source(path), accepted);
+
+    // Pairs apply to the source read from Studio, then one commit with the same CAS.
+    fake.clear_calls();
+    let pairs = r#"[{"find": "return 25", "replace": "return 30"}]"#;
+    let current = digest(accepted.as_bytes());
+    let result = persist(&["--expected-digest", &current, "--pairs", "-"], Some(pairs.as_bytes()));
+    assert!(result.status.success(), "{}", text(&result));
+    assert_eq!(fake.source(path), accepted.replace("return 25", "return 30"));
+    let calls = fake.calls();
+    assert_eq!(calls.iter().filter(|c| c.starts_with("commit:")).count(), 1, "{calls:?}");
+    assert_eq!(calls.last().unwrap(), "commit:commit");
+    assert!(calls.iter().all(|c| c.starts_with("read:") || c == "commit:commit"));
+
+    // A pair that misses, or a digest that Studio no longer has, refuses before any commit.
+    fake.clear_calls();
+    let now = digest(fake.source(path).as_bytes());
+    let missing = persist(
+        &["--expected-digest", &now, "--pairs", r#"[{"find":"return 99","replace":"x"}]"#],
+        None,
+    );
+    assert_eq!(missing.status.code(), Some(2), "{}", text(&missing));
+    assert!(text(&missing).contains("matches zero times"));
+    fake.set_source(path, "return {}\n");
+    let changed = persist(
+        &["--expected-digest", &now, "--pairs", r#"[{"find":"return","replace":"x"}]"#],
+        None,
+    );
+    assert_eq!(changed.status.code(), Some(2), "{}", text(&changed));
+    assert!(text(&changed).contains("digest-mismatch"));
+    assert!(fake.calls().iter().all(|c| c.starts_with("read:")));
+    assert_eq!(fake.source(path), "return {}\n");
+
+    // Malformed requests never reach Studio.
+    fake.clear_calls();
+    for extra in [
+        vec!["--expected-digest", "nope", "--source", "x"],
+        vec!["--expected-digest", now.as_str()],
+        vec!["--expected-digest", now.as_str(), "--source", "x", "--pairs", "[]"],
+        vec!["--expected-digest", now.as_str(), "--source", "-", "--pairs", "-"],
+    ] {
+        let result = persist(&extra, Some(b"x"));
+        assert!(!result.status.success(), "accepted {extra:?}");
+    }
+    assert!(fake.calls().is_empty());
+    assert_empty(cwd.path());
 }
 
 #[test]
@@ -406,141 +503,108 @@ fn hot_reload_singleton_patch_undo_and_refused_pairs() {
     let Some(lute) = lute_or_unrun("singleton hot reload fixture") else {
         return;
     };
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = cwd.path();
     let old = "local m = { Count = 0 }\nfunction m:Price()\n\treturn 10\nend\nfunction m:Buy()\n\tself.Count += 1\n\treturn self:Price()\nend\nreturn m\n";
     let patched = old.replace("return 10", "return 25");
     let second = old.replace("return 10", "return 30");
-    fs::write(root.join("expected.luau"), old).unwrap();
-    fs::write(root.join("target.json"), r#"["ReplicatedStorage", "Shop"]"#).unwrap();
-    let pairs = |name: &str, find: &str, replace: &str| {
-        let path = root.join(format!("{name}.json"));
-        fs::write(
-            &path,
-            serde_json::json!([{"find": find, "replace": replace}]).to_string(),
-        )
-        .unwrap();
-        path
+    let expected = digest(old.as_bytes());
+    let target = r#"["ReplicatedStorage", "Shop"]"#;
+    let pairs = |find: &str, replace: &str| json!([{"find": find, "replace": replace}]).to_string();
+    let base = |action: &str| -> Vec<String> {
+        ["studio", "reload", action, "--side", "Server", "--session", "HRS"]
+            .map(String::from)
+            .to_vec()
     };
-    let out = root.join("command.luau");
-    let base = |action: &str| {
-        vec![
-            "studio".to_string(),
-            "reload".into(),
-            action.into(),
-            "--side".into(),
-            "Server".into(),
-            "--session".into(),
-            "HRS".into(),
-            "--output".into(),
-            out.to_str().unwrap().into(),
-        ]
-    };
-    let target = root.join("target.json");
-    let expected = root.join("expected.luau");
-    let with_target = |action: &str, extra: &[String]| {
-        let mut args = base(action);
-        args.extend(["--path-file".into(), target.to_str().unwrap().into()]);
-        args.extend_from_slice(extra);
+    let gen = |args: Vec<String>, stdin: Option<&[u8]>| {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        generate(&args, &out)
+        generate_in(dir, &args, stdin)
     };
-    let patch = |revision: &str, pairs: &Path| {
+    let with_target = |action: &str, extra: &[&str], stdin: Option<&[u8]>| {
+        let mut args = base(action);
+        args.extend(["--path".into(), target.into()]);
+        args.extend(extra.iter().map(|s| s.to_string()));
+        gen(args, stdin)
+    };
+    // Pairs arrive on stdin, the way an MCP client or agent pipes them.
+    let patch = |revision: &str, pairs: &str| {
         with_target(
             "patch",
             &[
-                "--mode".into(),
-                "singleton".into(),
-                "--pairs".into(),
-                pairs.to_str().unwrap().into(),
-                "--expected".into(),
-                expected.to_str().unwrap().into(),
-                "--revision".into(),
-                revision.into(),
-                "--audited".into(),
+                "--mode", "singleton", "--pairs", "-", "--expected-digest", &expected,
+                "--revision", revision, "--audited",
             ],
+            Some(pairs.as_bytes()),
         )
     };
-    let undo = |revision: &str| with_target("undo", &["--revision".into(), revision.into()]);
-    let bootstrap = {
-        let args = base("bootstrap");
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        generate(&args, &out)
-    };
-    let poll = {
-        let args = base("poll");
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        generate(&args, &out)
-    };
-    let first = pairs("first", "return 10", "return 25");
+    let undo = |revision: &str| with_target("undo", &["--revision", revision], None);
     let commands = [
-        ("bootstrap", bootstrap),
-        ("poll", poll),
-        ("status", with_target("status", &[])),
-        ("patch", patch("0", &first)),
+        ("bootstrap", gen(base("bootstrap"), None)),
+        ("poll", gen(base("poll"), None)),
+        ("status", with_target("status", &[], None)),
+        ("patch", patch("0", &pairs("return 10", "return 25"))),
         ("undo", undo("1")),
-        ("zero", patch("2", &pairs("zero", "return 99", "return 1"))),
-        ("many", patch("2", &pairs("many", "self", "this"))),
-        ("second", patch("2", &pairs("second", "return 10", "return 30"))),
+        ("zero", patch("2", &pairs("return 99", "return 1"))),
+        ("many", patch("2", &pairs("self", "this"))),
+        ("second", patch("2", &pairs("return 10", "return 30"))),
         ("undo3", undo("3")),
     ];
     let generated = commands.iter().find(|(n, _)| *n == "patch").unwrap();
     assert!(generated.1.contains("PatchCore.ApplyPairs(BaseSource, Pairs)"));
+    assert!(generated.1.contains(&format!("local ExpectedDigest = \"{expected}\"")));
     before(
         &generated.1,
         "PatchCore.ApplyPairs(BaseSource, Pairs)",
         "local Candidate = Target:Clone()",
     );
-    // Singleton mode takes pairs, not a whole source file, and rejects malformed pairs.
-    let invalid = pairs("invalid", "", "x");
+    // Singleton mode takes pairs, not a whole source, and rejects malformed pairs.
     let mut args = base("patch");
     args.extend(
         [
-            "--path-file",
-            target.to_str().unwrap(),
-            "--mode",
-            "singleton",
-            "--pairs",
-            invalid.to_str().unwrap(),
-            "--expected",
-            expected.to_str().unwrap(),
-            "--revision",
-            "0",
-            "--audited",
+            "--path", target, "--mode", "singleton", "--pairs", "-", "--expected-digest",
+            &expected, "--revision", "0", "--audited",
         ]
         .map(String::from),
     );
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    assert!(!run(&refs).status.success(), "empty find accepted");
-    let mut with_source = args.clone();
-    let pos = with_source.iter().position(|a| a == "--pairs").unwrap();
-    with_source[pos + 1] = first.to_str().unwrap().into();
-    with_source.extend(["--source".into(), expected.to_str().unwrap().into()]);
-    let refs: Vec<&str> = with_source.iter().map(String::as_str).collect();
-    assert!(!run(&refs).status.success(), "singleton with --source accepted");
+    let invalid = pairs("", "x");
+    assert!(
+        !run_in(Some(dir), &refs, Some(invalid.as_bytes())).status.success(),
+        "empty find accepted"
+    );
+    let mut with_source = refs.clone();
+    with_source.extend(["--source", "return {}"]);
+    let first = pairs("return 10", "return 25");
+    assert!(
+        !run_in(Some(dir), &with_source, Some(first.as_bytes())).status.success(),
+        "singleton with --source accepted"
+    );
+    assert_empty(dir);
 
+    // The driver holds only harness assets; the generated commands and the module sources
+    // arrive over loopback, so no script source is written to disk.
     let core = include_str!("../tools/hot_reload/PatchCore.luau");
     let bridge = include_str!("../tools/hot_reload/Bridge.server.luau");
     let fixture = include_str!("fixtures/hot_reload_singleton.luau");
-    let quote = |s: &str| serde_json::to_string(s).unwrap();
-    let mut script = format!(
-        "local Core = (function()\n{core}\nend)()\nlocal Bridge = function(game, script, require, typeof, task)\n{bridge}\nend\nlocal commands = {{}}\n"
+    let driver = format!(
+        "local json = require(\"@std/json\")\nlocal luau = require(\"@std/luau\")\nlocal net = require(\"@std/net\")\nlocal ARGS = {{ ... }}\nlocal response = net.request(ARGS[3] .. \"/input\")\nassert(response.ok, \"loopback input unavailable\")\nlocal input = json.deserialize(response.body) :: any\nlocal Core = (function()\n{core}\nend)()\nlocal Bridge = function(game, script, require, typeof, task)\n{bridge}\nend\nlocal commands = {{}}\nfor name, code in input.commands do\n\tif type(name) == \"string\" then\n\t\tcommands[name] = luau.load(luau.compile(\"return function(game, Instance)\\n\" .. code .. \"\\nend\"), name, setmetatable({{}}, {{ __index = _G }}))()\n\tend\nend\nlocal run = (function()\n{fixture}\nend)()\nrun(Core, Bridge, commands, input.old, input.patched, input.second)\n"
     );
-    for (name, code) in &commands {
-        script.push_str(&format!(
-            "commands[{}] = function(game, Instance)\n{code}\nend\n",
-            quote(name)
-        ));
-    }
-    script.push_str(&format!(
-        "local run = (function()\n{fixture}\nend)()\nrun(Core, Bridge, commands, {}, {}, {})\n",
-        quote(old),
-        quote(&patched),
-        quote(&second)
-    ));
-    let path = root.join("singleton.luau");
-    fs::write(&path, script).unwrap();
-    let text = lute_run(&lute, &path);
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("singleton_driver.luau");
+    fs::write(&path, driver).unwrap();
+    let input = json!({
+        "commands": commands.iter().map(|(n, c)| (n.to_string(), json!(c))).collect::<serde_json::Map<_, _>>(),
+        "old": old, "patched": patched, "second": second,
+    });
+    let result = rblx_harness::studio_write::run_lute_loopback(
+        &lute,
+        &path,
+        &input,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    let text = format!("{}{}", result.stdout, result.stderr);
+    assert!(result.success, "{text}");
     for marker in [
         "HRS patch pass",
         "HRS undo pass",
@@ -549,82 +613,6 @@ fn hot_reload_singleton_patch_undo_and_refused_pairs() {
     ] {
         assert!(text.contains(marker), "{marker}: {text}");
     }
-}
-
-#[test]
-fn argon_status_digest_luau_reports_edit_source_mismatch() {
-    let Some(lute) = lute_or_unrun("Argon digest fixture") else {
-        return;
-    };
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let packages = root.join("shared/src/ReplicatedStorage/Packages");
-    fs::create_dir_all(packages.join("Folder")).unwrap();
-    fs::write(
-        root.join("Main.project.json"),
-        r#"{"name":"Main","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"shared/src/ReplicatedStorage"}}}"#,
-    )
-    .unwrap();
-    fs::write(packages.join("Same.luau"), "return 1\r\n").unwrap();
-    fs::write(packages.join("Edited.luau"), "return 2\n").unwrap();
-    fs::write(packages.join("Folder/init.luau"), "return 3\n").unwrap();
-    fs::write(packages.join("Absent.server.luau"), "print(4)\n").unwrap();
-    let out = root.join("digest.luau");
-    let state = root.join("argon-state");
-    let result = Command::new(env!("CARGO_BIN_EXE_harness"))
-        .args(["--root", root.to_str().unwrap(), "argon", "status", "--digest-luau"])
-        .arg(&out)
-        .env("ARGON_STATE_DIR", &state)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(
-        result.status.success(),
-        "{stdout}{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let status: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(status["studioConnected"], false, "{status}");
-    assert_eq!(status["digestLuau"]["scripts"], 4, "{status}");
-    let code = fs::read_to_string(&out).unwrap();
-    let fake = r#"
-local function node(class, name, source)
-	return { class = class, Name = name, Source = source, children = {} }
-end
-local game = node("DataModel", "game")
-local methods = {}
-local function add(parent, child)
-	parent.children[child.Name] = child
-	child.Parent = parent
-	return setmetatable(child, { __index = methods })
-end
-setmetatable(game, { __index = methods })
-function methods:FindFirstChild(name) return self.children[name] end
-function methods:IsA(class) return class == "LuaSourceContainer" and self.class ~= "Folder" or self.class == class end
-function methods:GetFullName() return self.Parent and self.Parent ~= game and self.Parent:GetFullName() .. "." .. self.Name or self.Name end
-function methods:GetService(name)
-	if name == "RunService" then
-		return { IsStudio = function() return true end, IsRunning = function() return false end }
-	end
-	return self.children[name]
-end
-local storage = add(game, node("ReplicatedStorage", "ReplicatedStorage"))
-local packages = add(storage, node("Folder", "Packages"))
-add(packages, node("ModuleScript", "Same", "return 1\n"))
-add(packages, node("ModuleScript", "Edited", "return 2 -- edited in Studio\n"))
-add(packages, node("ModuleScript", "Folder", "return 3\n"))
-"#;
-    let script = root.join("run.luau");
-    fs::write(
-        &script,
-        format!("{fake}\nlocal report = (function(game)\n{code}\nend)(game)\nprint(report.Status, report.Checked, report.Matched, report.MismatchCount, report.MissingCount, report.Mismatched[1].File, report.Missing[1])\n"),
-    )
-    .unwrap();
-    let text = lute_run(&lute, &script);
-    assert!(
-        text.contains("mismatch\t4\t2\t1\t1\tshared/src/ReplicatedStorage/Packages/Edited.luau\tshared/src/ReplicatedStorage/Packages/Absent.server.luau"),
-        "{text}"
-    );
 }
 
 #[test]
@@ -652,4 +640,138 @@ fn jest_codec_source_digests_round_trip_to_the_decoder() {
         source.digest,
         rblx_harness::source_digest::digest(b"return 1\nreturn 2")
     );
+}
+
+#[test]
+fn runner_keeps_the_first_failure_and_only_formats_recorded_reasons() {
+    let Some(lute) = lute_or_unrun("Runner failures") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("runner.luau");
+    let codec = include_str!("../shared/test_support/Codec.luau");
+    let runner = include_str!("../shared/test_support/Runner.luau");
+    let fixture = r#"
+local attributes = { Ready = true, Collected = true }
+local driver = { Name = "Driver" }
+function driver:GetAttribute(name) return attributes[name] end
+function driver:SetAttribute(name, value) attributes[name] = value end
+local function run(id, workload)
+    attributes.RunId = id
+    return Runner.run(driver, {id = id, workload = workload})
+end
+
+run("failure", function(context)
+    context:check(true, function() error("a passing reason was evaluated") end)
+    context:check(false, function() return "Example.Module:42: FIRST the relevant detail\nignored trace" end, "FIRST")
+    context:within("DISTANCE", 15, 10, 2)
+    context:check(false, "LAST detail", "LAST")
+end)
+run("passing", function(context)
+    context:within("DISTANCE", 11, 10, 2)
+end)
+run("bounded", function(context)
+    for i = 1, 17 do
+        context:check(false, function()
+            assert(i < 17, "a dropped reason was evaluated")
+            return "bounded"
+        end)
+    end
+end)
+"#;
+    fs::write(&script, format!(
+        "local Codec = (function()\n{codec}\nend)()\nlocal game = {{GetService = function() return {{IsServer = function() return true end}} end}}\nlocal script = {{Parent = {{Codec = Codec, MicroProfilerCapture = {{}}}}}}\nlocal require = function(value) return value end\nlocal task = {{spawn = function(fn) local thread = coroutine.create(fn) assert(coroutine.resume(thread)) return thread end}}\nlocal Runner = (function()\n{runner}\nend)()\n{fixture}"
+    )).unwrap();
+    let output = lute_run(&lute, &script);
+    let mut collector = rblx_harness::buffer::Collector::new(None);
+    collector.feed(&output);
+    let records = collector.finish().unwrap();
+    let result = &records[0].result;
+    assert_eq!(result.failed, 3);
+    assert_eq!(result.reason, "FIRST the relevant detail");
+    assert_eq!(result.failures.len(), 3);
+    assert_eq!(result.failures[1].id, "DISTANCE");
+    assert_eq!(result.failures[1].reason, "DISTANCE Δ=5 limit 2");
+    let passing = output
+        .lines()
+        .find(|line| line.contains("|passing|"))
+        .unwrap();
+    let v1_len = b"HTB1\nR\tpassing\tpass\t1\t0\t0\t-\n".len();
+    assert_eq!(
+        passing.split('|').nth(7).unwrap().parse::<usize>().unwrap(),
+        v1_len
+    );
+    assert!(records[1].result.failures.is_empty());
+    assert_eq!(records[2].result.failed, 17);
+    assert_eq!(records[2].result.failures.len(), 16);
+}
+
+#[test]
+fn studio_map_records_the_open_place_and_refuses_local_or_unsaved_places() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("game");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("manifest.json"),
+        r#"{"schema":1,"places":["Lobby","Match"],"assets":[]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("AGENTS.md"), "# Game\n\n## places\n\n- Lobby\n- Match\n").unwrap();
+    let state = tmp.path().join("studio.json");
+    let write_state = |studio: Value| {
+        let mut value = json!({"place_id": 1001, "scripts": []});
+        if !studio.is_null() {
+            value["studios"] = json!([studio]);
+        }
+        fs::write(&state, value.to_string()).unwrap();
+    };
+    let cmd = format!(
+        "/usr/bin/python3 '{}' '{}'",
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/lsp/fake_studio.py")
+            .display(),
+        state.display()
+    );
+    let root_arg = root.to_str().unwrap();
+    let map = |name: &str| {
+        let out = run(&["--root", root_arg, "studio", "map", name, "--mcp-cmd", &cmd]);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), text)
+    };
+    let agents = || fs::read_to_string(root.join("AGENTS.md")).unwrap();
+
+    write_state(Value::Null);
+    let (code, text) = map("Arena");
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("map|REFUSED|Arena is not a manifest place"), "{text}");
+
+    let (code, text) = map("Lobby");
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(text.trim(), "place|Lobby|1001|universe=1|added");
+    assert!(agents().contains("## places\n\nLobby|1001\n- Match\n"), "{}", agents());
+    let (code, text) = map("Lobby");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.ends_with("|unchanged\n"), "{text}");
+
+    // One PlaceId names one place.
+    let (code, text) = map("Match");
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("map|REFUSED|PlaceId 1001 is already mapped to Lobby"), "{text}");
+
+    // Local files and unsaved places are refused before AGENTS.md changes.
+    let before = agents();
+    for (studio, cause) in [
+        (json!({"id": "fake", "placeId": 2002, "file": "/tmp/Match.rbxl"}), "local-place"),
+        (json!({"id": "fake", "placeId": 2002, "persistedToCloud": false}), "unsaved-place"),
+    ] {
+        write_state(studio);
+        let (code, text) = map("Match");
+        assert_eq!(code, Some(2), "{text}");
+        assert!(text.contains(&format!("map|REFUSED|{cause}")), "{text}");
+        assert_eq!(agents(), before);
+    }
 }

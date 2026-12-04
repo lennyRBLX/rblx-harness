@@ -28,7 +28,7 @@ const RULES: &[(&str, &str)] = &[
     ),
     (
         "Validation and build",
-        r"run_verify\.py|lint_driver|style_assess|deny_scan|luau-lsp|luau-analyze|\bpytest\b|\bunittest\b|argon (?:build|sourcemap)|project_gate\.py|compileall|py_compile",
+        r"run_verify\.py|lint_driver|style_assess|deny_scan|luau-lsp|luau-analyze|\bpytest\b|\bunittest\b|project_gate\.py|compileall|py_compile",
     ),
     (
         "Rules and skill retrieval",

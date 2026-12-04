@@ -12,9 +12,9 @@
 
 ## Loop
 
-Generate Luau with `harness studio source` and `harness studio reload <action> --side <Server|Client> --session <id> --output <file>`. Run it through Roblox Studio MCP `execute_luau` on the selected `studio_id` and matching `datamodel_type`.
+Print Luau with `harness studio source snapshot` and `harness studio reload <action> --side <Server|Client> --session <id>`. Pass `--path`, `--source` and `--pairs` inline or as `-` on stdin, never as files. Run the printed Luau through Roblox Studio MCP `execute_luau` on the selected `studio_id` and matching `datamodel_type`.
 
-1. Snapshot the target's stored and editor source. Reconcile any draft so both match the file passed as `--expected`. Pass `--audited` after auditing the module and its callers.
+1. Snapshot the target's digests. When `DraftMatches` is false, reconcile the draft and snapshot again. Pass `StoredDigest` as `--expected-digest`, and pass `--audited` after auditing the module and its callers.
 2. Bootstrap a bridge in each affected datamodel once per playtest and poll until `Ready`. Use a new session ID per playtest with 1–48 ASCII letters, digits, underscores or hyphens. The folder is `__HarnessHotReload_<id>` under `ServerScriptService` on the server or the local player's `PlayerScripts` on the client. Bootstrap for a new player and recheck the bridge after reconnecting.
 3. Read the target's `Revision` and `CanUndo` with `status`. Submit a patch at that revision. Run one mutation request at a time per bridge and poll its `RequestId` until `Applied`, `Failed` or `TimedOut`.
 4. After `Applied`, exercise the failing behavior through its game caller on each affected side and client, then rerun the reproduction.
@@ -24,5 +24,5 @@ Generate Luau with `harness studio source` and `harness studio reload <action> -
 ## Persist
 
 - The runtime target's source stays unchanged. Keep the bridge and candidates out of persistent source.
-- Let the playtest finish before writing the accepted source to disk in stopped Edit. Take fresh stored and editor snapshots, reconcile conflicts, then write. Copy accepted runtime property changes to their Edit templates.
+- Let the playtest finish, then persist in stopped Edit. Snapshot the Edit target and pass its `StoredDigest` to `harness studio source persist --studio-id <id> --path <json> --expected-digest <digest>` with the accepted `--pairs` or `--source`. It writes through one batch-writer commit, which refuses when the digest or editor draft changed. Use `multi_edit` with the same pairs for edits outside one target. Copy accepted runtime property changes to their Edit templates.
 - Close the fix with one fresh-Play run of the reproduction and affected specs to cover startup and fresh state.

@@ -9,7 +9,7 @@ local lib = require("../stylelib")
 
 local name = "WRIT32"
 
-local SERVER_PATHS = { "ServerScriptService/", "ServerStorage/", ".server.luau", ".server.lua" }
+local SERVER_PATHS = { "ServerScriptService/", "ServerStorage/", "ClassName=Script" }
 
 local function lint(ast, sourcepath, context)
 	if lib.inPaths(sourcepath, SERVER_PATHS) then

@@ -97,6 +97,24 @@ fn assert_cleanup_hooks(doc: &Value) {
     }
 }
 
+fn assert_session_start_hook(doc: &Value) {
+    let entries = doc["hooks"]["SessionStart"].as_array().unwrap();
+    let ours: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry["hooks"][0]["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("hook") && c.contains("session-start"))
+        })
+        .collect();
+    assert_eq!(
+        ours.len(),
+        1,
+        "one session-start hook expected: {entries:?}"
+    );
+    assert_eq!(ours[0]["hooks"][0]["timeout"], 60);
+}
+
 fn assert_mcp_registration(root: &Path, expected_exe: &Path) {
     let codex: Value = toml::from_str(&read(root, ".codex/config.toml")).unwrap();
     let claude = json_file(root, ".mcp.json");
@@ -141,6 +159,7 @@ fn harness_setup_rebuilds_ignored_codex_and_claude_code_support_and_all_source_s
     assert_cleanup_hooks(&json_file(root, ".codex/hooks.json"));
     let settings = json_file(root, ".claude/settings.json");
     assert_cleanup_hooks(&settings);
+    assert_session_start_hook(&settings);
     assert_eq!(settings["env"]["MAX_MCP_OUTPUT_TOKENS"], "6000");
     for skill in [
         "rblx-debug",
@@ -188,7 +207,7 @@ fn project_setup_installs_shared_rules_and_preserves_tool_reference() {
         assert!(agents.contains(section), "missing {section}");
     }
     assert!(agents.ends_with("# Local instructions\n\nKeep this.\n"));
-    let pointers = "[TOOLS.md](TOOLS.md) indexes project and harness commands; read the entry a task needs.\n[PACKAGES.md](PACKAGES.md) indexes shared modules and public types; check it before writing a helper.\n\n";
+    let pointers = "[TOOLS.md](TOOLS.md) indexes project and harness commands; read the entry a task needs.\nSearch shared modules and public types with `lsp_symbols` before writing a helper.\n\n";
     assert!(agents.contains(pointers));
     assert!(!agents.lines().any(|line| line == "@TOOLS.md"));
     assert_eq!(read(root, "CLAUDE.md"), "@AGENTS.md\n");
@@ -196,8 +215,8 @@ fn project_setup_installs_shared_rules_and_preserves_tool_reference() {
     let tools = read(root, "TOOLS.md");
     assert!(tools.contains("rblx-harness/TOOLS.md#conventions"));
     assert!(tools.contains("<!-- BEGIN rblx-harness tools -->\n## harness\n"));
-    assert!(tools.contains("| Find code | `find_function` | Use before writing a helper"));
-    assert!(read(root, "PACKAGES.md").starts_with("# Packages\n"));
+    assert!(tools.contains("| Find code | `project_inspect` |"));
+    assert!(!root.join("PACKAGES.md").exists());
     let customized = format!("{tools}\n## Project tool\n");
     put(root, "TOOLS.md", &customized);
 
@@ -231,43 +250,23 @@ fn project_setup_installs_shared_rules_and_preserves_tool_reference() {
 }
 
 #[test]
-fn project_setup_preserves_alternate_module_forms() {
+fn project_setup_links_no_module_files() {
     let dir = project();
     let root = dir.path();
     put(
         root,
         "manifest.json",
-        r#"{"places":["Lobby"],"assets":["services"]}"#,
+        r#"{"places":["Lobby"],"assets":["packages","services","controllers"]}"#,
     );
-    let services = root.join("shared/src/ServerScriptService/Services");
-    let overrides = ["Updates.luau", "Payments/init.luau", "PlayerData.luau"];
-    for path in overrides {
-        put(&services, path, "return {}\n");
-    }
-
     let output = stdout(command(
         root,
         &["setup", "--project", root.to_str().unwrap(), "--from-state"],
         &[],
     ));
-
-    for path in ["Updates", "Payments.luau", "PlayerData"] {
-        assert!(
-            matches!(fs::symlink_metadata(services.join(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound),
-            "setup created {path}"
-        );
+    for absent in ["shared", "places", "plugins"] {
+        assert!(!root.join(absent).exists(), "{absent}");
     }
-    for path in overrides {
-        assert_eq!(read(&services, path), "return {}\n");
-    }
-    let ignore = read(&services, ".gitignore");
-    for name in ["Updates", "Payments.luau", "PlayerData"] {
-        assert!(!ignore.lines().any(|line| line == name), "{ignore}");
-    }
-    assert!(output
-        .lines()
-        .any(|line| line.starts_with("links|services|") && line.ends_with("|preserved=3")));
+    assert!(!output.lines().any(|line| line.starts_with("links|")), "{output}");
 }
 
 #[test]
@@ -458,12 +457,27 @@ fn native_claude_code_settings_agents_hook_migration_and_permission_profile() {
     let root = dir.path();
     let retired = json!({"type":"command","command":"python3","args":["-B","${CLAUDE_PROJECT_DIR}/.roblox-harness/claude/hooks/adapter.py","--host","claude","--event","PreToolUse","--hook-scope","project"]});
     let custom = json!({"type":"command","command":"custom-check"});
-    put(root, ".claude/settings.json", &json!({"custom":true,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[retired,custom]}]}}).to_string());
+    put(root, ".claude/settings.json", &json!({"custom":true,"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"user-start"}]}],"PreToolUse":[{"matcher":"Bash","hooks":[retired,custom]}],"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"user-post"}]}]}}).to_string());
     setup(root);
     let doc = json_file(root, ".claude/settings.json");
     assert_eq!(doc["custom"], true);
     assert_eq!(doc["hooks"]["PreToolUse"][0]["hooks"], json!([custom]));
+    // Guard 5: one harness PostToolUse hook checks each Studio multi_edit; the user's stays.
+    let post = doc["hooks"]["PostToolUse"].as_array().unwrap();
+    assert_eq!(post[0]["hooks"][0]["command"], "user-post", "{post:?}");
+    let ours: Vec<_> = post
+        .iter()
+        .filter(|e| e["matcher"] == "^mcp__Roblox_Studio__multi_edit$")
+        .collect();
+    assert_eq!(ours.len(), 1, "{post:?}");
+    let hook = ours[0]["hooks"][0]["command"].as_str().unwrap();
+    assert!(hook.ends_with("check studio --changed"), "{hook}");
     assert_cleanup_hooks(&doc);
+    assert_session_start_hook(&doc);
+    assert_eq!(
+        doc["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "user-start"
+    );
     agent_names(root, "claude", "md");
     assert!(!root.join(".claude/skills/rblx-new-game").exists());
     let first = read(root, ".claude/settings.json");
@@ -518,4 +532,77 @@ fn setup_reports_a_stale_harness_binary_with_the_install_command() {
     filetime::set_file_mtime(checkout.join("tools/bin/lute"), new).unwrap();
     assert_eq!(rblx_harness::setup::stale_binary(&checkout, &installed), None);
     assert_eq!(rblx_harness::setup::stale_binary(&checkout, &temp.path().join("absent")), None);
+}
+
+#[test]
+fn studio_setup_emits_only_manifest_and_guidance_files() {
+    let dir = project();
+    let root = dir.path();
+    put(
+        root,
+        "manifest.json",
+        r#"{"schema":1,"places":["Lobby","Match"],"assets":["packages","plugins"],"services":"shared: Combat","controllers":"none"}"#,
+    );
+    let before: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let out = stdout(command(
+        root,
+        &[
+            "setup",
+            "--project",
+            root.to_str().unwrap(),
+            "--from-state",
+        ],
+        &[],
+    ));
+    assert!(out.contains("setup-project|READY|places=Lobby,Match|assets=packages"), "{out}");
+    assert!(
+        out.contains("setup-project|NEXT|open Lobby in Studio and run: harness studio map Lobby"),
+        "{out}"
+    );
+    assert!(!out.contains("PACKAGES.md"), "{out}");
+    let mut project_files: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !before.contains(n) && !n.starts_with('.') || n == ".gitignore")
+        .collect();
+    project_files.sort();
+    assert_eq!(
+        project_files,
+        [".gitignore", "AGENTS.md", "CLAUDE.md", "README.md", "TOOLS.md"]
+    );
+    for absent in ["shared", "places", "tests", "plugins", "PACKAGES.md"] {
+        assert!(!root.join(absent).exists(), "{absent}");
+    }
+    let manifest = json_file(root, "manifest.json");
+    assert!(manifest["layout"].is_null(), "{manifest}");
+    assert_eq!(manifest["assets"], json!(["packages"]));
+    let agents = read(root, "AGENTS.md");
+    assert!(!agents.contains("[PACKAGES.md](PACKAGES.md)"), "{agents}");
+    assert!(agents.contains("## places\n\n- Lobby\n- Match"), "{agents}");
+    assert!(root.join(".roblox").is_file());
+    assert_session_start_hook(&json_file(root, ".claude/settings.json"));
+
+    // Rerunning is stable, a manifest that still names the old layout is read harmlessly, and
+    // the retired flag is refused.
+    let mut manifest = manifest;
+    manifest["layout"] = json!("studio");
+    put(root, "manifest.json", &manifest.to_string());
+    let again = stdout(command(
+        root,
+        &["setup", "--project", root.to_str().unwrap(), "--from-state"],
+        &[],
+    ));
+    assert!(again.contains("setup-project|READY|places=Lobby,Match"), "{again}");
+    assert!(!root.join("places").exists());
+    let retired = Command::new(BIN)
+        .arg("--root")
+        .arg(root)
+        .args(["setup", "--project", root.to_str().unwrap(), "--from-state", "--studio"])
+        .env("RBLX_HARNESS_TESTING", "1")
+        .output()
+        .unwrap();
+    assert!(!retired.status.success());
 }

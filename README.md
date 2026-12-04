@@ -1,7 +1,8 @@
 # rblx-harness
 
-Set up this repository for Codex and Claude Code. Rust 1.89+ and Cargo, plus
-symlink support, are required.
+Set up this repository for Codex and Claude Code. Rust 1.89+ and Cargo are
+required. Project scripts live only in Roblox Studio places and Roblox Packages;
+agents read and edit them through the Roblox Studio MCP.
 
 ## This checkout
 
@@ -16,10 +17,15 @@ The command installs skills and agents for both hosts. Codex uses `.agents/skill
 `.codex/agents`, and `AGENTS.md`. Claude Code uses `.claude/skills`,
 `.claude/agents`, and `CLAUDE.md`, which imports `AGENTS.md`.
 
-Both setup modes install pinned Lute 1.0.0, Argon 2.0.29 and Luau LSP 1.70.1
-in `tools/bin`. Setup verifies each downloaded archive's SHA-256.
-Automatic binaries are available for macOS arm64, Linux arm64/x86_64, and
-Windows x86_64. Other targets use matching tools already on `PATH`.
+Both setup modes install pinned Lute 1.0.0 in `tools/bin` and verify the
+downloaded archive's SHA-256. Automatic binaries are available for macOS arm64,
+Linux arm64/x86_64, and Windows x86_64. Other targets use a matching `lute`
+already on `PATH`.
+
+Project setup, Claude Code's `SessionStart` hook and the `rblx_harness` MCP
+server install the custom luau-lsp from `tools/luau-lsp/` to
+`~/.local/bin/luau-lsp` and its companion plugin to the Roblox Plugins folder.
+Only a macOS arm64 build is supplied.
 
 ## Existing project
 
@@ -32,9 +38,11 @@ harness setup --project . --from-state
 ```
 
 Setup refreshes the shared rules in `AGENTS.md` and creates a project `TOOLS.md`
-if missing. Claude Code imports the same rules.
+if missing. Claude Code imports the same rules. Then, with each cloud-saved
+place open in Studio, run `harness studio organize --place <Place>`; it builds
+the folders and entry scripts and pushes the selected harness assets.
 
-The `packages` asset installs MicroProfiler at `ReplicatedStorage.Packages.MicroProfiler`.
+The `packages` asset pushes MicroProfiler to `ReplicatedStorage.Packages.MicroProfiler`.
 See the [profile tools](TOOLS.md#profile) for capture and analysis.
 
 ## Build cleanup

@@ -2,11 +2,11 @@ interface:
   display_name: "Roblox Review"
   short_description: "Review Roblox changes and implementation plans"
   default_prompt: >-
-    Use $rblx-review to run `harness check source --only style` on every changed Luau path first.
+    Use $rblx-review to run `harness check studio --only style` on every changed script first.
     Report each checker error as a finding, give each advisory a verdict, and rely on the checker alone for its rules.
     If it is unavailable, report the check as unrun and continue.
     In step 2, read the source for the remaining Luau style rules and check changed specs against
     `shared/skills/rblx-test/references/practice.md`. Report a missing test for any changed action
-    or remote as a finding. Report a new module or helper that duplicates one in `PACKAGES.md`
-    or found by `find_function` as a finding. Then review correctness, security, lifecycle, and performance.
-    Give each finding a path, line, rule ID, impact, and correction.
+    or remote as a finding. Report a new module or helper that duplicates one found by
+    `lsp_symbols` as a finding. Then review correctness, security, lifecycle, and performance.
+    Give each finding an instance path, line, rule ID, impact, and correction.

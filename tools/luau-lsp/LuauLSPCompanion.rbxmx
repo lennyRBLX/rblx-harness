@@ -1,0 +1,1555 @@
+<roblox version="4">
+  <Item class="Script" referent="RBX1">
+    <Properties>
+      <string name="Name">LuauLanguageServer</string>
+      <ProtectedString name="Source"><![CDATA[--!strict
+
+--- Luau Language Server Plugin
+--- Main entry point for the Roblox Studio plugin.
+---
+--- This plugin connects to an external Luau Language Server to provide
+--- enhanced IDE features. It tracks changes to the DataModel and sends
+--- updates to the language server for accurate autocompletion and analysis.
+---
+--- For setup instructions, see:
+--- https://github.com/JohnnyMorganz/luau-lsp
+
+assert(plugin, "This code must run inside of a plugin")
+if game:GetService("RunService"):IsRunning() then
+	return
+end
+
+local Assets = require(script.Assets)
+local InstanceTracker = require(script.InstanceTracker)
+local LSPManager = require(script.LSPManager)
+local Log = require(script.Utils.Log)
+local Settings = require(script.Settings)
+
+local toolbar = plugin:CreateToolbar("Luau")
+
+--#region Setup
+
+--- Create the settings manager
+local settings = Settings.new(script.Settings.DefaultSettings)
+
+--- Create the instance tracker with an include checker that uses current settings
+local instanceTracker = InstanceTracker.new(function(): { Instance }
+	return settings:get("include")
+end)
+
+--- Create the LSP manager with injected dependencies
+local lspManager = LSPManager.new(settings, instanceTracker)
+
+--- Handle settings changes by updating the LSP connection.
+--- If already connected, silently reconnect with new settings.
+settings.onChanged:connect(function()
+	Log.debug("Settings changed")
+
+	lspManager:refreshAddress()
+
+	if lspManager:isConnected() then
+		-- Silently reload with the new settings
+		Log.setLevel(Log.Level.WARN)
+
+		lspManager:disconnect()
+		lspManager:connect()
+	end
+
+	local logLevel = settings:get("logLevel")
+	if not (Log.Level :: { [string]: number })[logLevel] then
+		Log.warn(`Invalid log level: {logLevel}. Defaulting to INFO`)
+		logLevel = "INFO"
+	end
+
+	Log.setLevel((Log.Level :: { [string]: number })[logLevel])
+end)
+
+--- Initialize all systems
+settings:init()
+lspManager:init()
+
+-- Auto-connect if set.
+local shouldAutoConnect = settings:get("startAutomatically") or settings:get("usePlaceIdPort")
+
+if shouldAutoConnect then
+	Log.debug("Starting automatically")
+	lspManager:autoConnect()
+end
+
+-- Keep retrying until a server for this place answers, and reconnect after it restarts
+lspManager:startLoop()
+
+--- Clean up connections when the plugin is unloaded.
+plugin.Unloading:Connect(function()
+	lspManager:unload()
+	settings:unload()
+end)
+
+--#endregion
+
+--#region User Interface
+
+--- Toggles the connection to the language server.
+--- Guards against toggling when settings aren't loaded.
+local function toggleConnection()
+	if not settings:isLoaded() then
+		Log.warn("Settings are not loaded, cannot toggle connection")
+		return
+	end
+
+	if lspManager:isConnected() then
+		lspManager:setPaused(true)
+		lspManager:clearDMInfo()
+		lspManager:disconnect()
+		Log.info("Disconnected; automatic reconnection paused until you connect again")
+	else
+		lspManager:setPaused(false)
+		lspManager:connect()
+	end
+end
+
+--- Main toolbar button for toggling the language server connection.
+local ConnectButton = toolbar:CreateButton(
+	"Luau Language Server Setup",
+	"Toggle Menu",
+	if lspManager:isConnected() then Assets.ConnectedIcon else Assets.Icon,
+	"Luau Language Server"
+) :: PluginToolbarButton
+ConnectButton.ClickableWhenViewportHidden = true
+ConnectButton.Click:Connect(toggleConnection)
+
+--- Update the toolbar icon based on connection state.
+lspManager.onConnectionChanged:connect(function(isConnected: boolean)
+	ConnectButton.Icon = if isConnected then Assets.ConnectedIcon else Assets.Icon
+end)
+
+--- Plugin action for keyboard shortcut support.
+local ConnectAction = plugin:CreatePluginAction(
+	"Luau Language Server Connect",
+	"Connect",
+	"Connects to Luau Language Server",
+	Assets.Icon,
+	true
+)
+ConnectAction.Triggered:Connect(toggleConnection)
+
+--- Settings button for opening the configuration module.
+local SettingsButton = toolbar:CreateButton("Settings", "Open Settings", Assets.SettingsIcon) :: PluginToolbarButton
+SettingsButton.ClickableWhenViewportHidden = true
+SettingsButton.Click:Connect(function()
+	settings:injectModule()
+	settings:edit()
+end)
+
+--#endregion
+]]></ProtectedString>
+    </Properties>
+    <Item class="ModuleScript" referent="RBX2">
+      <Properties>
+        <string name="Name">Assets</string>
+        <ProtectedString name="Source"><![CDATA[--!strict
+
+--- Asset IDs for images used in the plugin's toolbar and UI.
+--- These are Roblox asset IDs pointing to uploaded images.
+
+local Assets = {}
+
+--- Default icon
+Assets.Icon = "rbxassetid://85321628471210"
+
+--- Icon with a green square indicating connection
+Assets.ConnectedIcon = "rbxassetid://126078034992458"
+
+--- Icon for the settings button in the toolbar.
+Assets.SettingsIcon = "rbxassetid://111753866426868"
+
+return Assets
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX3">
+      <Properties>
+        <string name="Name">InstanceTracker</string>
+        <ProtectedString name="Source"><![CDATA[--!strict
+
+--- Tracks changes to Roblox Instances and notifies listeners with filtering based on include paths.
+--- Monitors name and parent property changes, as well as new descendants.
+--- Encodes Roblox Instances into a serializable format for the language server.
+
+local Log = require(script.Parent.Utils.Log)
+local Signal = require(script.Parent.Utils.Signal)
+local types = require(script.Parent.types)
+
+local InstanceTracker = {}
+InstanceTracker.__index = InstanceTracker
+
+--- Internal data structure for an InstanceTracker instance.
+type InstanceTrackerData = {
+	--- Map of tracked instances to their associated connections.
+	_connections: { [Instance]: { RBXScriptConnection } },
+	--- Function that returns the list of instances to include.
+	_getIncludeList: () -> { Instance },
+	--- Signal fired when any tracked instance changes.
+	onChanged: Signal.Signal<Instance>,
+}
+
+--- Tracks changes to Roblox Instances and notifies listeners.
+export type InstanceTracker = typeof(setmetatable({} :: InstanceTrackerData, InstanceTracker))
+
+--- Creates a new InstanceTracker instance.
+--- @param getIncludeList -- Function that returns the list of instances to include.
+--- @return InstanceTracker -- A new InstanceTracker ready to watch instances.
+function InstanceTracker.new(getIncludeList: () -> { Instance }): InstanceTracker
+	local self = {
+		_connections = {},
+		_getIncludeList = getIncludeList,
+		onChanged = Signal.new() :: Signal.Signal<Instance>,
+	}
+	return setmetatable(self, InstanceTracker)
+end
+
+--- Starts tracking changes to a specific Instance.
+--- Monitors the Name and Parent properties for changes.
+--- @param self -- The InstanceTracker instance.
+--- @param instance -- The Instance to track.
+function InstanceTracker.track(self: InstanceTracker, instance: Instance): ()
+	local nameConnection = instance:GetPropertyChangedSignal("Name"):Connect(function()
+		Log.debug(`Instance {instance:GetFullName()} name changed`)
+		self.onChanged:fire(instance)
+	end)
+	local parentConnection = instance:GetPropertyChangedSignal("Parent"):Connect(function()
+		Log.debug(`Instance {instance:GetFullName()} parent changed`)
+		self.onChanged:fire(instance)
+
+		if instance.Parent == nil or not self:shouldInclude(instance) then
+			-- Instance is no longer tracked, stop tracking it
+			self:untrack(instance)
+		end
+	end)
+	self._connections[instance] = { nameConnection, parentConnection }
+end
+
+--- Stops tracking changes to a specific Instance and its children.
+--- Disconnects all associated event connections.
+--- @param self -- The InstanceTracker instance.
+--- @param instance -- The Instance to stop tracking.
+function InstanceTracker.untrack(self: InstanceTracker, instance: Instance): ()
+	Log.debug(`Un-tracking changes for {instance:GetFullName()}`)
+
+	local connections = self._connections[instance]
+	if not connections then
+		-- We are already not tracking this instance
+		return
+	end
+
+	for _, child in instance:GetChildren() do
+		self:untrack(child)
+	end
+
+	for _, connection in connections do
+		connection:Disconnect()
+	end
+	self._connections[instance] = nil
+end
+
+--- Starts tracking all instances in the provided include list.
+--- Also watches for new descendants being added to the DataModel.
+--- @param self -- The InstanceTracker instance.
+function InstanceTracker.watchAll(self: InstanceTracker): ()
+	Log.debug("Watching changes")
+
+	-- Track initial instances
+	for _, instance in self._getIncludeList() do
+		self:track(instance)
+
+		for _, descendant in instance:GetDescendants() do
+			self:track(descendant)
+		end
+	end
+
+	-- Track new instances
+	self._connections[game] = {
+		game.DescendantAdded:Connect(function(instance)
+			if self:shouldInclude(instance) then
+				self:track(instance)
+				self.onChanged:fire(instance)
+			end
+		end),
+	}
+end
+
+--- Stops tracking all instances and clears all connections.
+--- Call this when disconnecting from the language server.
+--- @param self -- The InstanceTracker instance.
+function InstanceTracker.unwatchAll(self: InstanceTracker): ()
+	-- Collect instances first to avoid modifying table while iterating
+	local instances = {}
+	for instance in self._connections do
+		table.insert(instances, instance)
+	end
+	for _, instance in instances do
+		self:untrack(instance)
+	end
+	self._connections = {}
+end
+
+--- Determines whether an Instance should be included in the encoded tree.
+--- An instance is included if it is within, contains, or is one of the
+--- provided include paths.
+--- @param instance -- The Instance to check.
+--- @param includeList? -- The list of instances to include.
+--- @return boolean -- True if the instance should be included.
+function InstanceTracker.shouldInclude(self: InstanceTracker, instance: Instance, includeList: { Instance }?): boolean
+	-- Ignore instances that are not part of any tree
+	if instance.Parent == nil then
+		return false
+	end
+
+	-- Check if this instance is within, contains, or is an included tree
+	for _, includedInstance in (includeList or self._getIncludeList()) :: { Instance } do
+		if
+			instance == includedInstance
+			or instance:IsDescendantOf(includedInstance)
+			or instance:IsAncestorOf(includedInstance)
+		then
+			return true
+		end
+	end
+
+	-- Ignore all instances that are not explicitly included
+	return false
+end
+
+--- Verifies strings are valid UTF8
+--- @param str -- The input string.
+--- @return boolean -- Returns if its valid UTF8 or not.
+local function isValidUTF8(str: string): boolean
+	return utf8.len(str) ~= nil
+end
+
+--- Escapes one instance name as a path segment: `%`, `/`, `|` and bytes outside 32-126 become `%XX`.
+--- Matches the harness `Codec.instancePath` escaping.
+--- @param name -- The instance name.
+--- @return string -- The escaped segment.
+local function escapeSegment(name: string): string
+	return (string.gsub(name, ".", function(character: string): string
+		local byte = string.byte(character)
+		if byte < 32 or byte > 126 or character == "%" or character == "/" or character == "|" then
+			return string.format("%%%02X", byte)
+		end
+		return character
+	end))
+end
+InstanceTracker.escapeSegment = escapeSegment
+
+--- Returns the virtual file path the language server uses for a script.
+--- @param instancePath -- The escaped, `/`-joined path from the service down.
+--- @return string -- `studio/<instancePath>.luau`.
+local function virtualFilePath(instancePath: string): string
+	return `studio/{instancePath}.luau`
+end
+InstanceTracker.virtualFilePath = virtualFilePath
+
+--- Recursively encodes an Instance and its children into a serializable table.
+--- Only includes children that pass the `shouldInclude` filter.
+--- Every LuaSourceContainer gets the virtual path `studio/<escaped instance path>.luau`.
+--- @param self -- The InstanceTracker instance.
+--- @param instance -- The Instance to encode.
+--- @param includeList -- The list of instances to include.
+--- @param instancePath -- The escaped path of `instance` from its service down; nil for the DataModel.
+--- @return types.EncodedInstance -- The encoded representation.
+function InstanceTracker.encode(
+	self: InstanceTracker,
+	instance: Instance,
+	includeList: { Instance },
+	instancePath: string?
+): types.EncodedInstance
+	Log.debug(`Encoding {instance:GetFullName()}`)
+
+	local encoded: types.EncodedInstance = {
+		Name = instance.Name,
+		ClassName = instance.ClassName,
+		FilePaths = if instancePath and instance:IsA("LuaSourceContainer") then { virtualFilePath(instancePath) } else {},
+		Children = {},
+	}
+
+	for _, child in instance:GetChildren() do
+		if not self:shouldInclude(child, includeList) then
+			continue
+		end
+
+		if not isValidUTF8(instance.Name) then
+			Log.warn(`Cannot encode instance "{instance:GetFullName()}" because its name contains invalid UTF-8.`)
+			continue
+		end
+
+		local segment = escapeSegment(child.Name)
+		local childPath = if instancePath then `{instancePath}/{segment}` else segment
+		table.insert(encoded.Children, self:encode(child, includeList, childPath))
+	end
+
+	return encoded
+end
+
+--- Utility function to encode the entire DataModel into a serializable table.
+--- @param self -- The InstanceTracker instance.
+--- @return types.EncodedInstance -- The encoded representation of the DataModel.
+function InstanceTracker.encodeAll(self: InstanceTracker): types.EncodedInstance
+	return self:encode(game, self._getIncludeList(), nil)
+end
+
+--- Cleans up the InstanceTracker.
+--- Stops tracking all instances and destroys the signal.
+--- Call this when the plugin is unloading.
+--- @param self -- The InstanceTracker instance.
+function InstanceTracker.unload(self: InstanceTracker): ()
+	self:unwatchAll()
+	self.onChanged:destroy()
+end
+
+return InstanceTracker
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX4">
+      <Properties>
+        <string name="Name">LSPManager</string>
+        <ProtectedString name="Source"><![CDATA[--!strict
+local HttpService = game:GetService("HttpService")
+
+--- Manages the connection to the Luau Language Server.
+--- Handles connecting, disconnecting, and sending DataModel updates.
+
+local Debounce = require(script.Parent.Utils.Debounce)
+local InstanceTracker = require(script.Parent.InstanceTracker)
+local Log = require(script.Parent.Utils.Log)
+local PlacePort = require(script.Parent.PlacePort)
+local ServerEndpoints = require(script.Parent.ServerEndpoints)
+local Settings = require(script.Parent.Settings)
+local Signal = require(script.Parent.Utils.Signal)
+
+local LSPManager = {}
+LSPManager.__index = LSPManager
+
+--- Internal data structure for an LSPManager instance.
+type LSPManagerData = {
+	--- Whether the plugin is currently connected to the language server.
+	_connected: boolean,
+	--- The full address of the language server (e.g., "http://localhost:3667").
+	_address: string?,
+	--- Debounce controller for batching DataModel updates.
+	_sendDebounce: Debounce.Debounce?,
+	--- Debounce controller for auto connect attempts.
+	_autoConnectDebounce: Debounce.Debounce?,
+	--- Reference to the Settings instance.
+	_settings: Settings.Settings,
+	--- Reference to the InstanceTracker instance.
+	_instanceTracker: InstanceTracker.InstanceTracker,
+	--- Whether to silence warnings when the server is not found, used to avoid spam during auto connect attempts.
+	_silenceServerNotFoundWarning: boolean,
+	--- The last error reported during silent retries, so each distinct failure logs once.
+	_lastSilencedError: string?,
+	--- Whether the user disconnected manually, which pauses automatic reconnection.
+	_paused: boolean,
+	--- The server session the current tree was sent to; a new session means the server restarted.
+	_session: string?,
+	--- The thread running the reconnect and heartbeat loop.
+	_loopThread: thread?,
+	--- The connection to the DataModel's PlaceId change signal.
+	_placeIdConnection: RBXScriptConnection?,
+	--- Signal fired when connection state changes.
+	onConnectionChanged: Signal.Signal<boolean>,
+}
+
+--- Manages the connection to the Luau Language Server.
+export type LSPManager = typeof(setmetatable({} :: LSPManagerData, LSPManager))
+
+--- Creates a new LSPManager instance.
+--- @param settings -- The Settings instance for configuration.
+--- @param instanceTracker -- The InstanceTracker instance for change tracking.
+--- @return LSPManager -- A new LSPManager ready for initialization.
+function LSPManager.new(settings: Settings.Settings, instanceTracker: InstanceTracker.InstanceTracker): LSPManager
+	local self: LSPManagerData = {
+		_connected = false,
+		_address = nil,
+		_sendDebounce = nil,
+		_autoConnectDebounce = nil,
+		_settings = settings,
+		_instanceTracker = instanceTracker,
+		_silenceServerNotFoundWarning = false,
+		_paused = false,
+		_lastSilencedError = nil,
+		_session = nil,
+		_loopThread = nil,
+		_placeIdConnection = nil,
+		onConnectionChanged = Signal.new() :: Signal.Signal<boolean>,
+	}
+	return setmetatable(self, LSPManager)
+end
+
+--- Initializes the LSP manager with settings and change tracking.
+--- Must be called before any other LSPManager functions.
+--- @param self -- The LSPManager instance.
+function LSPManager.init(self: LSPManager): ()
+	self:refreshAddress()
+	self._sendDebounce = Debounce.new(0.5, function()
+		if not self._connected then
+			return
+		end
+		self:sendFullDMInfo()
+	end)
+	self._autoConnectDebounce = Debounce.new(1, function()
+		if self._connected then
+			-- Already connected, cancel
+			return
+		end
+		self._silenceServerNotFoundWarning = true
+		self:connect()
+		self._silenceServerNotFoundWarning = false
+	end)
+
+	self._instanceTracker.onChanged:connect(function(_instance: Instance): ()
+		-- TODO: Send a delta for this instance instead of resending the full tree
+		self:deferredSendFullDMInfo()
+	end)
+end
+
+--- Returns whether the plugin is currently connected to the language server.
+--- @param self -- The LSPManager instance.
+--- @return boolean -- True if connected.
+function LSPManager.isConnected(self: LSPManager): boolean
+	return self._connected
+end
+
+--- Sets the language server address from host and port components.
+--- Automatically adds the http:// protocol if not present.
+--- @param self -- The LSPManager instance.
+--- @param host -- The server hostname (e.g., "localhost" or "http://localhost").
+--- @param port -- The server port number.
+function LSPManager.setAddress(self: LSPManager, host: string, port: number): ()
+	-- Ensure host has protocol
+	if not host:match("^https?://") then
+		host = "http://" .. host
+	end
+	-- Remove trailing slash
+	host = host:gsub("/$", "")
+
+	Log.debug(`Setting LSP address to {host}:{port}`)
+	self._address = `{host}:{port}`
+end
+
+--- Returns the port this place should use: derived from game.PlaceId, or the configured port.
+--- @param self -- The LSPManager instance.
+--- @return number -- The port.
+function LSPManager.resolvePort(self: LSPManager): number
+	if self._settings:get("usePlaceIdPort") then
+		return PlacePort.forPlaceId(game.PlaceId)
+	end
+	return self._settings:get("port")
+end
+
+--- Recomputes the address from settings and the current PlaceId.
+--- @param self -- The LSPManager instance.
+function LSPManager.refreshAddress(self: LSPManager): ()
+	self:setAddress(self._settings:get("host"), self:resolvePort())
+end
+
+--- Returns the current server address.
+--- @param self -- The LSPManager instance.
+--- @return string? -- The address, or nil before init.
+function LSPManager.getAddress(self: LSPManager): string?
+	return self._address
+end
+
+--- Reads the server's identity from /info.
+--- Returns nil when the server is unreachable, or an empty table for servers without /info.
+--- @param self -- The LSPManager instance.
+--- @return { [string]: any }? -- The decoded info.
+function LSPManager._readInfo(self: LSPManager): { [string]: any }?
+	assert(self._address, "LSPManager must be initialized before use")
+	local result = ServerEndpoints.info(self._address)
+	if not result.ok then
+		if string.find(result.error, "^404") then
+			return {}
+		end
+		self:_logHttpError("Reading server info", result.error)
+		return nil
+	end
+	local ok, decoded = pcall(HttpService.JSONDecode, HttpService, result.value.Body)
+	if not ok or typeof(decoded) ~= "table" then
+		return {}
+	end
+	return decoded
+end
+
+--- Whether the server's identity matches this place. A server started for another PlaceId is refused.
+--- @param self -- The LSPManager instance.
+--- @param info -- The decoded /info response.
+--- @return boolean -- True when the server serves this place.
+function LSPManager._matchesPlace(self: LSPManager, info: { [string]: any }): boolean
+	if not self._settings:get("usePlaceIdPort") then
+		return true
+	end
+	local serverPlaceId = info.placeId
+	if typeof(serverPlaceId) == "number" and serverPlaceId ~= game.PlaceId then
+		if not self._silenceServerNotFoundWarning then
+			Log.warn(`Server on {self._address} serves PlaceId {serverPlaceId}, not {game.PlaceId}. Refusing to connect`)
+		end
+		return false
+	end
+	return true
+end
+
+--- Starts the loop that reconnects while disconnected and heartbeats while connected.
+--- Reconnection pauses after a manual disconnect until the next manual connect.
+--- @param self -- The LSPManager instance.
+function LSPManager.startLoop(self: LSPManager): ()
+	if self._loopThread then
+		return
+	end
+
+	self._placeIdConnection = game:GetPropertyChangedSignal("PlaceId"):Connect(function()
+		Log.info(`PlaceId changed to {game.PlaceId}; switching to port {self:resolvePort()}`)
+		self:disconnect()
+		self:refreshAddress()
+	end)
+
+	self._loopThread = task.spawn(function()
+		while true do
+			local interval = self._settings:get("retryInterval")
+			task.wait(if typeof(interval) == "number" and interval > 0 then interval else 2)
+
+			if self._paused or not self._settings:isLoaded() then
+				continue
+			end
+			if not (self._settings:get("usePlaceIdPort") or self._settings:get("startAutomatically")) then
+				continue
+			end
+
+			if not self._connected then
+				self._silenceServerNotFoundWarning = true
+				self:connect()
+				self._silenceServerNotFoundWarning = false
+				continue
+			end
+
+			-- Heartbeat: detect a stopped or restarted server
+			self._silenceServerNotFoundWarning = true
+			local info = self:_readInfo()
+			self._silenceServerNotFoundWarning = false
+			if info == nil then
+				Log.info(`Lost connection to {self._address}; retrying`)
+				self:disconnect()
+			elseif info.owned == true and info.isOwner ~= true then
+				Log.info(`Another Studio session took over {self._address}; retrying`)
+				self:disconnect()
+			elseif info.session ~= nil and info.session ~= self._session then
+				Log.info("Language server restarted; resending DataModel")
+				self._session = info.session
+				self:sendFullDMInfo()
+			end
+		end
+	end)
+end
+
+--- Pauses or resumes automatic reconnection.
+--- @param self -- The LSPManager instance.
+--- @param paused -- True to pause.
+function LSPManager.setPaused(self: LSPManager, paused: boolean): ()
+	self._paused = paused
+end
+
+--- Internal function to log HTTP errors with helpful context.
+--- @param self -- The LSPManager instance.
+--- @param operation -- Description of the operation that failed.
+--- @param result -- The error result from the HTTP request.
+function LSPManager._logHttpError(self: LSPManager, operation: string, result: any): ()
+	if string.find(result, "^409") then
+		-- Another Studio session owns the server; keep retrying until it releases it
+		if result ~= self._lastSilencedError then
+			self._lastSilencedError = result
+			Log.warn(`{self._address} is connected to another Studio session; waiting for it to disconnect`)
+		end
+		return
+	end
+
+	if self._silenceServerNotFoundWarning then
+		-- Retrying: an absent server is expected, and any other failure logs once until it changes
+		if result == "HttpError: ConnectFail" or result == self._lastSilencedError then
+			return
+		end
+		self._lastSilencedError = result
+		Log.warn(`{operation} on {self._address} failed: {result}`)
+		return
+	end
+
+	if result == "HttpError: ConnectFail" then
+		Log.warn(
+			`{operation} on {self._address} failed. Is luau-lsp running with '--studio-place-id {game.PlaceId}'?`
+		)
+	else
+		Log.warn(`{operation} on {self._address} failed: {result}`)
+	end
+end
+
+--- Queues an auto connect attempt. Will not warn if the server is not found.
+--- @param self -- The LSPManager instance.
+function LSPManager.autoConnect(self: LSPManager): ()
+	if self._autoConnectDebounce then
+		self._autoConnectDebounce:call()
+	end
+end
+
+--- Establishes a connection to the language server.
+--- Sends the initial DataModel tree and starts tracking changes.
+--- @param self -- The LSPManager instance.
+--- @return boolean -- True if connection was successful.
+function LSPManager.connect(self: LSPManager): boolean
+	if self._connected then
+		return true
+	end
+
+	Log.debug("Connecting to LSP")
+
+	local info = self:_readInfo()
+	if info == nil or not self:_matchesPlace(info) then
+		return false
+	end
+	if info.owned == true and info.isOwner ~= true then
+		self:_logHttpError("Connecting", "409: owned by another Studio session")
+		return false
+	end
+	self._session = info.session
+	self._lastSilencedError = nil
+
+	local success = self:sendFullDMInfo()
+	if not success then
+		return false
+	end
+
+	self._instanceTracker:watchAll()
+
+	self._connected = true
+	self.onConnectionChanged:fire(true)
+
+	Log.info(`Connected to luau-lsp on {self._address} (PlaceId {game.PlaceId})`)
+
+	return true
+end
+
+--- Disconnects from the language server.
+--- Stops tracking changes and cancels any pending updates.
+--- @param self -- The LSPManager instance.
+function LSPManager.disconnect(self: LSPManager): ()
+	if not self._connected then
+		return
+	end
+
+	Log.debug("Disconnecting from LSP")
+	self._connected = false
+	self.onConnectionChanged:fire(false)
+
+	if self._sendDebounce then
+		self._sendDebounce:cancel()
+	end
+	if self._autoConnectDebounce then
+		self._autoConnectDebounce:cancel()
+	end
+
+	self._instanceTracker:unwatchAll()
+
+	Log.info("Successfully disconnected")
+end
+
+--- Sends the complete DataModel tree to the language server.
+--- Called on initial connection and when changes are detected.
+--- @param self -- The LSPManager instance.
+--- @return boolean -- True if the send was successful.
+function LSPManager.sendFullDMInfo(self: LSPManager): boolean
+	assert(self._address, "LSPManager must be initialized before use")
+	Log.debug("Sending full DM info")
+
+	local tree = self._instanceTracker:encodeAll()
+
+	local result = ServerEndpoints.full(self._address, tree)
+
+	if not result.ok then
+		self:_logHttpError("Sending DataModel info", result.error)
+		self:disconnect()
+		return false
+	end
+
+	Log.debug("Successfully sent full DataModel info")
+
+	return true
+end
+
+--- Schedules a deferred DataModel update using debouncing.
+--- Multiple rapid changes will be batched into a single update.
+--- @param self -- The LSPManager instance.
+--- @return thread -- The scheduled task thread.
+function LSPManager.deferredSendFullDMInfo(self: LSPManager): thread
+	assert(self._sendDebounce, "LSPManager must be initialized before use")
+	Log.debug("Deferring send of DataModel info")
+	return self._sendDebounce:call()
+end
+
+--- Clears the DataModel information from the language server.
+--- @param self -- The LSPManager instance.
+--- @return boolean -- True if the clear was successful.
+function LSPManager.clearDMInfo(self: LSPManager): boolean
+	assert(self._address, "LSPManager must be initialized before use")
+	Log.debug("Clearing DM info")
+
+	local result = ServerEndpoints.clear(self._address)
+
+	if not result.ok then
+		self:_logHttpError("Clearing DataModel info", result.error)
+		return false
+	end
+
+	Log.debug("Successfully cleared DataModel info")
+
+	return true
+end
+
+--- Cleans up the LSP manager.
+--- Disconnects and destroys all signals.
+--- Call this when the plugin is unloading.
+--- @param self -- The LSPManager instance.
+function LSPManager.unload(self: LSPManager): ()
+	if self._connected then
+		-- Release the server so another Studio session can connect at once
+		self:clearDMInfo()
+	end
+	self:disconnect()
+	if self._loopThread then
+		task.cancel(self._loopThread)
+		self._loopThread = nil
+	end
+	if self._placeIdConnection then
+		self._placeIdConnection:Disconnect()
+		self._placeIdConnection = nil
+	end
+	self.onConnectionChanged:destroy()
+	self._instanceTracker:unload()
+end
+
+return LSPManager
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX5">
+      <Properties>
+        <string name="Name">PlacePort</string>
+        <ProtectedString name="Source"><![CDATA[--!strict
+
+--- Maps a PlaceId onto the localhost port a per-place luau-lsp server listens on.
+--- PlaceIds exceed the 16-bit port range, so they fold into 20000-32767, below the OS ephemeral port ranges.
+--- Keep in sync with `studioPortForPlaceId` in src/StudioPluginServer.cpp.
+
+local PlacePort = {}
+
+PlacePort.BASE = 20000
+PlacePort.SPAN = 12768
+
+--- Returns the port for a PlaceId. Unpublished places (PlaceId 0) use the base port.
+--- @param placeId -- The place's PlaceId.
+--- @return number -- The derived port.
+function PlacePort.forPlaceId(placeId: number): number
+	return PlacePort.BASE + (placeId % PlacePort.SPAN)
+end
+
+return PlacePort
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX6">
+      <Properties>
+        <string name="Name">ServerEndpoints</string>
+        <ProtectedString name="Source"><![CDATA[--!strict
+
+--- HTTP endpoints for communicating with the Luau Language Server.
+--- Handles serialization and error handling for LSP requests.
+
+local HttpService = game:GetService("HttpService")
+
+local types = require(script.Parent.types)
+
+local ServerEndpoints = {}
+
+--- Identifies this Studio session to the language server, which serves one session at a time.
+ServerEndpoints.CLIENT_ID = HttpService:GenerateGUID(false)
+local CLIENT_HEADER = "X-Luau-LSP-Client"
+
+--- Wraps an HTTP request result into a Result type.
+--- Handles both pcall failures and HTTP error responses.
+--- @param success -- Whether the pcall succeeded.
+--- @param result -- The result from pcall (response or error).
+--- @return types.Result<types.HttpResponse, string> -- Success with response or failure with error message.
+local function wrapHttpResult(success: boolean, result: any): types.Result<types.HttpResponse, string>
+	if not success then
+		return { ok = false, error = tostring(result) }
+	end
+
+	if not result.Success then
+		return { ok = false, error = result.StatusCode .. ": " .. result.Body }
+	end
+
+	return { ok = true, value = result }
+end
+
+--- Sends the full DataModel tree to the language server.
+--- The tree is JSON-encoded and compressed with Gzip before sending.
+--- @param address -- The full server address (e.g., "http://localhost:3667").
+--- @param tree -- The encoded instance tree to send.
+--- @return types.Result<types.HttpResponse, string> -- Success with response or failure with error message.
+function ServerEndpoints.full(address: string, tree: types.EncodedInstance): types.Result<types.HttpResponse, string>
+	local success, result = pcall(function()
+		return HttpService:RequestAsync({
+			Method = "POST" :: "POST",
+			Url = `{address}/full`,
+			Headers = {
+				["Content-Type"] = "application/json",
+				[CLIENT_HEADER] = ServerEndpoints.CLIENT_ID,
+			},
+			Body = HttpService:JSONEncode({
+				tree = tree,
+			}),
+			Compress = Enum.HttpCompression.Gzip,
+		})
+	end)
+
+	return wrapHttpResult(success, result)
+end
+
+--- Clears the DataModel information from the language server.
+--- @param address -- The full server address (e.g., "http://localhost:3667").
+--- @return types.Result<types.HttpResponse, string> -- Success with response or failure with error message.
+function ServerEndpoints.clear(address: string): types.Result<types.HttpResponse, string>
+	local success, result = pcall(function()
+		return HttpService:RequestAsync({
+			Method = "POST" :: "POST",
+			Url = `{address}/clear`,
+			Headers = {
+				[CLIENT_HEADER] = ServerEndpoints.CLIENT_ID,
+			},
+		})
+	end)
+
+	return wrapHttpResult(success, result)
+end
+
+--- Reads the language server's identity: its port, PlaceId, session and tree revision.
+--- Servers without the per-place listener return 404.
+--- @param address -- The full server address (e.g., "http://localhost:49874").
+--- @return types.Result<types.HttpResponse, string> -- Success with response or failure with error message.
+function ServerEndpoints.info(address: string): types.Result<types.HttpResponse, string>
+	local success, result = pcall(function()
+		return HttpService:RequestAsync({
+			Method = "GET" :: "GET",
+			Url = `{address}/info`,
+			Headers = {
+				[CLIENT_HEADER] = ServerEndpoints.CLIENT_ID,
+			},
+		})
+	end)
+
+	return wrapHttpResult(success, result)
+end
+
+return ServerEndpoints
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX7">
+      <Properties>
+        <string name="Name">Settings</string>
+        <ProtectedString name="Source"><![CDATA[--!strict
+
+--- Manages plugin settings stored in a ModuleScript in TestService.
+--- Settings are loaded from source code and validated against defaults.
+---
+--- The settings module is automatically created if it doesn't exist,
+--- using DefaultSettings as a template. Changes to the settings module
+--- are detected and reloaded automatically with debouncing.
+---
+--- Usage:
+--- ```lua
+--- local settings = Settings.new(script.DefaultSettings)
+--- settings:init()
+--- local host = settings:get("host")
+--- ```
+
+local ScriptEditorService = game:GetService("ScriptEditorService")
+local TestService = game:GetService("TestService")
+
+local Debounce = require(script.Parent.Utils.Debounce)
+local Log = require(script.Parent.Utils.Log)
+local Signal = require(script.Parent.Utils.Signal)
+local types = require(script.Parent.types)
+
+local Settings = {}
+Settings.__index = Settings
+
+--- Internal data structure for a Settings instance.
+type SettingsData = {
+	--- The currently loaded settings values, or nil if not loaded.
+	_values: types.Settings?,
+	--- Reference to the settings ModuleScript in TestService.
+	_module: ModuleScript?,
+	--- Reference to the default settings module for cloning.
+	_defaultSettingsModule: ModuleScript,
+	--- The default settings values loaded from the module.
+	_defaultSettings: types.Settings,
+	--- Connection for detecting changes to the settings module source.
+	_moduleChangedConnection: RBXScriptConnection?,
+	--- Debounce controller for rate-limiting settings reloads.
+	_loadDebounce: Debounce.Debounce?,
+	--- Signal fired when settings change.
+	onChanged: Signal.Signal<types.Settings?>,
+}
+
+--- A settings manager that loads and watches configuration.
+export type Settings = typeof(setmetatable({} :: SettingsData, Settings))
+
+--- Creates a new Settings instance.
+--- @param defaultSettingsModule -- The ModuleScript containing default settings.
+--- @return Settings -- A new Settings instance ready for initialization.
+function Settings.new(defaultSettingsModule: ModuleScript): Settings
+	local self: SettingsData = {
+		_values = nil,
+		_module = nil,
+		_defaultSettingsModule = defaultSettingsModule,
+		_defaultSettings = require(defaultSettingsModule) :: types.Settings,
+		_moduleChangedConnection = nil,
+		_loadDebounce = nil,
+		onChanged = Signal.new() :: Signal.Signal<types.Settings?>,
+	}
+	return setmetatable(self, Settings)
+end
+
+--- Initializes the settings system.
+--- Creates the settings module if it doesn't exist and starts
+--- watching for changes. Must be called before using other Settings functions.
+--- @param self -- The Settings instance.
+function Settings.init(self: Settings): ()
+	self._module = TestService:FindFirstChild("LuauLSP_Settings") :: ModuleScript?
+
+	if not self._module then
+		local newModule = self._defaultSettingsModule:Clone() :: ModuleScript
+		newModule.Name = "LuauLSP_Settings"
+		self._module = newModule
+		self:injectModule()
+	end
+	assert(self._module, "Failed to get settings module")
+
+	self._loadDebounce = Debounce.new(0.75, function()
+		self:load()
+	end)
+
+	self._moduleChangedConnection = self._module:GetPropertyChangedSignal("Source"):Connect(function()
+		-- Defer to avoid reloading on every keystroke
+		self:deferredLoad()
+	end)
+
+	self:load()
+end
+
+function Settings.injectModule(self: Settings): ()
+	local success, result = pcall(function()
+		if self._module and self._module.Parent ~= TestService then
+			self._module.Parent = TestService
+		end
+	end)
+
+	if not success then
+		Log.warn("Failed to inject settings module:", result)
+		return
+	end
+end
+
+--- Returns whether settings have been successfully loaded.
+--- @param self -- The Settings instance.
+--- @return boolean -- True if settings are available.
+function Settings.isLoaded(self: Settings): boolean
+	return self._values ~= nil
+end
+
+--- Opens the settings module in the Script Editor for editing.
+--- @param self -- The Settings instance.
+function Settings.edit(self: Settings): ()
+	assert(self._module, "Settings must be initialized before editing")
+	ScriptEditorService:OpenScriptDocumentAsync(self._module)
+end
+
+--- Cleans up the settings system.
+--- Disconnects change listeners and clears loaded values.
+--- Call this when the plugin is unloading.
+--- @param self -- The Settings instance.
+function Settings.unload(self: Settings): ()
+	if self._moduleChangedConnection then
+		self._moduleChangedConnection:Disconnect()
+		self._moduleChangedConnection = nil
+	end
+	if self._loadDebounce then
+		self._loadDebounce:cancel()
+	end
+	self.onChanged:destroy()
+	self._values = nil
+end
+
+--- Loads and validates settings from the settings module.
+--- Invalid settings are rejected with a warning and the previous
+--- values are retained. Valid settings are merged with defaults.
+--- @param self -- The Settings instance.
+function Settings.load(self: Settings): ()
+	assert(self._module, "Settings must be initialized before loading")
+
+	local settingsMethod, parseError = loadstring(self._module.Source, self._module.Name)
+	if settingsMethod == nil then
+		Log.warn("Could not load settings:", parseError)
+		return
+	end
+
+	local success, result = pcall(settingsMethod)
+	if not success then
+		Log.warn("Could not load settings:", result)
+		return
+	end
+
+	if type(result) ~= "table" then
+		Log.warn("Could not load settings: invalid settings")
+		return
+	end
+
+	-- Merge user settings with defaults to ensure all keys exist
+	local mergedSettings: { [string]: any } = table.clone(self._defaultSettings :: any)
+	for key, value in result do
+		local expectedType = typeof((self._defaultSettings :: any)[key])
+		if expectedType ~= "nil" and expectedType ~= typeof(value) then
+			Log.warn(`Could not load settings: invalid type for {key}. Expected {expectedType}, got {typeof(value)}`)
+			return
+		end
+
+		mergedSettings[key] = value
+	end
+
+	self._values = mergedSettings
+	self.onChanged:fire(self._values)
+end
+
+--- Schedules a deferred settings reload using debouncing.
+--- Multiple rapid changes will be batched into a single reload.
+--- @param self -- The Settings instance.
+--- @return thread -- The scheduled task thread.
+function Settings.deferredLoad(self: Settings): thread
+	assert(self._loadDebounce, "Settings must be initialized before use")
+	return self._loadDebounce:call()
+end
+
+--- Retrieves a setting value by key.
+--- Returns the loaded value if available, otherwise the default.
+--- @param self -- The Settings instance.
+--- @param key -- The setting key to retrieve.
+--- @return any -- The setting value.
+function Settings.get(self: Settings, key: string): any
+	local values = self._values :: any
+	if values and values[key] ~= nil then
+		return values[key]
+	end
+
+	local defaultValue = (self._defaultSettings :: any)[key]
+	if defaultValue == nil then
+		Log.warn(`Could not get setting: unknown key '{key}'`)
+	end
+
+	return defaultValue
+end
+
+return Settings
+]]></ProtectedString>
+      </Properties>
+      <Item class="ModuleScript" referent="RBX8">
+        <Properties>
+          <string name="Name">DefaultSettings</string>
+          <ProtectedString name="Source"><![CDATA[--- Configuration for the Luau Language Server
+--- https://devforum.roblox.com/t/luau-language-server-for-external-editors/2185389
+--- Make sure that `luau-lsp.studioPlugin.enabled` is set to `true` in VSCode for the plugin to connect
+
+return {
+	--- The host to connect to the language server.
+	host = "http://localhost",
+
+	--- The port to connect to the language server when `usePlaceIdPort` is false.
+	--- In VSCode, this is configured using `luau-lsp.studioPlugin.port`
+	--- Note, this port is *different* to any sync tool's port
+	port = 3667,
+
+	--- Derive the port from game.PlaceId (20000 + PlaceId % 12768) so each place pairs with the
+	--- luau-lsp server started with `--studio-place-id <PlaceId>`. Overrides `port`.
+	usePlaceIdPort = true,
+
+	--- Whether the plugin should automatically connect to the language server when Studio starts up.
+	--- Always on while `usePlaceIdPort` is true.
+	startAutomatically = true,
+
+	--- Seconds between connection attempts while disconnected, and between heartbeats while connected.
+	retryInterval = 2,
+
+	--- A list of Instances to track for changes.
+	--- When any descendants of these instances change, an update event is sent to the language server
+	include = {
+		game:GetService("Workspace"),
+		game:GetService("Players"),
+		game:GetService("Lighting"),
+		game:GetService("ReplicatedFirst"),
+		game:GetService("ReplicatedStorage"),
+		game:GetService("ServerScriptService"),
+		game:GetService("ServerStorage"),
+		game:GetService("StarterGui"),
+		game:GetService("StarterPack"),
+		game:GetService("StarterPlayer"),
+		game:GetService("SoundService"),
+		game:GetService("Chat"),
+		game:GetService("LocalizationService"),
+		game:GetService("TestService"),
+	},
+
+	--- The log level to use for the language server.
+	--- Valid values are "DEBUG", "INFO", "WARN", "ERROR"
+	logLevel = "INFO",
+}
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="Folder" referent="RBX9">
+      <Properties>
+        <string name="Name">Utils</string>
+      </Properties>
+      <Item class="ModuleScript" referent="RBX10">
+        <Properties>
+          <string name="Name">Debounce</string>
+          <ProtectedString name="Source"><![CDATA[--!strict
+
+--- Debounce utility for rate-limiting function calls.
+--- Delays callback execution until a period of inactivity.
+---
+--- Usage:
+--- ```lua
+--- local debounce = Debounce.new(0.5, function()
+---     print("Called after 0.5s of inactivity")
+--- end)
+--- debounce:call() -- Starts/resets the timer
+--- debounce:cancel() -- Cancels pending execution
+--- ```
+
+local Debounce = {}
+Debounce.__index = Debounce
+
+--- Internal data structure for a Debounce instance.
+type DebounceData = {
+	--- The delay in seconds before the callback is invoked.
+	delaySeconds: number,
+	--- The function to call after the delay.
+	callback: () -> (),
+	--- The currently pending task, if any.
+	pendingTask: thread?,
+}
+
+--- A debounce controller that delays function execution.
+export type Debounce = typeof(setmetatable({} :: DebounceData, Debounce))
+
+--- Creates a new Debounce instance.
+--- @param delaySeconds -- The delay in seconds before invoking the callback.
+--- @param callback -- The function to call after the delay period.
+--- @return Debounce -- A new Debounce instance.
+function Debounce.new(delaySeconds: number, callback: () -> ()): Debounce
+	local self: DebounceData = {
+		delaySeconds = delaySeconds,
+		callback = callback,
+		pendingTask = nil,
+	}
+	return setmetatable(self, Debounce)
+end
+
+--- Schedules the callback to run after the delay.
+--- If called again before the delay expires, the timer is reset.
+--- @param self -- The Debounce instance.
+--- @return thread -- The scheduled task thread.
+function Debounce.call(self: Debounce): thread
+	self:cancel()
+
+	local pendingTask = task.delay(self.delaySeconds, function()
+		self.pendingTask = nil
+		self.callback()
+	end)
+	self.pendingTask = pendingTask
+	return pendingTask
+end
+
+--- Cancels any pending callback execution.
+--- @param self -- The Debounce instance.
+function Debounce.cancel(self: Debounce): ()
+	if self.pendingTask then
+		task.cancel(self.pendingTask)
+		self.pendingTask = nil
+	end
+end
+
+return Debounce
+]]></ProtectedString>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="RBX11">
+        <Properties>
+          <string name="Name">Log</string>
+          <ProtectedString name="Source"><![CDATA[--!strict
+
+--- Logging utility for the Luau Language Server plugin.
+--- Provides leveled logging with configurable output filtering.
+---
+--- Usage:
+--- ```lua
+--- Log.setLevel(Log.Level.DEBUG)
+--- Log.info("Connected to server")
+--- Log.debug("Processing", itemCount, "items")
+--- ```
+
+local Log = {}
+
+--- Numeric log level constants for filtering messages.
+--- Lower values are more verbose.
+Log.Level = {
+	DEBUG = 1,
+	INFO = 2,
+	WARN = 3,
+	ERROR = 4,
+}
+
+--- Maps log levels to their output functions.
+Log._levelMethod = {
+	[Log.Level.DEBUG] = function(...: any)
+		print(...)
+	end,
+	[Log.Level.INFO] = function(...: any)
+		print(...)
+	end,
+	[Log.Level.WARN] = function(...: any)
+		warn(...)
+	end,
+	[Log.Level.ERROR] = function(...: any)
+		error(...)
+	end,
+}
+
+--- Prefix prepended to all log messages for identification.
+Log._levelPrefix = {
+	[Log.Level.DEBUG] = "[Luau LSP] DEBUG:",
+	[Log.Level.INFO] = "[Luau LSP] INFO: ",
+	[Log.Level.WARN] = "[Luau LSP] WARN: ",
+	[Log.Level.ERROR] = "[Luau LSP] ERROR:",
+}
+
+--- The current minimum log level. Messages below this level are suppressed.
+Log._currentLevel = Log.Level.INFO
+
+--- Sets the minimum log level for message output.
+--- Messages with a level below this threshold will be suppressed.
+--- @param level -- The numeric log level (use Log.Level constants).
+function Log.setLevel(level: number): ()
+	Log._currentLevel = math.clamp(level, Log.Level.DEBUG, Log.Level.ERROR)
+end
+
+--- Internal logging function that checks the level and outputs the message.
+--- @param level -- The numeric log level of this message.
+--- @param ... -- The values to log.
+function Log._log(level: number, ...: any): ()
+	if level < Log._currentLevel then
+		return
+	end
+
+	local method = Log._levelMethod[level] or Log._levelMethod[Log.Level.INFO]
+	local levelPrefix = Log._levelPrefix[level] or Log._levelPrefix[Log.Level.INFO]
+	method(levelPrefix, ...)
+end
+
+--- Logs a debug message. Only shown when log level is DEBUG.
+--- @param ... -- The values to log.
+function Log.debug(...): ()
+	Log._log(Log.Level.DEBUG, ...)
+end
+
+--- Logs an informational message. Shown when log level is INFO or lower.
+--- @param ... -- The values to log.
+function Log.info(...): ()
+	Log._log(Log.Level.INFO, ...)
+end
+
+--- Logs a warning message. Shown when log level is WARN or lower.
+--- @param ... -- The values to log.
+function Log.warn(...): ()
+	Log._log(Log.Level.WARN, ...)
+end
+
+--- Logs an error message and halts execution.
+--- Always shown regardless of log level.
+--- @param ... -- The values to include in the error message.
+function Log.error(...): never
+	-- In order to type this as never, we can't use _log here
+	error(`{Log._levelPrefix[Log.Level.ERROR]} {table.concat({ ... }, " ")}`, 2)
+end
+
+return Log
+]]></ProtectedString>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="RBX12">
+        <Properties>
+          <string name="Name">Signal</string>
+          <ProtectedString name="Source"><![CDATA[--!strict
+
+--- A dead simple strictly typed signal/event utility for managing listeners.
+--- Provides a reusable pattern for registering callbacks and firing events.
+---
+--- Usage:
+--- ```lua
+--- local signal = Signal.new()
+--- local disconnect = signal:connect(function(value)
+---     print("Received:", value)
+--- end)
+--- signal:fire("Hello") -- Prints: Received: Hello
+--- disconnect() -- Unregisters the listener
+--- ```
+
+local Log = require(script.Parent.Log)
+
+local Signal = {}
+Signal.__index = Signal
+
+--- Internal data structure for a Signal instance.
+type SignalData<T...> = {
+	--- List of registered listener callbacks.
+	_listeners: { (T...) -> () },
+}
+
+--- A signal that can have listeners connected and fire events.
+export type Signal<T...> = typeof(setmetatable({} :: SignalData<T...>, Signal))
+
+--- Creates a new Signal instance.
+--- @return Signal -- A new Signal ready for listeners.
+function Signal.new<T...>(): Signal<T...>
+	local self = {
+		_listeners = {},
+	}
+	return setmetatable(self, Signal)
+end
+
+--- Registers a callback to be invoked when the signal fires.
+--- @param self -- The Signal instance.
+--- @param listener -- The callback function to register.
+--- @return () -> () -- A function to unregister the listener.
+function Signal.connect<T...>(self: Signal<T...>, listener: (T...) -> ()): () -> ()
+	table.insert(self._listeners, listener)
+	return function()
+		local index = table.find(self._listeners, listener)
+		if index then
+			table.remove(self._listeners, index)
+		end
+	end
+end
+
+--- Invokes all registered listeners with the provided arguments.
+--- @param self -- The Signal instance.
+--- @param ... -- The arguments to pass to each listener.
+function Signal.fire<T...>(self: Signal<T...>, ...: T...): ()
+	for _, listener in self._listeners do
+		xpcall(listener, function(err)
+			Log.warn(`Error calling listener: {err}`)
+		end, ...)
+	end
+end
+
+--- Removes all listeners from the signal.
+--- Call this when the signal is no longer needed to prevent memory leaks.
+--- @param self -- The Signal instance.
+function Signal.destroy<T...>(self: Signal<T...>): ()
+	table.clear(self._listeners)
+end
+
+return Signal
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="ModuleScript" referent="RBX13">
+      <Properties>
+        <string name="Name">types</string>
+        <ProtectedString name="Source"><![CDATA[--!strict
+
+--- Type definitions for the Luau Language Server plugin.
+--- This module exports common types used throughout the plugin.
+
+--- Represents a successful result containing a value of type T.
+type Ok<T> = { ok: true, value: T }
+
+--- Represents a failed result containing an error of type E.
+type Err<E> = { ok: false, error: E }
+
+--- A discriminated union representing either success or failure.
+--- Use `result.ok` to determine which variant you have.
+export type Result<T, E> = Ok<T> | Err<E>
+
+--- Represents a serialized Instance for transmission to the language server.
+--- Contains the instance's name, class, and recursively encoded children.
+--- Scripts carry one virtual path, `studio/<escaped instance path>.luau`; other instances carry none.
+export type EncodedInstance = {
+	Name: string,
+	ClassName: string,
+	FilePaths: { string },
+	Children: { EncodedInstance },
+}
+
+--- Valid log levels for the plugin's logging system.
+export type LogLevel = "DEBUG" | "INFO" | "WARN" | "ERROR"
+
+--- Configuration options for the plugin.
+--- These settings are stored in a ModuleScript in TestService.
+export type Settings = {
+	--- The hostname of the language server (e.g., "http://localhost").
+	host: string,
+	--- The port number the language server is listening on.
+	port: number,
+	--- Whether to derive the port from game.PlaceId.
+	usePlaceIdPort: boolean,
+	--- Whether to automatically connect when Studio starts.
+	startAutomatically: boolean,
+	--- Seconds between connection attempts and heartbeats.
+	retryInterval: number,
+	--- Instances whose tree should be tracked for changes.
+	include: { Instance },
+	--- The minimum log level for messages to be displayed.
+	logLevel: LogLevel,
+}
+
+--- Standard HTTP response structure returned by Roblox HttpService.
+export type HttpResponse = {
+	--- Whether the HTTP request was successful (status code 2xx).
+	Success: boolean,
+	--- The HTTP status code of the response.
+	StatusCode: number,
+	--- Human-readable status message (e.g., "OK", "Not Found").
+	StatusMessage: string,
+	--- Response headers as key-value pairs.
+	Headers: { [string]: string },
+	--- The response body as a string.
+	Body: string,
+}
+
+return {}
+]]></ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>

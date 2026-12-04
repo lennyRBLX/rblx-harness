@@ -4,7 +4,7 @@ Use [engine evidence](engine.md) for streaming, signals, replication, persistenc
 
 - Follow the [module startup rules](../../../CORE.md#modules) for players. Connect other lifecycle and tag signals before enumeration. Handle removal during setup and subscribe readiness waiters without missing prior completion or immediate delivery.
 - Make repeatable attachment setup idempotent. For services and controllers started once by their startup owner, rely on that lifecycle contract. Add startup guards only when repeated startup is supported or can occur.
-- Register owned cleanup helpers with `EntityCleanup:Add`. Leave automatic lifecycle dispatch to `Server.server.luau` and `Client.client.luau`; do not call `EntityCleanup:Remove` or duplicate dispatch in services, controllers, or their children. Never wrap an `EntityCleanup` API call in `pcall` or `xpcall`, including through closures or method references.
+- Register owned cleanup helpers with `EntityCleanup:Add`. Leave automatic lifecycle dispatch to the `Server` and `Client` entry scripts; do not call `EntityCleanup:Remove` or duplicate dispatch in services, controllers, or their children. Never wrap an `EntityCleanup` API call in `pcall` or `xpcall`, including through closures or method references.
 - Define owner operations at module scope, including operations called only during startup. Keep short signal adapters inline in `Start()` and call owner methods through the captured `self`.
 - Call `task.spawn` directly when no task handle is needed. When passing a colon method, pass its receiver explicitly.
 - Use Signals for notifications. Use explicit `Add`/`Remove` APIs for registered work.
@@ -19,6 +19,6 @@ Use [engine evidence](engine.md) for streaming, signals, replication, persistenc
 - Keep persistence transforms repeatable; coordinate leave/shutdown saves. Bound retries with backoff/jitter, cancellation and deadlines; resolve ambiguous success before retrying non-idempotent work. MemoryStore is temporary; messaging is notification. Query current quotas.
 - Check EditableImage/EditableMesh permissions and budgets; handle creation failure and release resources. Reuse buffers; batch drawing when measured useful. At startup, preload only assets needed for loading or spawn and check status. Use private seeded Random streams for determinism.
 
-For a static audit of parallel calls or profile scopes, call `performance_audit` with the changed Luau paths. OPT15 and OPT20 check direct calls and structural flow. Review aliases, helper effects, throws, cancellation, Actor ancestry, thread safety and correlated branch conditions separately. Use the [measurement guide](../../rblx-optimize/references/measurement.md) to investigate runtime cost.
+For a static audit of parallel calls or profile scopes, run `harness check studio --only performance` on the changed scripts. OPT15 and OPT20 check direct calls and structural flow. Review aliases, helper effects, throws, cancellation, Actor ancestry, thread safety and correlated branch conditions separately. Use the [measurement guide](../../rblx-optimize/references/measurement.md) to investigate runtime cost.
 
 Sources: [parallel](https://create.roblox.com/docs/scripting/multithreading), [profiles](https://create.roblox.com/docs/studio/microprofiler/tag-code), [lifecycle](https://create.roblox.com/docs/players).

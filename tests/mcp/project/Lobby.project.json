@@ -1,8 +1,0 @@
-{
-  "name": "Lobby",
-  "tree": {
-    "$className": "DataModel",
-    "ServerScriptService": { "$path": "shared/src/ServerScriptService" },
-    "StarterPlayer": { "$path": "places/Lobby/src/StarterPlayer" }
-  }
-}

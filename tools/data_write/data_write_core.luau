@@ -1,20 +1,29 @@
 -- data_write_core — the in-memory half of data_write: loads the current pair,
 -- applies the edit to each, validates (GATE1 in --load form, type parity
 -- across the WHOLE pair), renders both modules in house style, and emits the
--- export type into Default from the shape it just validated. The Python
--- wrapper owns data_shape_diff and the rename dance.
+-- export type into Default from the shape it just validated. The harness runs
+-- data_shape_diff and stages the Studio batch.
 --
---   lute run data_write_core.luau <keypath> <defaultLit> <devLit>
---       <curDefault|NEW> <curDev|NEW> <outDefault> <outDev>
+--   lute run data_write_core.luau --loopback <url>
+--
+-- GET <url>/input returns JSON with keypath, default, dev, current_default and
+-- current_dev (texts or null for NEW); the rendered texts are POSTed to
+-- <url>/output. No source touches disk.
 --
 -- The values are parsed from the CST, never evaluated — a non-literal value
 -- is refused here, which is DATA4 enforced at the entry.
-local fs = require("@std/fs")
+local json = require("@std/json")
 local luau = require("@std/luau")
+local net = require("@std/net")
 local process = require("@std/process")
 local syntax = require("@std/syntax")
 
 local ARGS = { ... }
+local LOOPBACK = if ARGS[2] == "--loopback" then ARGS[3] else nil
+assert(LOOPBACK, "usage: lute run data_write_core.luau --loopback <url>")
+local inputResponse = net.request(LOOPBACK .. "/input")
+assert(inputResponse.ok, "loopback input unavailable")
+local INPUT = json.deserialize(inputResponse.body) :: any
 
 local function fail(line, col, subject, reason)
 	print(string.format("%d|%d|GATE1|%s|%s", line, col, subject, reason))
@@ -246,23 +255,26 @@ end
 
 -- ------------------------------------------------------------------- main --
 
-local keypath, defaultLit, devLit = ARGS[2], ARGS[3], ARGS[4]
-local curDefault, curDev, outDefault, outDev = ARGS[5], ARGS[6], ARGS[7], ARGS[8]
-assert(outDev ~= nil, "usage: data_write_core <keypath> <defLit> <devLit> <curDef|NEW> <curDev|NEW> <outDef> <outDev>")
+local keypath, defaultLit, devLit = INPUT.keypath, INPUT.default, INPUT.dev
 
-local function loadCurrent(path)
-	if path == "NEW" then
+local function loadText(source, name)
+	return luau.load(luau.compile(source), name)()
+end
+
+local function loadCurrent(text, name)
+	-- JSON null (NEW) arrives as a sentinel, not nil
+	if typeof(text) ~= "string" then
 		return {}
 	end
-	local ok, result = pcall(luau.loadModule, path)
+	local ok, result = pcall(loadText, text, name)
 	if not ok or typeof(result) ~= "table" then
-		fail(0, 0, path, "current module will not load: " .. tostring(result):gsub("\n", " "):sub(1, 100))
+		fail(0, 0, name, "current module will not load: " .. tostring(result):gsub("\n", " "):sub(1, 100))
 	end
 	return result
 end
 
-local default = loadCurrent(curDefault)
-local dev = loadCurrent(curDev)
+local default = loadCurrent(INPUT.current_default, "Default")
+local dev = loadCurrent(INPUT.current_dev, "Development")
 
 local defaultValue = parseLiteral(defaultLit, keypath)
 local devValue = parseLiteral(devLit, keypath)
@@ -343,16 +355,15 @@ end
 table.insert(typedLines, "")
 table.insert(typedLines, "return m")
 
-fs.writeStringToFile(outDefault, defaultSource)
-fs.writeStringToFile(outDev, devSource)
-local outTyped = outDefault:gsub("Default%.luau$", "Typed.luau")
-fs.writeStringToFile(outTyped, table.concat(typedLines, "\n") .. "\n")
-
--- verify both parse and load back
-for _, p in { outDefault, outDev } do
-	local ok, result = pcall(luau.loadModule, p)
-	assert(ok and typeof(result) == "table", "rendered module failed to load: " .. p)
+local typedSource = table.concat(typedLines, "\n") .. "\n"
+-- verify both parse and load back before handing them over
+for name, source in { Default = defaultSource, Development = devSource } do
+	local ok, result = pcall(loadText, source, name)
+	assert(ok and typeof(result) == "table", "rendered module failed to load: " .. name)
 end
+local body = json.serialize({ default = defaultSource, dev = devSource, typed = typedSource })
+local response = net.request(LOOPBACK .. "/output", { method = "POST", body = body })
+assert(response.ok, "loopback output refused")
 
 print("OK")
 print(keypath .. "|" .. defaultLit)

@@ -1,5 +1,6 @@
--- HTB1. Console transport is hex of buffer bytes, never tostring(buffer).
+-- Encodes HTB2 results and frames them for Studio output.
 local Codec = {}
+local CHUNK_BYTES = 8192
 
 local function token(value)
 	assert(type(value) == "string" and #value > 0 and #value <= 96 and string.match(value, "^[%w_%.:/%-]+$"), "invalid identity")
@@ -12,7 +13,16 @@ local function integer(value)
 end
 
 function Codec.reason(value)
-	return string.sub(string.gsub(tostring(value), "[^ -~]", " "):gsub("|", "/"), 1, 160)
+	local text = string.match(tostring(value), "^[^\r\n]*")
+	text = string.gsub(text, "^[%a_][^:]*:%d+: ", "", 1)
+	text = string.gsub(text, "%c", " "):gsub("|", "/")
+	if not utf8.len(text) then
+		text = string.gsub(text, "[^ -~]", " ")
+	else
+		text = string.gsub(text, "\194[\128-\159]", " ")
+	end
+	local cut = if #text > 160 then utf8.offset(text, 0, 161) - 1 else #text
+	return string.sub(text, 1, cut)
 end
 
 -- FNV-1a 32 over the source with each CRLF read as LF; src/source_digest.rs computes the same.
@@ -48,7 +58,13 @@ function Codec.instancePath(instance)
 end
 
 function Codec.encode(result)
-	local rows = { "HTB1", table.concat({ "R", token(result.id), result.status, integer(result.passed), integer(result.failed), integer(result.skipped), result.reason or "-" }, "\t") }
+	local rows = { "HTB2", table.concat({ "R", token(result.id), result.status, integer(result.passed), integer(result.failed), integer(result.skipped), result.reason or "-" }, "\t") }
+	if result.status ~= "pass" and result.failures then
+		for index = 1, math.min(#result.failures, 16) do
+			local failure = result.failures[index]
+			table.insert(rows, table.concat({ "F", token(failure.id), failure.reason }, "\t"))
+		end
+	end
 	for _, metric in result.metrics do
 		table.insert(rows, table.concat({ "M", token(metric.method), token(metric.workload), metric.kind,
 			integer(metric.count), integer(metric.total), integer(metric.maximum), integer(metric.threshold),
@@ -57,10 +73,20 @@ function Codec.encode(result)
 			table.insert(rows, table.concat({ "P", metric.method, metric.workload, metric.kind, integer(spike[1]), integer(spike[2]) }, "\t"))
 		end
 	end
-	for _, source in result.sources or {} do
+	local sources = table.clone(result.sources or {})
+	table.sort(sources, function(a, b) return a.instance < b.instance end)
+	local previous = ""
+	for _, source in sources do
 		assert(#source.instance > 0 and #source.instance <= 400 and not string.find(source.instance, "[^ -{}~]"), "invalid source path")
-		assert(string.match(source.digest, "^fnv1a32:%x+:%d+$"), "invalid source digest")
-		table.insert(rows, table.concat({ "S", source.instance, source.digest }, "\t"))
+		assert(source.instance > previous, "duplicate source path")
+		local digest = string.match(source.digest, "^fnv1a32:([%da-f]+:%d+)$")
+		assert(digest, "invalid source digest")
+		local prefix = 0
+		while prefix < #previous and string.byte(previous, prefix + 1) == string.byte(source.instance, prefix + 1) do
+			prefix += 1
+		end
+		table.insert(rows, table.concat({ "S", integer(prefix), string.sub(source.instance, prefix + 1), digest }, "\t"))
+		previous = source.instance
 	end
 	local text = table.concat(rows, "\n") .. "\n"
 	assert(#text <= 65536, "payload limit")
@@ -80,14 +106,22 @@ function Codec.records(side, name, run, payload)
 		b = (b + a) % 65521
 	end
 	local checksum = string.format("%08x", b * 65536 + a)
-	local count = math.ceil(#text / 512)
-	local records = {}
-	for index = 1, count do
-		local bytes = {}
-		for offset = (index - 1) * 512, math.min(index * 512, #text) - 1 do
-			table.insert(bytes, string.format("%02x", buffer.readu8(payload, offset)))
+	local plain = string.gsub(text, "\n", "|")
+	local chunks = {}
+	local start = 1
+	while start <= #plain do
+		local nextStart = math.min(start + CHUNK_BYTES, #plain + 1)
+		while nextStart <= #plain and bit32.band(string.byte(plain, nextStart), 0xC0) == 0x80 do
+			nextStart -= 1
 		end
-		table.insert(records, table.concat({ side, name, "BUF", "1", run, tostring(index), tostring(count), tostring(#text), checksum, table.concat(bytes) }, "|"))
+		table.insert(chunks, string.sub(plain, start, nextStart - 1))
+		start = nextStart
+	end
+	local records = {}
+	for index, chunk in chunks do
+		table.insert(records, table.concat({
+			side, name, "BUF", "2", run, tostring(index), tostring(#chunks), tostring(#text), checksum, chunk, "END",
+		}, "|"))
 	end
 	return records
 end

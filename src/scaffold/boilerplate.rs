@@ -1,10 +1,12 @@
 use super::{frame, safe, BOILER};
-use anyhow::{bail, ensure, Context, Result};
-use cap_std::fs::{Dir, OpenOptions};
+use anyhow::{ensure, Result};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::{ErrorKind, Read, Write};
+
+use crate::source::SourceSet;
+use crate::studio_link::BatchEntry;
+use crate::studio_write::{StudioTarget, StudioWrites};
 
 const SERVER_SCRIPT: &str = r#"--!strict
 local function startServer(serverScripts: ServerScriptService)
@@ -51,20 +53,28 @@ impl BoilerplateKind {
         )
     }
 
-    fn directory(self, place: Option<&str>) -> String {
-        let subtree = match self {
-            Self::Service | Self::ToolHandler => "ServerScriptService/Services",
-            Self::Controller => "StarterPlayer/StarterPlayerScripts/Controllers",
-            Self::Gui => "StarterPlayer/StarterPlayerScripts/Controllers/Gui",
-            Self::Update => "ServerScriptService/Services/Updates",
-            Self::DataModule => "ReplicatedStorage/Data",
-            Self::Module => "ReplicatedStorage/Modules",
-            Self::ServerScript => "ServerScriptService",
-            Self::ClientScript => "StarterPlayer/StarterPlayerScripts",
+    /// Parent instance path and class in the Studio layout; a place uses its `PlaceServices`,
+    /// `PlaceControllers` or `PlaceChildren` folder.
+    fn studio_parent(self, place: Option<&str>) -> (&'static str, &'static str) {
+        use crate::studio_write::{
+            CONTROLLERS, PLACE_CHILDREN_GUI, PLACE_CONTROLLERS, PLACE_SERVICES, SERVICES,
         };
-        match place {
-            Some(name) => format!("places/{name}/src/{subtree}"),
-            None => format!("shared/src/{subtree}"),
+        let shared = place.is_none();
+        match self {
+            Self::Service | Self::ToolHandler if shared => (SERVICES, "ModuleScript"),
+            Self::Service | Self::ToolHandler => (PLACE_SERVICES, "ModuleScript"),
+            Self::Controller if shared => (CONTROLLERS, "ModuleScript"),
+            Self::Controller => (PLACE_CONTROLLERS, "ModuleScript"),
+            Self::Gui if shared => (
+                "StarterPlayer/StarterPlayerScripts/Controllers/Gui",
+                "ModuleScript",
+            ),
+            Self::Gui => (PLACE_CHILDREN_GUI, "ModuleScript"),
+            Self::Update => ("ServerScriptService/Services/Updates", "ModuleScript"),
+            Self::DataModule => ("ReplicatedStorage/Data", "ModuleScript"),
+            Self::Module => ("ReplicatedStorage/Modules", "ModuleScript"),
+            Self::ServerScript => ("ServerScriptService", "Script"),
+            Self::ClientScript => ("StarterPlayer/StarterPlayerScripts", "LocalScript"),
         }
     }
 
@@ -110,20 +120,7 @@ impl BoilerplateKind {
     }
 }
 
-fn existing(dir: &Dir, name: &str) -> Result<Option<cap_std::fs::Metadata>> {
-    match dir.symlink_metadata(name) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-pub(crate) fn write_boilerplate(
-    root: &Dir,
-    kind: BoilerplateKind,
-    name: &str,
-    place: Option<&str>,
-) -> Result<Value> {
+fn validate(kind: BoilerplateKind, name: &str, place: Option<&str>) -> Result<()> {
     ensure!(safe(name) && name.len() <= 128 && !name.eq_ignore_ascii_case("init"),
         "name must be 1–128 ASCII letters and digits, starting with a letter. The module name init is reserved.");
     ensure!(
@@ -131,7 +128,6 @@ pub(crate) fn write_boilerplate(
             || kind == BoilerplateKind::ClientScript && name.eq_ignore_ascii_case("Client")),
         "the project scaffold owns the Server and Client bootstrap scripts"
     );
-    let mut require_place_dir = false;
     if let Some(place) = place {
         ensure!(
             safe(place) && place.len() <= 128,
@@ -141,81 +137,49 @@ pub(crate) fn write_boilerplate(
             !kind.shared_only(),
             "this kind has only a shared mount. Omit place."
         );
-        require_place_dir = place == "default"
-            || !existing(root, &format!("{place}.project.json"))?.is_some_and(|m| m.is_file());
     }
-    let directory = kind.directory(place);
-    let mut dir = root.try_clone()?;
-    for (i, component) in directory.split('/').enumerate() {
-        if !require_place_dir || i >= 2 {
-            match dir.create_dir(component) {
-                Ok(()) => (),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => (),
-                Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("cannot create {component} in {directory}"))
-                }
-            }
-        }
+    Ok(())
+}
+
+/// Plans a boilerplate script in Studio scripts read into `set`: a create batch, an empty batch
+/// when the same template is already there, or an error when other text holds the name.
+/// Returns the instance path, whether it is created, and the batch.
+pub(crate) fn plan_boilerplate_studio(
+    set: &SourceSet,
+    kind: BoilerplateKind,
+    name: &str,
+    place: Option<&str>,
+    date: &str,
+) -> Result<(Value, Vec<BatchEntry>)> {
+    validate(kind, name, place)?;
+    let (parent, class_name) = kind.studio_parent(place);
+    let path = crate::studio_write::child(parent, name);
+    let source = kind.render(date);
+    let mut writes = StudioWrites::new(set);
+    if let Some(existing) = writes.read(&path)? {
         ensure!(
-            existing(&dir, component)?.is_some_and(|m| m.is_dir() && !m.is_symlink()),
-            "missing directory or symlink at {component} in {directory}"
+            kind.matches_template(&existing, &source),
+            "target exists at {path}. Existing content was preserved."
         );
-        dir = dir.open_dir(component)?;
+        return Ok((json!({"path": path, "created": false}), Vec::new()));
     }
-    let suffix = match kind {
-        BoilerplateKind::ServerScript => ".server.luau",
-        BoilerplateKind::ClientScript => ".client.luau",
-        _ => ".luau",
-    };
-    let file = format!("{name}{suffix}");
-    for other in [
-        "",
-        ".lua",
-        ".luau",
-        ".server.lua",
-        ".server.luau",
-        ".client.lua",
-        ".client.luau",
-    ] {
-        if other != suffix && existing(&dir, &format!("{name}{other}"))?.is_some() {
-            bail!("another source already provides {directory}/{name}{other}");
-        }
-    }
-    let source = kind.render(&chrono::Local::now().format("%Y-%m-%d").to_string());
-    let path = format!("{directory}/{file}");
-    if existing(&dir, &file)?.is_none() {
-        let temp = format!(".rblx-harness-{}.tmp", uuid::Uuid::new_v4());
-        let mut staged = dir.open_with(&temp, OpenOptions::new().write(true).create_new(true))?;
-        let published = (|| {
-            staged.write_all(source.as_bytes())?;
-            drop(staged);
-            dir.hard_link(&temp, &dir, &file)
-        })();
-        let cleanup = dir.remove_file(&temp);
-        match published {
-            Ok(()) => {
-                cleanup?;
-                return Ok(json!({"path": path, "created": true}));
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => cleanup?,
-            Err(err) => return Err(err).with_context(|| format!("cannot create {path}")),
-        }
-    }
-    let meta = dir.symlink_metadata(&file)?;
-    ensure!(
-        meta.is_file() && !meta.is_symlink() && meta.len() == source.len() as u64,
-        "target exists at {path}. Existing content was preserved."
-    );
-    let mut content = String::new();
-    dir.open(&file)?
-        .take(meta.len() + 1)
-        .read_to_string(&mut content)?;
-    ensure!(
-        kind.matches_template(&content, &source),
-        "target exists at {path}. Existing content was preserved."
-    );
-    Ok(json!({"path": path, "created": false}))
+    writes.put(&path, source, class_name)?;
+    Ok((json!({"path": path, "created": true}), writes.batch()?))
+}
+
+/// `write_boilerplate` with a Studio target: reads the place and commits one create batch.
+pub(crate) fn write_boilerplate_studio(
+    target: &StudioTarget,
+    kind: BoilerplateKind,
+    name: &str,
+    place: Option<&str>,
+) -> Result<Value> {
+    let mut rpc = target.connect()?;
+    let set = crate::studio_write::read_write_roots(&mut rpc)?;
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let (result, batch) = plan_boilerplate_studio(&set, kind, name, place, &date)?;
+    crate::studio_write::commit(&mut rpc, &batch)?;
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -224,65 +188,83 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn concurrent_calls_publish_one_complete_file_in_the_mapped_place() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("Lobby.project.json"), "{}").unwrap();
-        let project = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
-        let created = std::thread::scope(|scope| {
-            let calls: Vec<_> = (0..8)
-                .map(|_| {
-                    scope.spawn(|| {
-                        write_boilerplate(
-                            &project,
-                            BoilerplateKind::Service,
-                            "Inventory",
-                            Some("Lobby"),
-                        )
-                        .unwrap()
-                    })
-                })
-                .collect();
-            calls
-                .into_iter()
-                .filter_map(|call| call.join().unwrap()["created"].as_bool())
-                .filter(|created| *created)
-                .count()
-        });
-        assert_eq!(created, 1);
-        let path = temp
-            .path()
-            .join("places/Lobby/src/ServerScriptService/Services/Inventory.luau");
-        assert!(fs::read_to_string(&path)
-            .unwrap()
-            .contains("function m:Start()"));
-        fs::write(&path, "return 12\n").unwrap();
-        assert!(write_boilerplate(
-            &project,
-            BoilerplateKind::Service,
-            "Inventory",
-            Some("Lobby")
-        )
-        .is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "return 12\n");
+    fn studio_boilerplate_plans_one_create_and_recognizes_its_template() {
+        use crate::source::SourceEntry;
+        use crate::source_digest::digest;
+        let date = "2026-12-03";
+        let frame = BoilerplateKind::Service.render(date);
+        let entry = |path: &str, text: &str| SourceEntry {
+            instance_path: path.into(),
+            class_name: "ModuleScript".into(),
+            run_context: None,
+            digest: digest(text.as_bytes()),
+            text: text.into(),
+        };
+        let set = SourceSet {
+            place_id: 1,
+            entries: vec![
+                entry("ServerScriptService/Services/Shop", &frame),
+                entry("ServerScriptService/PlaceServices/Queue", "return 1\n"),
+            ],
+        };
+        let plan = |kind, name, place| plan_boilerplate_studio(&set, kind, name, place, date);
+        let (result, batch) = plan(BoilerplateKind::Service, "Inventory", None).unwrap();
+        assert_eq!(result["path"], "ServerScriptService/Services/Inventory");
+        assert_eq!(result["created"], true);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].new_text, frame);
+        let create = batch[0].create.as_ref().unwrap();
+        assert_eq!(create.parent, "ServerScriptService/Services");
+        let (result, batch) = plan(BoilerplateKind::ClientScript, "Input", None).unwrap();
+        assert_eq!(result["path"], "StarterPlayer/StarterPlayerScripts/Input");
+        assert_eq!(batch[0].create.as_ref().unwrap().class_name, "LocalScript");
+        let (result, batch) = plan(BoilerplateKind::Controller, "Hud", Some("Lobby")).unwrap();
+        assert_eq!(
+            result["path"],
+            "StarterPlayer/StarterPlayerScripts/PlaceControllers/Hud"
+        );
+        assert_eq!(batch.len(), 1);
+        let (result, batch) = plan(BoilerplateKind::Service, "Shop", None).unwrap();
+        assert_eq!(result["created"], false);
+        assert!(batch.is_empty());
+        let error = plan(BoilerplateKind::Service, "Queue", Some("Lobby"))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("target exists"), "{error}");
+        assert!(plan(BoilerplateKind::Module, "Units", Some("Lobby")).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn boilerplate_rejects_linked_parents_and_targets() {
-        use std::os::unix::fs::symlink;
-        let temp = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let project = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
-        let shared = temp.path().join("shared");
-        symlink(outside.path(), &shared).unwrap();
-        assert!(write_boilerplate(&project, BoilerplateKind::Module, "Units", None).is_err());
-        assert!(outside.path().read_dir().unwrap().next().is_none());
-        fs::remove_file(&shared).unwrap();
-        let parent = shared.join("src/ReplicatedStorage/Modules");
-        fs::create_dir_all(&parent).unwrap();
-        let dangling = outside.path().join("missing");
-        symlink(&dangling, parent.join("Units.luau")).unwrap();
-        assert!(write_boilerplate(&project, BoilerplateKind::Module, "Units", None).is_err());
-        assert!(!dangling.exists());
+    fn studio_boilerplate_commits_through_the_fake_studio() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("studio.json");
+        fs::write(&state, r#"{"place_id": 1, "scripts": []}"#).unwrap();
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/studio_link/fake_studio.py");
+        let target = StudioTarget {
+            studio_id: "fake".into(),
+            mcp_cmd: Some(format!(
+                "/usr/bin/python3 '{}' '{}'",
+                script.display(),
+                state.display()
+            )),
+        };
+        let result =
+            write_boilerplate_studio(&target, BoilerplateKind::Module, "Units", None).unwrap();
+        assert_eq!(result["path"], "ReplicatedStorage/Modules/Units");
+        let again =
+            write_boilerplate_studio(&target, BoilerplateKind::Module, "Units", None).unwrap();
+        assert_eq!(again["created"], false);
+        let value: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+        assert_eq!(value["scripts"][0]["source"], "const m = {}\n\nreturn m\n");
+        assert_eq!(value["scripts"][0]["class"], "ModuleScript");
+        let commits = value["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "commit:commit")
+            .count();
+        assert_eq!(commits, 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

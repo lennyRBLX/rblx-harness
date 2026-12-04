@@ -10,20 +10,6 @@ use serde_json::{Map, Value};
 type Extra = Map<String, Value>;
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct SourceSpan {
-    /// `harness-context-v1`.
-    pub schema: String,
-    /// Project root the paths are relative to.
-    pub root: String,
-    /// False when the 12,000-character preview cut the span; read a narrower range.
-    pub preview_complete: bool,
-    /// One entry: path, first, last, text, sha256 of the text and file_sha256 of the file.
-    pub items: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
 pub(super) struct AccessRecords {
     /// One record per declaring class: member, class, restrictions, tags and provenance.
     pub records: Vec<Value>,
@@ -33,15 +19,17 @@ pub(super) struct AccessRecords {
 pub(super) struct TestRecords {
     /// Decoded test records, each with its result status (`pass` or a failure) and evidence.
     pub records: Vec<Value>,
-    /// Recorded source digests against disk: status `current`, `stale`, `unresolved` or
-    /// `unrecorded`, the count checked, stale entries with recorded and disk digests, and
-    /// instance paths no project file maps.
+    /// Recorded source digests against Studio: status `current`, `stale`, `unresolved` or
+    /// `unrecorded`, the count checked, stale entries with the recorded digest and the current
+    /// ones under `studio`, and instance paths that name no script.
     pub freshness: Freshness,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct Freshness {
     pub status: String,
+    /// Always `studio`.
+    pub source: String,
     pub checked: usize,
     pub stale: Vec<Value>,
     pub unresolved: Vec<Value>,
@@ -55,46 +43,28 @@ pub(super) struct ProjectLayout {
     pub git: bool,
     /// Whether the rblx-harness checkout is present.
     pub harness: bool,
-    pub plugins: bool,
-    /// Place names under `places/`.
+    /// Place names from manifest.json and the AGENTS.md places block.
     pub places: Vec<String>,
-    /// Each service: name, scope (`shared` or a place), path, kind and category.
+    /// Each service manifest.json declares: name, scope (`shared` or a place), the instance
+    /// path organize gives it, kind and category.
     pub services: Vec<Value>,
     /// Each controller, with the same fields as services.
     pub controllers: Vec<Value>,
     /// Service and controller names the harness can install.
     pub harness_assets: Value,
+    /// Present when a place was named: its services, controllers and modules read from the
+    /// open Studio's tree, each with an instance path and the top-level symbols `lsp_symbols`
+    /// returns, or `status` `place-not-connected` with the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio: Option<Value>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct Boilerplate {
-    /// Project-relative path of the file.
+    /// Instance path of the script.
     pub path: String,
-    /// False when an identical file already existed.
+    /// False when an identical script already existed.
     pub created: bool,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub(super) struct TypeReport {
-    /// `clean`, `diagnostics` or `unavailable`.
-    pub status: String,
-    /// Up to 100 diagnostics: path, line, column, kind and message.
-    pub diagnostics: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagnostic_count: Option<usize>,
-    /// True when more than 100 diagnostics exist; report_path holds them all.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
-    /// Project-relative JSON file with every diagnostic, when truncated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub report_path: Option<String>,
-    /// Argon project file used to resolve requires.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    pub paths: Vec<String>,
-    /// Why analysis could not finish, when unavailable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -116,11 +86,15 @@ pub(super) struct AuditReport {
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct ConsolePage {
     pub path: String,
-    /// Errors and warnings: log_line, severity, message, source and Luau stack frames.
+    /// Grouped events with first_log_line, last_log_line, count, severity, message and frames.
+    /// `source` and each frame read `<instance path>:<line>`, then the function name if known.
     pub events: Vec<Value>,
     /// Pass as start_line for the next page; absent at the end of the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_line: Option<usize>,
+    /// With a place: `named` and the scripts outlined, or `unavailable` and the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functions: Option<Value>,
 }
 
 #[derive(Deserialize, JsonSchema)]

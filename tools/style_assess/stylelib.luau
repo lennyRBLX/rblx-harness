@@ -1,34 +1,14 @@
 -- shared helpers for the style_assess lint rules
-local fs = require("@std/fs")
 local visitor = require("@std/syntax/visitor")
-local path = require("@std/path")
 local syntax = require("@std/syntax")
+local scope = require("../rule_scope")
 
 local lib = {}
 
-function lib.pathString(sourcepath)
-	if sourcepath == nil then
-		return ""
-	end
-	return (path.format(sourcepath):gsub("\\", "/"))
-end
-
-function lib.specSubject(sourcepath)
-	return lib.pathString(sourcepath):match("([^/]+)%.spec%.luau$")
-end
-
-function lib.inPaths(sourcepath, paths)
-	if paths == nil or #paths == 0 then
-		return true
-	end
-	local p = lib.pathString(sourcepath)
-	for _, needle in paths do
-		if p:find(needle, 1, true) then
-			return true
-		end
-	end
-	return false
-end
+-- Path scoping matches instance paths, ClassName and RunContext (see ../rule_scope).
+lib.scope = scope
+lib.specSubject = scope.specSubject
+lib.inPaths = scope.inPaths
 
 local styleReferences = {
 	WRIT10 = "names",
@@ -298,13 +278,8 @@ end
 
 function lib.read(ast, sourcepath)
 	local source = sources[ast]
-	if not source then
-		local text = fs.readFileToString(lib.pathString(sourcepath))
-		-- The lint AST omits EOF trivia, including trailing standalone comments.
-		local parsed = syntax.parse(text)
-		source = lib.source(text, parsed.root, parsed.eof)
-		sources[ast] = source
-	end
+	-- The rule host remembers every source it parses, EOF trivia included.
+	assert(source, "source text was not remembered")
 	return source
 end
 

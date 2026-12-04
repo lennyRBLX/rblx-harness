@@ -1,6 +1,6 @@
 -- WRIT26 (placement clause): update modules ship the contract — permanent
 -- content above the notLatestUpdate return, temporary below and cleaned up in
--- :Destroy. Checks only Updates/*.lua[u] that are not init.lua[u]. The
+-- :Destroy. Checks only scripts below an Updates module. The
 -- "obtainable after rotation" half is reviewer judgment no lint can see.
 local visitor = require("@std/syntax/visitor")
 local lib = require("../stylelib")
@@ -8,8 +8,7 @@ local lib = require("../stylelib")
 local name = "WRIT26"
 
 local function lint(ast, sourcepath, context)
-	local p = lib.pathString(sourcepath)
-	if not p:find("/Updates/", 1, true) or p:find("init%.luau$") or p:find("init%.lua$") then
+	if not lib.scope.instancePath(sourcepath):find("/Updates/", 1, true) then
 		return {}
 	end
 	local sawGate, gateLine = false, 0

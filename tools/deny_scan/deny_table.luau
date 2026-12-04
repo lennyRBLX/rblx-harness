@@ -2,6 +2,12 @@
 -- through context.options. Every entry names a live rule id (session-gate
 -- check #3 verifies).
 return {
+	WRIT64 = { id = "WRIT64", pattern = {}, paths = {}, except = {}, presence = false,
+		message = "Let the original error propagate, or handle it without rethrowing its traceback." },
+	WRIT65 = { id = "WRIT65", pattern = {}, paths = {}, except = {}, presence = false,
+		message = "Log relevant fields or the Instance name." },
+	BC8 = { id = "BC8", pattern = {}, paths = {}, except = {}, presence = false,
+		message = "Use os.clock() for elapsed time or DateTime.now() for a timestamp." },
 	OPT15 = { id = "OPT15", pattern = {}, paths = {}, except = {}, presence = false,
 		message = "Close explicit parallel scopes before exit; require in serial." },
 	OPT20 = { id = "OPT20", pattern = {}, paths = {}, except = {}, presence = false,
@@ -19,7 +25,7 @@ return {
 	WRIT18 = {
 		id = "WRIT18",
 		pattern = { "getfenv", "setfenv", "loadstring", "setmetatable", "newproxy", "_G", "shared" },
-		paths = { "shared/src/", "places/", "src/" },
+		paths = {},
 		except = {},
 		presence = false,
 		message = "Remove this API from game code; use supported Luau structure; retry.",
@@ -66,7 +72,7 @@ return {
 	BC7 = {
 		id = "BC7",
 		pattern = { "LocalPlayer" },
-		paths = { "ServerScriptService/", "ServerStorage/", ".server.luau", ".server.lua" },
+		paths = { "ServerScriptService/", "ServerStorage/", "ClassName=Script" },
 		except = {},
 		presence = false,
 		message = "Remove LocalPlayer; resolve Player on the server; retry.",

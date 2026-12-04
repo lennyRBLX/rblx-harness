@@ -11,7 +11,8 @@ use std::{
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-const TOOLS: [&str; 3] = ["lute", "argon", "luau-lsp"];
+// luau-lsp is not downloaded: session start installs the custom build from tools/luau-lsp.
+const TOOLS: [&str; 1] = ["lute"];
 const MAX_ARCHIVE: u64 = 32 * 1024 * 1024;
 const MAX_BINARY: u64 = 128 * 1024 * 1024;
 
@@ -77,88 +78,31 @@ fn release_for(tool: &str, os: &str, arch: &str) -> Option<Release> {
             "lute-windows-x86_64.zip",
             "4f5de7cb1844d0df4e5796ad08d485ce7b6c35f7ba8d54046c7e7a12e7c28d92",
         )),
-        ("argon", "linux", "aarch64") => Some(release(
-            "argon",
-            "2.0.29",
-            "argon-rbx/argon",
-            "2.0.29",
-            "argon-2.0.29-linux-aarch64.zip",
-            "06665d6aca4fc2d2f1532bf42d821a9eea4b8caeb4c3a7acb34e458e5e2f85a6",
-        )),
-        ("argon", "linux", "x86_64") => Some(release(
-            "argon",
-            "2.0.29",
-            "argon-rbx/argon",
-            "2.0.29",
-            "argon-2.0.29-linux-x86_64.zip",
-            "a0c19a38953934cd3229bdc189be0537b46026c8096ac2a9c93a9bdfcfcafe13",
-        )),
-        ("argon", "macos", "aarch64") => Some(release(
-            "argon",
-            "2.0.29",
-            "argon-rbx/argon",
-            "2.0.29",
-            "argon-2.0.29-macos-aarch64.zip",
-            "890bcb86e0e8d978101eefd78ce3a4c47156dfa4f59be95071efbe8d6047c042",
-        )),
-        ("argon", "macos", "x86_64") => Some(release(
-            "argon",
-            "2.0.29",
-            "argon-rbx/argon",
-            "2.0.29",
-            "argon-2.0.29-macos-x86_64.zip",
-            "1a8c78bc664e3d8d21fb4d92152c9d7c1a9a2e58c0561b07a6a0b099730f649c",
-        )),
-        ("argon", "windows", "aarch64") => Some(release(
-            "argon",
-            "2.0.29",
-            "argon-rbx/argon",
-            "2.0.29",
-            "argon-2.0.29-windows-aarch64.zip",
-            "5c4157ac7d2ab154a4e6c8b8d4622415994e6798cd01c8f72520d2b66073b64a",
-        )),
-        ("argon", "windows", "x86_64") => Some(release(
-            "argon",
-            "2.0.29",
-            "argon-rbx/argon",
-            "2.0.29",
-            "argon-2.0.29-windows-x86_64.zip",
-            "279d81a8fda4a0f08d7b79ade261a79bbe748e2ae97fc2e311906d1c0738fbed",
-        )),
-        ("luau-lsp", "linux", "aarch64") => Some(release(
-            "luau-lsp",
-            "1.70.1",
-            "JohnnyMorganz/luau-lsp",
-            "1.70.1",
-            "luau-lsp-linux-arm64.zip",
-            "6062345b95124ca937b8c324b74bc3fddb1d6919ba133c58f8b17945ce1acbc2",
-        )),
-        ("luau-lsp", "linux", "x86_64") => Some(release(
-            "luau-lsp",
-            "1.70.1",
-            "JohnnyMorganz/luau-lsp",
-            "1.70.1",
-            "luau-lsp-linux-x86_64.zip",
-            "1a2ea1ae4f98f8946cefd970a4b54853e11ab4775e6932faa7f60cf920346567",
-        )),
-        ("luau-lsp", "macos", "aarch64" | "x86_64") => Some(release(
-            "luau-lsp",
-            "1.70.1",
-            "JohnnyMorganz/luau-lsp",
-            "1.70.1",
-            "luau-lsp-macos.zip",
-            "7d3936e8dec6dc77547abd061d2e950da392562a5f94858b880f23dba50d84cd",
-        )),
-        ("luau-lsp", "windows", "x86_64") => Some(release(
-            "luau-lsp",
-            "1.70.1",
-            "JohnnyMorganz/luau-lsp",
-            "1.70.1",
-            "luau-lsp-win64.zip",
-            "64225b9738102a30de6ee09fb28e5a3827edc402ecf2a6364af570312468159f",
-        )),
         _ => None,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn pinned_tool(name: &str) -> Result<PathBuf> {
+    let release = release_for(name, env::consts::OS, env::consts::ARCH);
+    let version = pinned_version(name, release)?;
+    let bin = binary_path(&crate::gates::harness_root().join("tools/bin"), name);
+    if bin.is_file() && version_matches(&bin, version) {
+        return Ok(bin);
+    }
+    if release.is_none() {
+        if let Some(path) = from_path(name, version) {
+            return Ok(path);
+        }
+    }
+    bail!("pinned {name} {version} is unavailable; run harness setup to install the toolchain")
+}
+
+fn from_path(name: &str, version: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|dir| binary_path(&dir, name))
+        .find(|candidate| candidate.is_file() && version_matches(candidate, version))
 }
 
 fn binary_path(dir: &Path, name: &str) -> PathBuf {
@@ -187,33 +131,11 @@ fn pinned_version(name: &str, release: Option<Release>) -> Result<&'static str> 
     }
     match name {
         "lute" => Ok("1.0.0"),
-        "argon" => Ok("2.0.29"),
-        "luau-lsp" => Ok("1.70.1"),
         _ => bail!("unsupported harness tool: {name}"),
     }
 }
 
-pub(crate) fn pinned_tool(name: &str) -> Result<PathBuf> {
-    let release = release_for(name, env::consts::OS, env::consts::ARCH);
-    let version = pinned_version(name, release)?;
-    let bin = binary_path(&crate::gates::harness_root().join("tools/bin"), name);
-    if bin.is_file() && version_matches(&bin, version) {
-        return Ok(bin);
-    }
-    if release.is_none() {
-        if let Some(path) = from_path(name, version) {
-            return Ok(path);
-        }
-    }
-    bail!("pinned {name} {version} is unavailable; run harness setup to install the toolchain")
-}
 
-fn from_path(name: &str, version: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|dir| binary_path(&dir, name))
-        .find(|candidate| candidate.is_file() && version_matches(candidate, version))
-}
 
 fn ensure_bin_dir(root: &Path) -> Result<PathBuf> {
     let tools = root.join("tools");

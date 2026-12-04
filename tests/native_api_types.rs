@@ -145,61 +145,21 @@ fn api_access_evidence_preserves_restrictions() {
 }
 
 #[test]
-fn type_cache_preserves_validation() {
+fn types_write_requires_studio_and_has_no_cache() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let root = tmp.path().join("project");
-    let source = root.join("shared/src/ReplicatedStorage/Types/Inventory.luau");
-    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&home).unwrap();
-    fs::write(&source, "export type Item = { count: number }\nreturn {}\n").unwrap();
-
-    let verify = run(&home, &root, &["types", "cache", "verify"]);
-    assert_eq!(verify.status.code(), Some(2));
-    assert_eq!(text(&verify).trim(), "STALE|missing");
-    let ensure = run(&home, &root, &["types", "cache", "ensure"]);
-    success(&ensure);
-    assert_eq!(text(&ensure).trim(), "OK|rebuilt");
-    let verify = run(&home, &root, &["types", "cache", "verify"]);
-    success(&verify);
-    assert_eq!(text(&verify).trim(), "OK|current");
-    let read = run(&home, &root, &["types", "read", "--type", "Item"]);
-    success(&read);
-    assert!(text(&read).contains("count: number"));
-    let bad = run(
-        &home,
-        &root,
-        &["types", "read", "--request", "[{\"scope\":\"type\"}]"],
+    let request = r#"[{"scope":"public","action":"create","owner":"Inventory","type_name":"Item","declaration":"export type Item = { count: number }"}]"#;
+    let write = run(&home, &root, &["types", "write", "--request", request]);
+    assert_eq!(write.status.code(), Some(2));
+    assert_eq!(
+        text(&write).trim(),
+        "BLOCKED|TYPE8|types write edits Studio scripts; pass --studio-id <id>"
     );
-    assert_eq!(bad.status.code(), Some(2));
-    assert!(text(&bad).contains("BLOCKED|WRIT33|type_name is required"));
-
-    fs::write(&source, "export type Item = { count: string }\nreturn {}\n").unwrap();
-    let verify = run(&home, &root, &["types", "cache", "verify"]);
-    assert_eq!(verify.status.code(), Some(2));
-    assert_eq!(text(&verify).trim(), "STALE|stale");
-    let read = run(&home, &root, &["types", "read", "--type", "Item"]);
-    success(&read);
-    assert!(text(&read).contains("count: string"));
-    assert!(!text(&read).contains("count: number"));
-    let verify = run(&home, &root, &["types", "cache", "verify"]);
-    success(&verify);
-    assert_eq!(text(&verify).trim(), "OK|current");
-
-    let cache_dir = home.join(".cache/harness/type_cache");
-    let index = fs::read_dir(cache_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .unwrap();
-    let mut saved: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
-    saved["definitions"][0]["declaration"] = json!("export type Item = { count: boolean }");
-    fs::write(index, saved.to_string()).unwrap();
-    let verify = run(&home, &root, &["types", "cache", "verify"]);
-    assert_eq!(verify.status.code(), Some(2));
-    assert_eq!(text(&verify).trim(), "STALE|stale");
-    let read = run(&home, &root, &["types", "read", "--type", "Item"]);
-    success(&read);
-    assert!(text(&read).contains("count: string"));
-    assert!(!text(&read).contains("count: boolean"));
+    let cache = run(&home, &root, &["types", "cache", "verify"]);
+    assert_ne!(cache.status.code(), Some(0));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert!(!home.join(".cache/harness/type_cache").exists());
 }

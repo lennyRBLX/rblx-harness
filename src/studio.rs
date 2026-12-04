@@ -1,28 +1,34 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use clap::Parser;
 use std::{
     ffi::OsString,
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
+use crate::source::{Scope, SourceCache};
+use crate::source_digest::{digest, valid_digest};
+use crate::studio_link::BatchEntry;
+use crate::studio_write::{commit, escape_segment, StudioTarget};
+
+/// `studio reload <action>` and `studio source snapshot`: Luau printed to stdout for the agent
+/// to run through `execute_luau`. Text inputs are inline values or `-` for stdin; no script
+/// source is read from or written to disk.
 #[derive(Parser)]
 struct Generate {
     action: String,
     #[arg(long)]
     side: String,
-    #[arg(long, conflicts_with = "path_file")]
+    /// Target instance names as a JSON array, or `-` to read it from stdin.
+    #[arg(long)]
     path: Option<String>,
+    /// Flat patch candidate source, or `-` to read it from stdin.
     #[arg(long)]
-    path_file: Option<PathBuf>,
+    source: Option<String>,
+    /// Digest (`fnv1a32:<hex>:<len>`) the target's stored source must have.
     #[arg(long)]
-    source: Option<PathBuf>,
-    #[arg(long)]
-    expected: Option<PathBuf>,
-    #[arg(long)]
-    expected_editor: Option<PathBuf>,
-    #[arg(long)]
-    output: PathBuf,
+    expected_digest: Option<String>,
     #[arg(long)]
     session: Option<String>,
     #[arg(long)]
@@ -32,29 +38,105 @@ struct Generate {
     /// Patch mode: `flat` replaces a flat export table, `singleton` rebinds functions.
     #[arg(long, default_value = "flat")]
     mode: String,
-    /// Singleton find-and-replace pairs: a JSON array of `{"find", "replace"}` objects.
+    /// Singleton find-and-replace pairs: a JSON array of `{"find", "replace"}` objects, or `-`
+    /// to read it from stdin.
     #[arg(long)]
-    pairs: Option<PathBuf>,
+    pairs: Option<String>,
 }
-fn pairs_code(path: Option<&PathBuf>) -> Result<String> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Pair {
-        find: String,
-        replace: String,
+
+/// `studio source persist`: one batch-writer commit in stopped Edit, guarded by the digest.
+#[derive(Parser)]
+struct Persist {
+    /// Target instance names as a JSON array, or `-` to read it from stdin.
+    #[arg(long)]
+    path: String,
+    /// Digest the stored source must still have when the commit runs.
+    #[arg(long)]
+    expected_digest: String,
+    /// The accepted source, or `-` to read it from stdin.
+    #[arg(long, conflicts_with = "pairs")]
+    source: Option<String>,
+    /// Find-and-replace pairs applied to the current Studio source, or `-` for stdin.
+    #[arg(long)]
+    pairs: Option<String>,
+}
+
+/// Resolves inline values and `-` (stdin). Only one input of a command may read stdin.
+struct Inputs {
+    stdin_taken: bool,
+}
+
+impl Inputs {
+    fn take(&mut self, name: &str, value: Option<&str>) -> Result<Option<String>> {
+        match value {
+            Some("-") => {
+                ensure!(!self.stdin_taken, "only one input may read stdin; {name} cannot");
+                self.stdin_taken = true;
+                let mut text = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut text)
+                    .map_err(|e| anyhow!("{name} - must be UTF-8 on stdin: {e}"))?;
+                Ok(Some(text))
+            }
+            other => Ok(other.map(str::to_string)),
+        }
     }
-    let usage = "--pairs must be a JSON array of 1-64 {\"find\", \"replace\"} objects with nonempty find";
-    let text = fs::read_to_string(path.ok_or_else(|| anyhow!("{usage}"))?)?;
-    let pairs: Vec<Pair> = serde_json::from_str(&text).map_err(|_| anyhow!("{usage}"))?;
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pair {
+    find: String,
+    replace: String,
+}
+
+const PAIRS_USAGE: &str =
+    "--pairs must be a JSON array of 1-64 {\"find\", \"replace\"} objects with nonempty find";
+
+fn parse_pairs(text: Option<&str>) -> Result<Vec<Pair>> {
+    let pairs: Vec<Pair> =
+        serde_json::from_str(text.ok_or_else(|| anyhow!("{PAIRS_USAGE}"))?)
+            .map_err(|_| anyhow!("{PAIRS_USAGE}"))?;
     if pairs.is_empty() || pairs.len() > 64 || pairs.iter().any(|p| p.find.is_empty()) {
-        bail!("{usage}")
+        bail!("{PAIRS_USAGE}")
     }
-    Ok(pairs
+    Ok(pairs)
+}
+
+fn pairs_code(pairs: &[Pair]) -> String {
+    pairs
         .iter()
         .map(|p| format!("{{Find = {}, Replace = {}}}", literal(&p.find), literal(&p.replace)))
         .collect::<Vec<_>>()
-        .join(", "))
+        .join(", ")
 }
+
+/// `PatchCore.ApplyPairs` in Rust: pairs apply in order and each find must match exactly once
+/// in the current text, overlapping matches included.
+fn apply_pairs(source: &str, pairs: &[Pair]) -> Result<String> {
+    let mut text = source.to_string();
+    for (index, pair) in pairs.iter().enumerate() {
+        let n = index + 1;
+        let first = text
+            .find(&pair.find)
+            .ok_or_else(|| anyhow!("Pair {n} matches zero times; refusing patch"))?;
+        let needle = pair.find.as_bytes();
+        let again = text.as_bytes()[first + 1..]
+            .windows(needle.len())
+            .any(|w| w == needle);
+        ensure!(!again, "Pair {n} matches several times; refusing patch");
+        text.replace_range(first..first + pair.find.len(), &pair.replace);
+    }
+    Ok(text)
+}
+
+fn expected_digest(value: Option<&str>) -> Result<String> {
+    match value {
+        Some(d) if valid_digest(d) => Ok(d.to_string()),
+        _ => bail!("--expected-digest must be a source digest (fnv1a32:<8 hex>:<length>) from `studio source snapshot`"),
+    }
+}
+
 fn literal(s: &str) -> String {
     let mut out = String::from("\"");
     for b in s.bytes() {
@@ -78,23 +160,23 @@ fn side_guard(side: &str) -> Result<String> {
     };
     Ok(out)
 }
-fn target_code(path: Option<&str>) -> Result<String> {
-    let items: Vec<String> = serde_json::from_str(
-        path.ok_or_else(|| anyhow!("--path must be a JSON array of nonempty instance names"))?,
-    )
-    .map_err(|_| anyhow!("--path must be a JSON array of nonempty instance names"))?;
+const PATH_USAGE: &str = "--path must be a JSON array of nonempty instance names";
+fn path_names(path: Option<&str>) -> Result<Vec<String>> {
+    let items: Vec<String> = serde_json::from_str(path.ok_or_else(|| anyhow!("{PATH_USAGE}"))?)
+        .map_err(|_| anyhow!("{PATH_USAGE}"))?;
     if items.is_empty() || items.iter().any(|s| s.is_empty()) {
-        bail!("--path must be a JSON array of nonempty instance names");
+        bail!("{PATH_USAGE}");
     }
+    Ok(items)
+}
+fn target_code(path: Option<&str>) -> Result<String> {
+    let items = path_names(path)?;
     Ok(format!("local Target = game\nfor _, Segment in {{{}}} do\n    local Match\n    for _, Child in Target:GetChildren() do\n        if Child.Name == Segment then\n            assert(not Match, \"Ambiguous path segment: \" .. Segment)\n            Match = Child\n        end\n    end\n    assert(Match, \"Missing path segment: \" .. Segment)\n    Target = Match\nend\n", items.iter().map(|s|literal(s)).collect::<Vec<_>>().join(", ")))
 }
-fn content(p: Option<&PathBuf>) -> Result<String> {
-    Ok(fs::read_to_string(
-        p.ok_or_else(|| anyhow!("missing source file"))?,
-    )?)
-}
-fn check(expected: Option<&PathBuf>) -> Result<String> {
-    Ok(format!("local Editor = game:GetService(\"ScriptEditorService\")\nlocal Expected = {}\nassert(Target.Source == Expected, \"Stored source changed; inspect before retrying\")\n", literal(&content(expected)?)))
+/// FNV-1a 32 with CRLF read as LF; the Luau twin of `source_digest::digest`.
+const DIGEST_LUAU: &str = "local function Digest(Source)\n    local Text = (string.gsub(Source, \"\\r\\n\", \"\\n\"))\n    local Hash = 2166136261\n    for Start = 1, #Text, 1024 do\n        for _, Byte in {string.byte(Text, Start, math.min(Start + 1023, #Text))} do\n            Hash = bit32.bxor(Hash, Byte)\n            Hash = (bit32.lshift(Hash, 24) + Hash * 403) % 4294967296\n        end\n    end\n    return string.format(\"fnv1a32:%08x:%d\", Hash, #Text)\nend\n";
+fn check(expected: &str) -> String {
+    format!("local Editor = game:GetService(\"ScriptEditorService\")\n{DIGEST_LUAU}local ExpectedDigest = {}\nassert(Digest(Target.Source) == ExpectedDigest, \"Stored source changed; inspect before retrying\")\n", literal(expected))
 }
 fn asset(s: &str) -> String {
     if s.contains('\r') {
@@ -107,33 +189,23 @@ fn asset(s: &str) -> String {
     format!("[{eq}[\n{s}]{eq}]")
 }
 fn generate(a: Generate, reload: bool) -> Result<i32> {
-    let path_text = match &a.path_file {
-        Some(p) => Some(fs::read_to_string(p)?),
-        None => a.path.clone(),
-    };
+    let mut inputs = Inputs { stdin_taken: false };
+    let path_text = inputs.take("--path", a.path.as_deref())?;
+    let source_text = inputs.take("--source", a.source.as_deref())?;
+    let pairs_text = inputs.take("--pairs", a.pairs.as_deref())?;
     let mut out = side_guard(&a.side)?;
     if !reload {
-        if !["snapshot", "persist"].contains(&a.action.as_str()) {
-            bail!("Unknown source action")
+        if a.action != "snapshot" {
+            bail!("Unknown source action; persist runs through the batch writer with --studio-id")
         }
-        if a.action == "persist"
-            && (a.side != "Edit"
-                || a.source.is_none()
-                || a.expected.is_none()
-                || a.expected_editor.is_none())
-        {
-            bail!("persist requires stopped Edit, --source, --expected and --expected-editor")
+        if a.source.is_some() || a.pairs.is_some() || a.expected_digest.is_some() {
+            bail!("snapshot takes only --side and --path")
         }
         out.push_str(&target_code(path_text.as_deref())?);
         out.push_str(
             "assert(Target:IsA(\"LuaSourceContainer\"), \"Target must contain source\")\n",
         );
-        if a.action == "snapshot" {
-            out.push_str("local Editor = game:GetService(\"ScriptEditorService\")\nreturn {Path = Target:GetFullName(), Stored = Target.Source, Editor = Editor:GetEditorSource(Target)}\n");
-        } else {
-            out.push_str(&check(a.expected.as_ref())?);
-            out.push_str(&format!("local ExpectedEditor = {}\nlocal NewSource = {}\nassert(Editor:GetEditorSource(Target) == ExpectedEditor, \"Editor draft changed; inspect before retrying\")\nEditor:UpdateSourceAsync(Target, function(Current)\n    if Current ~= ExpectedEditor or Target.Source ~= Expected then\n        return nil\n    end\n    return NewSource\nend)\nassert(Editor:GetEditorSource(Target) == NewSource, \"Editor update was not applied\")\nassert(Target.Source == Expected or Target.Source == NewSource, \"Stored source changed during edit\")\nif Target.Source ~= NewSource then\n    Target.Source = NewSource\nend\nassert(Target.Source == NewSource and Editor:GetEditorSource(Target) == NewSource, \"Source verification failed\")\nreturn {{Path = Target:GetFullName(), StoredMatches = true, EditorMatches = true}}\n",literal(&content(a.expected_editor.as_ref())?),literal(&content(a.source.as_ref())?)));
-        }
+        out.push_str(&format!("local Editor = game:GetService(\"ScriptEditorService\")\n{DIGEST_LUAU}local Stored = Target.Source\nlocal Draft = Editor:GetEditorSource(Target)\nreturn {{Path = Target:GetFullName(), StoredDigest = Digest(Stored), EditorDigest = Digest(Draft), DraftMatches = Draft == Stored}}\n"));
     } else {
         let session = a.session.as_deref().unwrap_or("");
         if session.is_empty()
@@ -194,65 +266,147 @@ fn generate(a: Generate, reload: bool) -> Result<i32> {
                             _ => bail!("--mode must be flat or singleton"),
                         };
                         if singleton {
-                            if a.pairs.is_none() || a.source.is_some() || a.expected.is_none() || !a.audited {
-                                bail!("singleton patch requires --pairs, --expected and --audited, and no --source")
+                            if a.pairs.is_none() || a.source.is_some() || a.expected_digest.is_none() || !a.audited {
+                                bail!("singleton patch requires --pairs, --expected-digest and --audited, and no --source")
                             }
-                        } else if a.source.is_none() || a.expected.is_none() || !a.audited || a.pairs.is_some() {
-                            bail!("patch requires --source, --expected and --audited after reviewing the module and callers")
+                        } else if a.source.is_none() || a.expected_digest.is_none() || !a.audited || a.pairs.is_some() {
+                            bail!("patch requires --source, --expected-digest and --audited after reviewing the module and callers")
                         }
+                        let expected = expected_digest(a.expected_digest.as_deref())?;
                         let pairs = if singleton {
-                            Some(pairs_code(a.pairs.as_ref())?)
+                            Some(pairs_code(&parse_pairs(pairs_text.as_deref())?))
                         } else {
                             None
                         };
-                        out.push_str(&check(a.expected.as_ref())?);
+                        out.push_str(&check(&expected));
                         let candidate_source = match &pairs {
                             Some(pairs) => {
                                 out.push_str(&format!("local PatchCore = (function()\n{}\nend)()\nlocal Pairs = {{{pairs}}}\nlocal LiveState = Root.Command:Invoke({{Action = \"Status\", Target = Target, Session = Session}})\nassert(LiveState.Mode == nil or LiveState.Mode == \"Singleton\", \"Target was patched in another mode\")\nlocal BaseSource = LiveState.Source or Target.Source\nlocal Patched = PatchCore.ApplyPairs(BaseSource, Pairs)\nRequest.Mode = \"Singleton\"\nRequest.Pairs = Pairs\nRequest.BaseSource = Target.Source\nRequest.PatchedSource = Patched\n", include_str!("../tools/hot_reload/PatchCore.luau").trim_end()));
                                 "Patched".to_string()
                             }
-                            None => literal(&content(a.source.as_ref())?),
+                            None => literal(source_text.as_deref().unwrap_or_default()),
                         };
-                        out.push_str(&format!("assert(Editor:GetEditorSource(Target) == Expected, \"Editor draft differs; inspect before retrying\")\nassert(Target.Archivable, \"Target is not Archivable\")\nlocal State = Root.Command:Invoke({{Action = \"Status\", Target = Target, Session = Session}})\nassert(State.Revision == Request.ExpectedRevision, \"Stale revision\")\nassert(State.Status ~= \"Pending\" and State.Status ~= \"TimedOut\", \"Bridge unavailable\")\nassert(State.RetainedCandidates < State.CandidateLimit, \"Candidate limit reached\")\nlocal Candidate = Target:Clone()\nfor _, Descendant in Candidate:GetDescendants() do\n    if Descendant:IsA(\"BaseScript\") then\n        Candidate:Destroy()\n        error(\"Executable descendants require a project adapter\")\n    end\nend\nCandidate.Name = {}\nCandidate:SetAttribute(\"HarnessHotReloadSession\", Session)\nCandidate.Source = {}\nCandidate.Parent = Target.Parent\nRequest.Candidate = Candidate\nlocal Success, Result = pcall(function() return Root.Command:Invoke(Request) end)\nif not Success then\n    Candidate:Destroy()\n    error(Result)\nend\nreturn {{RequestId = Request.RequestId, Candidate = Candidate:GetFullName(), Accepted = Result.Accepted}}\n",literal(&format!("__HotCandidate_{id}")),candidate_source));
+                        out.push_str(&format!("assert(Editor:GetEditorSource(Target) == Target.Source, \"Editor draft differs; inspect before retrying\")\nassert(Target.Archivable, \"Target is not Archivable\")\nlocal State = Root.Command:Invoke({{Action = \"Status\", Target = Target, Session = Session}})\nassert(State.Revision == Request.ExpectedRevision, \"Stale revision\")\nassert(State.Status ~= \"Pending\" and State.Status ~= \"TimedOut\", \"Bridge unavailable\")\nassert(State.RetainedCandidates < State.CandidateLimit, \"Candidate limit reached\")\nlocal Candidate = Target:Clone()\nfor _, Descendant in Candidate:GetDescendants() do\n    if Descendant:IsA(\"BaseScript\") then\n        Candidate:Destroy()\n        error(\"Executable descendants require a project adapter\")\n    end\nend\nCandidate.Name = {}\nCandidate:SetAttribute(\"HarnessHotReloadSession\", Session)\nCandidate.Source = {}\nCandidate.Parent = Target.Parent\nRequest.Candidate = Candidate\nlocal Success, Result = pcall(function() return Root.Command:Invoke(Request) end)\nif not Success then\n    Candidate:Destroy()\n    error(Result)\nend\nreturn {{RequestId = Request.RequestId, Candidate = Candidate:GetFullName(), Accepted = Result.Accepted}}\n",literal(&format!("__HotCandidate_{id}")),candidate_source));
                     }
                 }
             }
         }
     }
-    let output_abs = absolute(&a.output)?;
-    for p in [&a.source, &a.expected, &a.expected_editor, &a.path_file]
-        .into_iter()
-        .flatten()
-    {
-        if absolute(p)? == output_abs {
-            bail!("--output must not overwrite an input source or snapshot")
-        }
-    }
-    fs::write(&a.output, out)?;
-    println!(
-        "Generated {} for {}: {}",
-        a.action,
-        a.side,
-        a.output.display()
-    );
+    print!("{out}");
     Ok(0)
 }
-fn absolute(p: &Path) -> Result<PathBuf> {
-    if p.exists() {
-        Ok(fs::canonicalize(p)?)
-    } else {
-        let parent = p
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        Ok(fs::canonicalize(parent)?.join(p.file_name().ok_or_else(|| anyhow!("invalid path"))?))
+
+/// Persists accepted source through the batch writer: one `apply_batch` commit whose digest
+/// check refuses the write when Studio's stored source no longer has `--expected-digest`.
+/// With `--pairs` the current source is read into memory first and the pairs apply to it.
+fn persist(target: Option<StudioTarget>, a: Persist) -> Result<i32> {
+    let mut inputs = Inputs { stdin_taken: false };
+    let path_text = inputs.take("--path", Some(&a.path))?;
+    let source_text = inputs.take("--source", a.source.as_deref())?;
+    let pairs_text = inputs.take("--pairs", a.pairs.as_deref())?;
+    let Some(target) = target else {
+        println!("persist: REFUSED\n\npersist writes through the batch writer; pass --studio-id <id>");
+        return Ok(2);
+    };
+    let instance_path = path_names(path_text.as_deref())?
+        .iter()
+        .map(|s| escape_segment(s))
+        .collect::<Vec<_>>()
+        .join("/");
+    let expected = expected_digest(Some(&a.expected_digest))?;
+    let pairs = match (&source_text, &pairs_text) {
+        (Some(_), None) => None,
+        (None, Some(text)) => Some(parse_pairs(Some(text))?),
+        _ => bail!("persist requires exactly one of --source or --pairs"),
+    };
+    let mut rpc = match target.connect() {
+        Ok(rpc) => rpc,
+        Err(e) => {
+            println!("persist: UNAVAILABLE\n\n{e}");
+            return Ok(3);
+        }
+    };
+    let new_text = match pairs {
+        None => source_text.unwrap_or_default(),
+        Some(pairs) => {
+            let set = match rpc.read_sources(
+                &Scope::Roots(vec![instance_path.clone()]),
+                &mut SourceCache::new(),
+            ) {
+                Ok(set) => set,
+                Err(e) => {
+                    println!("persist: UNAVAILABLE\n\n{e}");
+                    return Ok(3);
+                }
+            };
+            let matches: Vec<_> = set
+                .entries
+                .iter()
+                .filter(|e| e.instance_path == instance_path)
+                .collect();
+            let [entry] = matches.as_slice() else {
+                println!(
+                    "persist: REFUSED\n\n{instance_path}: {} scripts at this path",
+                    matches.len()
+                );
+                return Ok(2);
+            };
+            if entry.digest != expected {
+                println!(
+                    "persist: REFUSED\n\n{instance_path}: digest-mismatch (Studio has {}); take a fresh snapshot",
+                    entry.digest
+                );
+                return Ok(2);
+            }
+            match apply_pairs(&entry.text, &pairs) {
+                Ok(text) => text,
+                Err(e) => {
+                    println!("persist: REFUSED\n\n{instance_path}: {e}");
+                    return Ok(2);
+                }
+            }
+        }
+    };
+    let batch = [BatchEntry {
+        instance_path: instance_path.clone(),
+        expected_digest: Some(expected),
+        new_text,
+        create: None,
+    }];
+    let written = digest(batch[0].new_text.as_bytes());
+    match commit(&mut rpc, &batch) {
+        Ok(_) => {
+            println!(
+                "{}",
+                serde_json::json!({"status": "committed", "path": instance_path, "digest": written})
+            );
+            Ok(0)
+        }
+        Err(e) => {
+            println!("persist: REFUSED\n\n{e}");
+            Ok(2)
+        }
     }
 }
+
 pub fn run(args: &[OsString]) -> Result<i32> {
     let (cmd, rest) = args
         .split_first()
         .ok_or_else(|| anyhow!("missing studio command"))?;
     match cmd.to_str().unwrap_or("") {
+        "source" if rest.first().is_some_and(|a| a == "persist") => {
+            let mut rest = rest[1..].to_vec();
+            let target = StudioTarget::take_from(&mut rest)?;
+            let mut argv = vec![OsString::from("studio source persist")];
+            argv.extend(rest);
+            match Persist::try_parse_from(argv) {
+                Ok(a) => persist(target, a),
+                Err(e) => {
+                    e.print()?;
+                    Ok(2)
+                }
+            }
+        }
         "source" | "reload" => {
             let mut argv = vec![OsString::from("studio")];
             argv.extend_from_slice(rest);
@@ -269,6 +423,8 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         "census" => census(rest),
         "boot" => boot(rest),
         "output" => output(rest),
+        "artifact" => artifact(rest),
+        "organize" => crate::organize::run(rest),
         _ => bail!("unknown studio command: {}", cmd.to_string_lossy()),
     }
 }
@@ -277,272 +433,12 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader, Write},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
+    io::Write,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const MCP_REMEDY: &str = "Restart Roblox Studio, open the project place, enable MCP, then retry.";
-fn studio_mcp_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("ROBLOX_STUDIO_MCP")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-    {
-        return Some(path);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let versions = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox/Versions");
-        fs::read_dir(versions)
-            .ok()?
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| {
-                let path = entry.path().join("StudioMCP.exe");
-                if !path.is_file() {
-                    return None;
-                }
-                Some((fs::metadata(&path).ok()?.modified().ok()?, path))
-            })
-            .max_by(|a, b| a.0.cmp(&b.0))
-            .map(|(_, path)| path)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Some(PathBuf::from(
-            "/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP",
-        ))
-    }
-}
-pub struct StudioRpc {
-    child: Child,
-    lines: mpsc::Receiver<String>,
-    id: u64,
-    timeout: Duration,
-    active: Option<String>,
-}
-impl StudioRpc {
-    pub fn new(cmd: Option<&str>, timeout: u64) -> Result<Self> {
-        let default = studio_mcp_path()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let cmd = cmd.unwrap_or(&default);
-        let argv = if Path::new(cmd).exists() {
-            vec![cmd.to_string()]
-        } else {
-            shell_words::split(cmd)?
-        };
-        if argv.is_empty() || !Path::new(&argv[0]).exists() {
-            bail!("studiomcp-absent: Install or repair Roblox Studio, then retry.")
-        }
-        let mut child = Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| {
-                anyhow!("studiomcp-spawn-failed: Install or repair Roblox Studio, then retry.")
-            })?;
-        let stdout = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                match line {
-                    Ok(line) => {
-                        if tx.send(line).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        let mut rpc = Self {
-            child,
-            lines: rx,
-            id: 0,
-            timeout: Duration::from_secs(timeout),
-            active: None,
-        };
-        rpc.request("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"harness","version":"1.0"}}))?;
-        rpc.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
-        Ok(rpc)
-    }
-    fn send(&mut self, msg: Value) -> Result<()> {
-        let stdin = self
-            .child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| anyhow!("studiomcp-unreachable: {MCP_REMEDY}"))?;
-        writeln!(stdin, "{msg}")
-            .and_then(|_| stdin.flush())
-            .map_err(|_| anyhow!("studiomcp-unreachable: {MCP_REMEDY}"))
-    }
-    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.id += 1;
-        let id = self.id;
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                bail!("studiomcp-timeout: {MCP_REMEDY}")
-            }
-            let line = match self.lines.recv_timeout(remaining) {
-                Ok(l) => l,
-                Err(mpsc::RecvTimeoutError::Timeout) => bail!("studiomcp-timeout: {MCP_REMEDY}"),
-                Err(_) => bail!("studiomcp-unreachable: {MCP_REMEDY}"),
-            };
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if v["id"].as_u64() == Some(id) {
-                    if !v["error"].is_null() {
-                        bail!(
-                            "studiomcp-error: {}",
-                            v["error"]["message"].as_str().unwrap_or("unknown error")
-                        )
-                    }
-                    return Ok(v["result"].clone());
-                }
-            }
-        }
-    }
-    pub fn call(
-        &mut self,
-        name: &str,
-        mut arguments: Value,
-        studio_id: Option<&str>,
-    ) -> Result<String> {
-        let selected = studio_id.or(self.active.as_deref());
-        if name != "list_roblox_studios" {
-            if let Some(id) = selected {
-                arguments["studio_id"] = json!(id)
-            }
-        }
-        let result = self.request("tools/call", json!({"name":name,"arguments":arguments}))?;
-        let text = result["content"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter(|v| v["type"] == "text")
-                    .filter_map(|v| v["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        if result["isError"].as_bool().unwrap_or(false) {
-            bail!(
-                "studiomcp-tool-error: {}",
-                if text.is_empty() { name } else { &text }
-            )
-        }
-        Ok(text)
-    }
-    pub fn list_studios(&mut self) -> Result<Vec<Value>> {
-        let raw = self.call("list_roblox_studios", json!({}), None)?;
-        let mut result = Vec::new();
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            let data = if v.is_array() { &v } else { &v["studios"] };
-            if let Some(a) = data.as_array() {
-                for s in a {
-                    let id = s["id"]
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| s["id"].to_string());
-                    result.push(json!({"id":id,"name":s["name"],"active":s["active"].as_bool().unwrap_or(false),"mode":s["mode"],"place_id":s["placeId"],"universe_id":s["universeId"]}));
-                }
-            }
-        }
-        if result.is_empty() {
-            let re = Regex::new(r"(\d{6,})\s+(\S[^\n]*)").unwrap();
-            for c in re.captures_iter(&raw) {
-                result.push(json!({"id":&c[1],"name":c[2].trim(),"active":false}));
-            }
-        }
-        Ok(result)
-    }
-    pub fn read_place_identity(&mut self, id: &str) -> Result<Value> {
-        let code="local h = game:GetService(\"HttpService\") return h:JSONEncode({place_id = game.PlaceId, universe_id = game.GameId, name = game.Name})";
-        let raw = self.call(
-            "execute_luau",
-            json!({"code":code,"datamodel_type":"Edit"}),
-            Some(id),
-        )?;
-        let v: Value = serde_json::from_str(raw.trim()).map_err(|_| {
-            anyhow!("no-place: Open the project place in Roblox Studio, then retry.")
-        })?;
-        if v["place_id"].as_u64().is_none()
-            || v["universe_id"].as_u64().is_none()
-            || v["name"].as_str().is_none()
-        {
-            bail!("no-place: Open the project place in Roblox Studio, then retry.")
-        }
-        Ok(v)
-    }
-    fn select(&mut self, wanted: &BTreeSet<u64>) -> Result<(String, u64)> {
-        let deadline = Instant::now() + self.timeout.min(Duration::from_secs(5));
-        let studios = loop {
-            let s = self.list_studios()?;
-            if !s.is_empty() {
-                break s;
-            }
-            if Instant::now() >= deadline {
-                bail!("no-studio: Open the project place and enable MCP in Roblox Studio Assistant Settings, then retry.")
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
-        let mut found = Vec::new();
-        let mut seen = Vec::new();
-        for s in studios {
-            let id = s["id"].as_str().unwrap_or("").to_string();
-            if let Ok(raw) = self.call(
-                "execute_luau",
-                json!({"code":"return game.PlaceId","datamodel_type":"Edit"}),
-                Some(&id),
-            ) {
-                if let Ok(pid) = raw.trim().parse::<u64>() {
-                    seen.push(pid);
-                    if pid > 0 && (wanted.is_empty() || wanted.contains(&pid)) {
-                        found.push((id, pid));
-                    }
-                }
-            }
-        }
-        if found.len() > 1 {
-            bail!("ambiguous-studio: Close other Roblox Studio places, keep the project place open, then retry.")
-        }
-        if let Some((id, pid)) = found.pop() {
-            let confirm = self.call(
-                "execute_luau",
-                json!({"code":"return game.PlaceId","datamodel_type":"Edit"}),
-                Some(&id),
-            )?;
-            if confirm.trim().parse::<u64>().ok() != Some(pid) {
-                bail!("wrong-place: Open the project place in Roblox Studio, then retry.")
-            }
-            self.active = Some(id.clone());
-            return Ok((id, pid));
-        }
-        if !seen.is_empty() && seen.iter().all(|p| *p == 0) {
-            bail!("unpublished-place: Publish the project place in Roblox Studio, then retry.")
-        }
-        bail!("wrong-place: Open the project place in Roblox Studio, then retry.")
-    }
-}
-impl Drop for StudioRpc {
-    fn drop(&mut self) {
-        self.child.stdin.take();
-        let end = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < end {
-            if self.child.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+pub use crate::studio_link::StudioRpc;
+use crate::studio_link::MCP_REMEDY;
 
 pub const UNIVERSE_LUAU:&str = "\nlocal AssetService = game:GetService(\"AssetService\")\nlocal pages = AssetService:GetGamePlacesAsync()\nlocal out = {}\nwhile true do\n\tfor _, place in pages:GetCurrentPage() do\n\t\ttable.insert(out, place.PlaceId .. \"|\" .. place.Name)\n\tend\n\tif pages.IsFinished then break end\n\tpages:AdvanceToNextPageAsync()\nend\nreturn \"<<PLACES \" .. #out .. \"\\n\" .. table.concat(out, \"\\n\") .. \"\\nPLACES>>\"\n";
 fn records(response: &str, tag: &str, cause: &str) -> Result<Vec<String>> {
@@ -621,22 +517,30 @@ pub fn read_places_block(path: &Path) -> Result<BTreeMap<String, u64>> {
     }
     Ok(result)
 }
+/// Rewrites the `## places` block as `Name|PlaceId` lines; `- Name` lines of places that stay
+/// unmapped are kept after them.
 pub fn write_places_block(path: &Path, mapping: &BTreeMap<String, u64>) -> Result<()> {
-    let block = format!(
-        "## places\n\n{}\n",
-        mapping
-            .iter()
-            .map(|(n, p)| format!("{n}|{p}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
     let text = match fs::read_to_string(path) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(fs::write(path, block)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
     let (b, e) = guidance(&text)?;
     let section = &text[b..e];
+    let mut lines: Vec<String> = mapping.iter().map(|(n, p)| format!("{n}|{p}")).collect();
+    if let Some((s, t)) = places_span(section) {
+        for line in section[s..t].lines().skip(1) {
+            if let Some(name) = line.trim().strip_prefix("- ") {
+                if !mapping.contains_key(name.trim()) {
+                    lines.push(line.trim().to_string());
+                }
+            }
+        }
+    }
+    let block = format!("## places\n\n{}\n", lines.join("\n"));
+    if text.is_empty() {
+        return Ok(fs::write(path, block)?);
+    }
     let updated = if let Some((s, t)) = places_span(section) {
         format!("{}{}{}", &section[..s], block, &section[t..])
     } else {
@@ -819,6 +723,9 @@ fn clean(args: &[OsString]) -> Result<i32> {
             .collect();
         let mut rpc = StudioRpc::new(if cmd.is_empty() { None } else { Some(&cmd) }, 30)?;
         let (_, pid) = rpc.select(&wanted)?;
+        if delete {
+            rpc.ensure_writable(None)?;
+        }
         let _lock = PlaceLock::new(pid, &session, "rig_clean")?;
         let code = if delete { DELETE_LUAU } else { SCAN_LUAU };
         let text = rpc.call("execute_luau", json!({"code":code}), None)?;
@@ -847,85 +754,102 @@ fn clean(args: &[OsString]) -> Result<i32> {
         Ok(if failed { 2 } else { 0 })
     })())
 }
+const MAP_USAGE: &str = "usage: harness studio map <Name> [--studio-id <id>]";
+
+/// `studio map <Name>`: records the PlaceId of the place open in Studio as `Name` in the
+/// AGENTS.md `## places` block. A local file or an unsaved place is refused, as are a name the
+/// manifest does not list and a PlaceId another name already holds.
 fn map(args: &[OsString]) -> Result<i32> {
     env_result((|| {
         let root = PathBuf::from(opts(args, "--root", "."));
         let cmd = opts(args, "--mcp-cmd", "");
-        let agents = root.join("AGENTS.md");
-        let mapping = read_places_block(&agents)?;
-        let wanted = mapping.values().copied().filter(|v| *v > 0).collect();
-        let mut children = Vec::new();
-        if let Ok(dir) = fs::read_dir(root.join("places")) {
-            for entry in dir {
-                let e = entry?;
-                if e.path().is_dir() {
-                    children.push(e.file_name().to_string_lossy().into_owned())
-                }
-            }
-        }
-        children.sort();
-        let mut rpc = StudioRpc::new(if cmd.is_empty() { None } else { Some(&cmd) }, 30)?;
-        let (id, _) = rpc.select(&wanted)?;
-        let universe = parse_universe(&rpc.call(
-            "execute_luau",
-            json!({"code":UNIVERSE_LUAU,"datamodel_type":"Edit"}),
-            Some(&id),
-        )?)?;
-        let mut new = BTreeMap::new();
-        let mut owners = BTreeMap::new();
-        let mut problems = Vec::new();
-        let mut mapped = Vec::new();
-        for name in children {
-            let pid = mapping.get(&name).copied().unwrap_or(0);
-            if pid > 0 {
-                if !universe.contains_key(&pid) {
-                    problems.push(format!("ENV|stale-mapping|Open the right project experience, update places/{name} PlaceId, then retry."));
-                    continue;
-                }
-                if let Some(owner) = owners.get(&pid) {
-                    problems.push(format!("ENV|duplicate-mapping|Give places/{owner} and places/{name} unique PlaceIds, then retry."));
-                    continue;
-                }
-                new.insert(name.clone(), pid);
-                owners.insert(pid, name);
+        let studio_id = opts(args, "--studio-id", "");
+        let mut names = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].to_string_lossy();
+            if ["--root", "--mcp-cmd", "--studio-id"].contains(&a.as_ref()) {
+                i += 2;
                 continue;
             }
-            let matches = universe
+            if a == "--help" || a == "-h" {
+                println!("{MAP_USAGE}");
+                return Ok(0);
+            }
+            if a.starts_with('-') {
+                println!("{MAP_USAGE}");
+                return Ok(2);
+            }
+            names.push(a.into_owned());
+            i += 1;
+        }
+        let [name] = names.as_slice() else {
+            println!("{MAP_USAGE}");
+            return Ok(2);
+        };
+        let valid = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && name.chars().all(|c| c.is_ascii_alphanumeric());
+        if !valid {
+            println!("map|REFUSED|place names are ASCII letters and digits, starting with a letter");
+            return Ok(2);
+        }
+        let manifest: Option<Value> = fs::read(root.join("manifest.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        if let Some(places) = manifest.as_ref().and_then(|m| m["places"].as_array()) {
+            if !places.iter().any(|p| p.as_str() == Some(name.as_str())) {
+                let listed: Vec<&str> = places.iter().filter_map(Value::as_str).collect();
+                println!(
+                    "map|REFUSED|{name} is not a manifest place; places: {}",
+                    listed.join(", ")
+                );
+                return Ok(2);
+            }
+        }
+        let mut rpc = StudioRpc::new(if cmd.is_empty() { None } else { Some(&cmd) }, 30)?;
+        let studios = rpc.list_studios()?;
+        let entry = if studio_id.is_empty() {
+            match studios.as_slice() {
+                [] => bail!("no-studio: Open the place in Roblox Studio with MCP enabled, then retry."),
+                [one] => one,
+                _ => bail!("ambiguous-studio: Several Studios are open; pass --studio-id from list_roblox_studios."),
+            }
+        } else {
+            studios
                 .iter()
-                .filter(|(id, n)| *n == &name && !owners.contains_key(*id))
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>();
-            if matches.len() == 1 {
-                let id = matches[0];
-                new.insert(name.clone(), id);
-                owners.insert(id, name.clone());
-                mapped.push((name, id));
-            } else {
-                problems.push(format!(
-                    "ENV|unmapped-child|Link places/{name} to its Roblox PlaceId, then retry."
-                ));
+                .find(|s| s["id"] == studio_id.as_str())
+                .ok_or_else(|| anyhow!("no-studio: Studio {studio_id} is not open; pass an id from list_roblox_studios."))?
+        };
+        let id = entry["id"].as_str().unwrap_or_default().to_string();
+        if let Err(e) = crate::studio_link::check_writable(entry) {
+            println!("map|REFUSED|{e:#}");
+            return Ok(2);
+        }
+        let identity = rpc.read_place_identity(&id)?;
+        let place_id = identity["place_id"].as_u64().unwrap_or(0);
+        if place_id == 0 {
+            bail!("unpublished-place: Publish the place to Roblox, then retry.")
+        }
+        let agents = root.join("AGENTS.md");
+        let mut mapping = read_places_block(&agents)?;
+        if let Some((owner, _)) = mapping
+            .iter()
+            .find(|(n, p)| **p == place_id && n.as_str() != name)
+        {
+            println!("map|REFUSED|PlaceId {place_id} is already mapped to {owner}");
+            return Ok(2);
+        }
+        let previous = mapping.insert(name.clone(), place_id);
+        write_places_block(&agents, &mapping)?;
+        println!(
+            "place|{name}|{place_id}|universe={}|{}",
+            identity["universe_id"],
+            match previous {
+                Some(old) if old == place_id => "unchanged".to_string(),
+                Some(old) => format!("replaced={old}"),
+                None => "added".to_string(),
             }
-        }
-        for (id, name) in &universe {
-            if !owners.contains_key(id) {
-                problems.push(format!(
-                    "ENV|unmapped-place|Add places/{name} for PlaceId {id}, then retry."
-                ));
-            }
-        }
-        for (name, id) in mapped {
-            println!("mapped|{name}|{id}")
-        }
-        if !problems.is_empty() {
-            for p in problems {
-                println!("{p}")
-            }
-            return Ok(3);
-        }
-        write_places_block(&agents, &new)?;
-        for (name, id) in new {
-            println!("place|{name}|{id}")
-        }
+        );
         Ok(0)
     })())
 }
@@ -939,8 +863,15 @@ fn census(args: &[OsString]) -> Result<i32> {
             .values()
             .copied()
             .collect();
+        let studio_id = opts(args, "--studio-id", "");
         let mut rpc = StudioRpc::new(if cmd.is_empty() { None } else { Some(&cmd) }, 30)?;
-        let (_, pid) = rpc.select(&wanted)?;
+        let pid = if studio_id.is_empty() {
+            rpc.select(&wanted)?.1
+        } else {
+            let identity = rpc.read_place_identity(&studio_id)?;
+            rpc.set_target(&studio_id);
+            identity["place_id"].as_u64().unwrap_or(0)
+        };
         let _lock = PlaceLock::new(pid, &session, "map_census")?;
         let text = rpc.call("execute_luau", json!({"code":CENSUS_LUAU}), None)?;
         let rows = records(&text, "CENSUS", "census")?;
@@ -975,43 +906,21 @@ fn census(args: &[OsString]) -> Result<i32> {
                 notes.push(format!("census|{path}|{} parts|{}", n[0], opts.join(", ")))
             }
         }
-        let mut files = Vec::new();
-        let mut i = 0;
-        while i < args.len() {
-            let a = args[i].to_string_lossy();
-            if ["--root", "--mcp-cmd", "--session"].contains(&a.as_ref()) {
-                i += 2;
-            } else {
-                files.push(PathBuf::from(args[i].clone()));
-                i += 1;
-            }
-        }
-        if files.is_empty() {
-            for entry in walkdir::WalkDir::new(root.join("shared"))
-                .follow_links(false)
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                if entry.file_type().is_file() {
-                    files.push(entry.path().to_path_buf())
-                }
-            }
-        }
+        // Scripts to scan: the place's own scripts, read into memory and labelled by
+        // instance path.
+        let set = rpc.read_sources(
+            &crate::source::Scope::Place,
+            &mut crate::source::SourceCache::new(),
+        )?;
+        let sources: Vec<(String, std::sync::Arc<str>)> = set
+            .entries
+            .into_iter()
+            .map(|entry| (entry.instance_path, entry.text))
+            .collect();
         let re = Regex::new(r#"([%\w_.\[\]"']+):(Destroy|Clone)\s*\("#).unwrap();
         let mut skipped = Vec::new();
         let mut findings = Vec::new();
-        for path in files {
-            if !matches!(
-                path.extension().and_then(|s| s.to_str()),
-                Some("lua" | "luau")
-            ) || path
-                .symlink_metadata()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            let text = fs::read_to_string(&path)?;
+        for (label, text) in &sources {
             for (line_no, line) in text.lines().enumerate() {
                 for m in re.captures_iter(line) {
                     let chain = &m[1];
@@ -1027,20 +936,14 @@ fn census(args: &[OsString]) -> Result<i32> {
                     if let Some((target, n)) = hit {
                         if n[0] > 1000 {
                             findings.push((
-                                path.clone(),
+                                label.clone(),
                                 line_no + 1,
                                 m.get(1).unwrap().start() + 1,
                                 format!("{chain}:{method} on {target} ({} parts)", n[0]),
                             ));
                         }
                     } else {
-                        skipped.push(format!(
-                            "{}:{} {}:{}",
-                            elide(&path, &root),
-                            line_no + 1,
-                            chain,
-                            method
-                        ));
+                        skipped.push(format!("{label}:{} {chain}:{method}", line_no + 1));
                     }
                 }
             }
@@ -1055,7 +958,7 @@ fn census(args: &[OsString]) -> Result<i32> {
                     if previous.is_some() {
                         println!()
                     }
-                    println!("{}:\n", elide(&path, &root));
+                    println!("{path}:\n");
                     previous = Some(path);
                 }
                 println!("{line}|{col}|OPT23|{subject}|frame-stagger - >1000 parts in one frame");
@@ -1072,112 +975,75 @@ fn census(args: &[OsString]) -> Result<i32> {
     })())
 }
 
+/// Errors the place's language server reports for `place`, outside packages, shared modules
+/// and tests, as the boot verdict's `diagnostics` entry.
+fn boot_diagnostics(root: &Path, place: &str) -> Result<Value> {
+    let args = json!({"place": place, "limit": 500});
+    let report = crate::lsp::query(root, "diagnostics", args).map_err(|e| {
+        let text = format!("{e:#}");
+        match text.split_once(": ") {
+            Some((cause, rest)) if !cause.contains(' ') => anyhow!("{cause}: {rest}"),
+            _ => anyhow!("lsp-unavailable: {text}"),
+        }
+    })?;
+    let skipped = |path: &str| {
+        path.split('/')
+            .any(|s| matches!(s, "_Index" | "Packages" | "Modules" | "Tests" | "tests"))
+    };
+    let errors: Vec<String> = report["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["severity"] == "error")
+        .filter(|d| !d["path"].as_str().is_some_and(skipped))
+        .map(|d| {
+            format!(
+                "{}({},{}): {}",
+                d["path"].as_str().unwrap_or(""),
+                d["line"],
+                d["column"],
+                d["message"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    Ok(json!({"pass": errors.is_empty(), "findings": errors.len(),
+              "lines": errors.iter().take(20).collect::<Vec<_>>(),
+              "plugin": report["plugin"], "truncated": report["truncated"]}))
+}
+
 fn boot(args: &[OsString]) -> Result<i32> {
     let root = fs::canonicalize(opts(args, "--root", "."))?;
-    let project = opts(args, "--project", "default.project.json");
+    let named = opts(args, "--place", "");
     let seconds = opts(args, "--play-seconds", "12.0").parse::<f64>()?;
     let cmd = opts(args, "--mcp-cmd", "");
     let log = opts(args, "--console-log", "");
     let session = opts(args, "--session", "local");
-    let mut verdict = json!({"sourcemap":null,"analyze":null,"play":null,"pass":false});
+    let mut verdict = json!({"diagnostics":null,"play":null,"pass":false});
     let result = (|| -> Result<i32> {
-        let project_path = root.join(&project);
-        if !project_path.is_file() {
-            bail!("no-project: no {project} under {}", root.display())
+        let places = read_places_block(&root.join("AGENTS.md")).unwrap_or_default();
+        if places.is_empty() {
+            bail!("no-places: AGENTS.md under {} maps no place; open one in Studio and map it with `harness studio map <Name>`", root.display())
         }
-        let tmp = tempfile::tempdir()?;
-        let smap = tmp.path().join("sourcemap.json");
-        let generated = Command::new("argon")
-            .args(["sourcemap"])
-            .arg(&project_path)
-            .arg("-o")
-            .arg(&smap)
-            .current_dir(&root)
-            .output()?;
-        if !generated.status.success() || !smap.is_file() {
-            let detail = String::from_utf8_lossy(&[generated.stdout, generated.stderr].concat())
-                .trim()
-                .to_string();
-            let tail = detail
-                .chars()
-                .rev()
-                .take(400)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>();
-            verdict["sourcemap"] = json!({"pass":false,"detail":tail});
-            return Ok(2);
-        }
-        verdict["sourcemap"] = json!({"pass":true});
-        let harness = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let definitions = harness.join("tools/globalTypes.d.luau");
-        if !definitions.is_file() {
-            bail!("definitions-absent: vendored globalTypes.d.luau missing")
-        }
-        let bundled = harness.join("tools/bin/luau-lsp");
-        let lsp = if bundled.exists() {
-            bundled
-        } else {
-            PathBuf::from("luau-lsp")
-        };
-        let mut command = Command::new(lsp);
-        command
-            .current_dir(&root)
-            .args([
-                "analyze",
-                "--flag:LuauSolverV2=true",
-                "--no-strict-dm-types",
-                "--platform",
-                "roblox",
-                "--sourcemap",
-            ])
-            .arg(&smap)
-            .arg("--definitions")
-            .arg(format!("@roblox={}", definitions.display()))
-            .arg("--base-luaurc")
-            .arg(harness.join("tools/base.luaurc"))
-            .args([
-                "--ignore",
-                "**/_Index/**",
-                "--ignore",
-                "**/Packages/**",
-                "--ignore",
-                "**/Modules/**",
-                "--ignore",
-                "**/tests/**",
-            ]);
-        let mut found = false;
-        for name in ["shared", "places"] {
-            if root.join(name).is_dir() {
-                command.arg(name);
-                found = true
+        let chosen = |pid: Option<u64>| -> Result<String> {
+            if !named.is_empty() {
+                ensure!(places.contains_key(&named), "unknown-place: {named} is not in AGENTS.md");
+                return Ok(named.clone());
             }
-        }
-        if !found {
-            command.arg(".");
-        }
-        let analyzed = command.output()?;
-        let all = String::from_utf8_lossy(&[analyzed.stdout, analyzed.stderr].concat()).to_string();
-        if !matches!(analyzed.status.code(), Some(0 | 1)) {
-            let detail = all
-                .trim()
-                .chars()
-                .rev()
-                .take(300)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>();
-            bail!("analyze-crashed: {detail}")
-        }
-        let re = Regex::new(r"^.+\(\d+,\d+\): \w+").unwrap();
-        let findings = all.lines().filter(|l| re.is_match(l)).collect::<Vec<_>>();
-        verdict["analyze"] = json!({"pass":findings.is_empty(),"findings":findings.len(),"lines":findings.iter().take(20).collect::<Vec<_>>()});
+            if let Some(pid) = pid {
+                if let Some((name, _)) = places.iter().find(|(_, id)| **id == pid) {
+                    return Ok(name.clone());
+                }
+            }
+            match places.keys().collect::<Vec<_>>().as_slice() {
+                [one] => Ok((*one).clone()),
+                _ => bail!("unknown-place: name the place with --place"),
+            }
+        };
         let (lines, place) = if !log.is_empty() {
             if !Path::new(&log).is_file() {
                 bail!("console-log-absent: {log}")
             }
+            verdict["diagnostics"] = boot_diagnostics(&root, &chosen(None)?)?;
             (
                 fs::read_to_string(log)?
                     .lines()
@@ -1193,6 +1059,7 @@ fn boot(args: &[OsString]) -> Result<i32> {
             let mut rpc = StudioRpc::new(if cmd.is_empty() { None } else { Some(&cmd) }, 30)?;
             let (_, pid) = rpc.select(&wanted)?;
             let _lock = PlaceLock::new(pid, &session, "boot_smoke")?;
+            verdict["diagnostics"] = boot_diagnostics(&root, &chosen(Some(pid))?)?;
             let before = rpc.call("get_console_output", json!({}), None)?;
             rpc.call("start_stop_play", json!({"is_start":true}), None)?;
             if seconds > 0.0 {
@@ -1228,7 +1095,7 @@ fn boot(args: &[OsString]) -> Result<i32> {
             play["place_id"] = json!(pid)
         }
         verdict["play"] = play;
-        let pass = verdict["analyze"]["pass"] == true && verdict["play"]["pass"] == true;
+        let pass = verdict["diagnostics"]["pass"] == true && verdict["play"]["pass"] == true;
         verdict["pass"] = json!(pass);
         Ok(if pass { 0 } else { 2 })
     })();
@@ -1238,9 +1105,12 @@ fn boot(args: &[OsString]) -> Result<i32> {
             let text = e.to_string();
             if let Some((cause, remedy)) = text.split_once(": ") {
                 if [
-                    "no-project",
-                    "definitions-absent",
-                    "analyze-crashed",
+                    "no-places",
+                    "unknown-place",
+                    "place-not-connected",
+                    "ambiguous-studio",
+                    "lsp-",
+                    "port-",
                     "console-log-absent",
                     "studiomcp",
                     "no-studio",
@@ -1263,6 +1133,119 @@ fn boot(args: &[OsString]) -> Result<i32> {
     };
     println!("{}", verdict);
     Ok(status)
+}
+
+const ARTIFACT_PAGE: usize = 32768;
+const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(Parser)]
+struct ArtifactArgs {
+    #[arg(long)]
+    studio_id: String,
+    /// Dot-joined instance path or JSON array of names from the DataModel.
+    #[arg(long)]
+    driver: String,
+    #[arg(long)]
+    run: String,
+    #[arg(long)]
+    out: PathBuf,
+    /// Defaults to Edit when stopped and Server during Play.
+    #[arg(long)]
+    side: Option<String>,
+    #[arg(long)]
+    mcp_cmd: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ArtifactManifest {
+    publication: String,
+    bytes: usize,
+}
+
+fn artifact(args: &[OsString]) -> Result<i32> {
+    let mut argv = vec![OsString::from("studio artifact")];
+    argv.extend_from_slice(args);
+    let a = match ArtifactArgs::try_parse_from(argv) {
+        Ok(v) => v,
+        Err(e) => {
+            e.print()?;
+            return Ok(2);
+        }
+    };
+    anyhow::ensure!(
+        (1..=96).contains(&a.run.len())
+            && a.run
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)),
+        "invalid artifact run ID"
+    );
+    let driver = if a.driver.trim_start().starts_with('[') {
+        a.driver
+    } else {
+        let path = a.driver.strip_prefix("game.").unwrap_or(&a.driver);
+        serde_json::to_string(&path.split('.').collect::<Vec<_>>())?
+    };
+    let target = target_code(Some(&driver))?;
+    let mut rpc = StudioRpc::new(a.mcp_cmd.as_deref(), 30)?;
+    let studios = rpc.list_studios()?;
+    let studio = studios
+        .iter()
+        .find(|s| s["id"] == a.studio_id)
+        .ok_or_else(|| anyhow!("studio_id is not in the current Studio list"))?;
+    let side = a.side.as_deref().unwrap_or(if studio["mode"] == "Play" {
+        "Server"
+    } else {
+        "Edit"
+    });
+    let mut lookup = side_guard(side)?;
+    lookup.push_str(&target);
+    lookup.push_str(&format!(
+        "local Artifacts = Target:FindFirstChild(\"Artifacts\")\n\
+         assert(Artifacts and Artifacts:IsA(\"Folder\"), \"artifact folder missing\")\n\
+         local Run = Artifacts:FindFirstChild({})\n\
+         assert(Run and Run:IsA(\"Folder\") and Run:GetAttribute(\"Version\") == 1, \"artifact run missing or unsupported\")\n",
+        literal(&a.run)
+    ));
+    let mut execute = |body: &str| {
+        rpc.call(
+            "execute_luau",
+            json!({"code":format!("{lookup}{body}"),"datamodel_type":side}),
+            Some(&a.studio_id),
+        )
+    };
+    let metadata = execute(
+        "return game:GetService(\"HttpService\"):JSONEncode({ publication = Run:GetAttribute(\"Publication\"), bytes = Run:GetAttribute(\"Bytes\") })",
+    )?;
+    let manifest: ArtifactManifest = serde_json::from_str(&metadata)?;
+    anyhow::ensure!(
+        !manifest.publication.is_empty() && manifest.bytes <= ARTIFACT_LIMIT,
+        "invalid artifact metadata"
+    );
+    let parent = a
+        .out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let pages = manifest.bytes.div_ceil(ARTIFACT_PAGE);
+    for index in 1..=pages {
+        let page = execute(&format!(
+            "assert(Run:GetAttribute(\"Publication\") == {} and Run:GetAttribute(\"Bytes\") == {}, \"artifact changed during collection\")\n\
+             local Page = Run:FindFirstChild(\"{index}\")\n\
+             assert(Page and Page:IsA(\"StringValue\"), \"artifact page {index} missing\")\n\
+             return Page.Value",
+            literal(&manifest.publication), manifest.bytes
+        ))?;
+        let size = (manifest.bytes - (index - 1) * ARTIFACT_PAGE).min(ARTIFACT_PAGE);
+        anyhow::ensure!(
+            page.len() == size * 2,
+            "invalid artifact page {index} length"
+        );
+        temp.write_all(&hex::decode(page)?)?;
+    }
+    temp.persist(&a.out)?;
+    println!("artifact|{} bytes|{}", manifest.bytes, a.out.display());
+    Ok(0)
 }
 
 #[derive(Parser)]
@@ -1321,6 +1304,60 @@ fn unique_push(v: &mut Vec<String>, value: String) {
         v.push(value)
     }
 }
+/// Prints how the decoded run's recorded digests compare with the scripts in Studio `id` and
+/// returns false when they are stale or cannot be read. Disk is never consulted.
+fn studio_output_freshness(
+    mcp_cmd: Option<&str>,
+    id: &str,
+    records: &[crate::buffer::Record],
+) -> bool {
+    let recorded: Vec<(String, String)> = records
+        .iter()
+        .flat_map(|r| r.result.sources.iter())
+        .map(|s| (s.instance.clone(), s.digest.clone()))
+        .collect();
+    let report = if recorded.is_empty() {
+        Ok(crate::source_digest::unrecorded("studio"))
+    } else {
+        crate::studio_write::StudioTarget {
+            studio_id: id.to_string(),
+            mcp_cmd: mcp_cmd.map(str::to_string),
+        }
+        .connect()
+        .and_then(|mut rpc| crate::source_digest::studio_freshness(&mut rpc, &recorded))
+    };
+    let report = match report {
+        Ok(report) => report,
+        Err(e) => {
+            println!("FRESHNESS|unavailable|source=studio|{e:#}");
+            return false;
+        }
+    };
+    println!(
+        "FRESHNESS|{}|source=studio|checked={}",
+        report["status"].as_str().unwrap_or(""),
+        report["checked"]
+    );
+    for entry in report["stale"].as_array().into_iter().flatten() {
+        let current: Vec<&str> = entry["studio"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["digest"].as_str())
+            .collect();
+        println!(
+            "STALE|{}|recorded={}|studio={}",
+            entry["instance"].as_str().unwrap_or(""),
+            entry["recorded"].as_str().unwrap_or(""),
+            current.join(",")
+        );
+    }
+    for instance in report["unresolved"].as_array().into_iter().flatten() {
+        println!("UNRESOLVED|{}", instance.as_str().unwrap_or(""));
+    }
+    report["status"] != "stale"
+}
+
 fn output(args: &[OsString]) -> Result<i32> {
     let mut argv = vec![OsString::from("studio output")];
     argv.extend_from_slice(args);
@@ -1436,16 +1473,9 @@ fn output(args: &[OsString]) -> Result<i32> {
             let error_re = Regex::new(r"(?i)error|exception|stack begin|stack end|FAIL\|").unwrap();
             let mut controls = Vec::new();
             for line in lines {
-                for side in ["SERVER|", "CLIENT|"] {
-                    if line.contains("|BUF|") {
-                        if let Some(i) = line.find(side) {
-                            if let Some(record) = line[i..].split_whitespace().next() {
-                                unique_push(&mut transport, record.to_string())
-                            }
-                        }
-                    }
-                }
-                if error_re.is_match(line) {
+                if let Some(record) = crate::buffer::transport_record(line) {
+                    unique_push(&mut transport, record.to_string());
+                } else if error_re.is_match(line) {
                     unique_push(&mut errors, (*line).to_string())
                 }
                 if line.contains("|CTRL|") {
@@ -1515,12 +1545,14 @@ fn output(args: &[OsString]) -> Result<i32> {
                     for err in &retained {
                         println!("{err}")
                     }
+                    let fresh = studio_output_freshness(
+                        a.mcp_cmd.as_deref(),
+                        a.studio_id.as_deref().unwrap(),
+                        &records,
+                    );
+                    let passed = records.iter().all(|r| r.result.status == "pass");
                     println!("OUTPUT|artifact={}", artifact.display());
-                    return Ok(if records.iter().all(|r| r.result.status == "pass") {
-                        0
-                    } else {
-                        2
-                    });
+                    return Ok(if fresh && passed { 0 } else { 2 });
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -1551,24 +1583,31 @@ fn output(args: &[OsString]) -> Result<i32> {
     }
 }
 
-fn elide(path: &Path, root: &Path) -> String {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let rel = path.strip_prefix(root).unwrap_or(&path);
-    let mut parts = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty() && s != ".")
-        .collect::<Vec<_>>();
-    if parts.first().map(String::as_str) == Some("places") && parts.len() >= 2 {
-        parts.remove(0);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(find: &str, replace: &str) -> Pair {
+        Pair {
+            find: find.into(),
+            replace: replace.into(),
+        }
     }
-    if parts.len() > 4 {
-        let removed = parts.len() - 4;
-        let mut result = vec![parts[0].clone(), ".".repeat(removed)];
-        result.extend_from_slice(&parts[parts.len() - 3..]);
-        result.join("/")
-    } else {
-        parts.join("/")
+
+    #[test]
+    fn pairs_apply_in_order_and_refuse_zero_several_or_overlapping_matches() {
+        let text = "return 10 -- 炎\n";
+        let out = apply_pairs(text, &[pair("10", "25"), pair("25 --", "30 --")]).unwrap();
+        assert_eq!(out, "return 30 -- 炎\n");
+        assert!(apply_pairs(text, &[pair("99", "x")])
+            .unwrap_err()
+            .to_string()
+            .contains("zero times"));
+        assert!(apply_pairs("a a", &[pair("a", "b")])
+            .unwrap_err()
+            .to_string()
+            .contains("several times"));
+        assert!(apply_pairs("aaa", &[pair("aa", "b")]).is_err());
+        assert!(apply_pairs("炎炎", &[pair("炎", "x")]).is_err());
     }
 }

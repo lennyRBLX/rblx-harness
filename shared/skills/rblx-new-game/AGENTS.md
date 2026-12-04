@@ -1,6 +1,6 @@
 <!-- BEGIN rblx-harness project guidance -->
 [TOOLS.md](TOOLS.md) indexes project and harness commands; read the entry a task needs.
-[PACKAGES.md](PACKAGES.md) indexes shared modules and public types; check it before writing a helper.
+Search shared modules and public types with `lsp_symbols` before writing a helper.
 
 {{RULES}}
 

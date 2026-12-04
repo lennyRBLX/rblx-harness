@@ -1,0 +1,79 @@
+"""Fake StudioMCP for the language-server broker: the studio_link fake's place, reads and
+commits, plus `list_roblox_studios` and the broker's `shared.__HarnessLsp` diff program."""
+import json, os, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_source = open(os.path.join(HERE, "..", "studio_link", "fake_studio.py")).read()
+exec(_source[:_source.index("\nfor line in sys.stdin:")])  # load, digest, read, commit, REQUEST
+
+
+def sync(state, req):
+    states = state.setdefault("lsp", {})
+    st = states.get(req["key"])
+    if st is None:
+        if not req.get("reset"):
+            return reply({"missing_key": True})
+        st = {"known": {}, "pending": None, "gen": 0}
+        states[req["key"]] = st
+    if st["pending"] and req.get("ack") == st["pending"]["gen"]:
+        st["known"] = st["pending"]["map"]
+    counts, sources = {}, {}
+    for s in state["scripts"]:
+        counts[s["path"]] = counts.get(s["path"], 0) + 1
+        sources[s["path"]] = s["source"]
+    ambiguous = sorted(p for p, n in counts.items() if n > 1)
+    for p in ambiguous:
+        del sources[p]
+    st["gen"] += 1
+    st["pending"] = {"gen": st["gen"], "map": sources}
+    state.setdefault("diff_calls", 0)
+    state["diff_calls"] += 1
+    head = {"gen": st["gen"], "place_id": state["place_id"], "ambiguous": ambiguous}
+    if req.get("reset"):
+        st["known"] = {}
+        return reply(dict(head, reset=True))
+    known = st["known"]
+    added = sorted(p for p in sources if p not in known)
+    changed = sorted(p for p in sources if p in known and known[p] != sources[p])
+    removed = sorted(p for p in known if p not in sources)
+    body = dict(head, added=added, changed=changed, removed=removed)
+    if enc(body) > req["budget"]:
+        return reply(dict(head, overflow=True))
+    return reply(body)
+
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    result = {}
+    if msg["method"] == "tools/call":
+        params = msg["params"]
+        state = load()
+        text, error = "", False
+        if params["name"] == "list_roblox_studios":
+            studios = [] if state.get("closed") else state.get(
+                "studios", [{"id": "fake", "name": "Fixture", "placeId": state["place_id"], "active": True}])
+            text = json.dumps(studios)
+        elif params["name"] == "execute_luau" and "place_id = game.PlaceId" in params["arguments"]["code"]:
+            text = json.dumps({"place_id": state["place_id"], "universe_id": 1, "name": "Fixture"})
+        elif params["name"] == "execute_luau":
+            code = params["arguments"]["code"]
+            req = json.loads(REQUEST.match(code).group(2))
+            if "shared.__HarnessLsp" in code:
+                program, handler = "sync", sync
+            elif "shared.__HarnessRead" in code:
+                program, handler = "read", read
+            else:
+                program, handler = "commit", commit
+            state.setdefault("calls", []).append(program + ":" + req["op"])
+            try:
+                text = handler(state, req)
+            except Exception as exc:
+                text, error = str(exc), True
+            cap = state.get("cap", 100000)
+            if len(text) > cap:
+                text = text[:cap] + "... (truncated)"
+        save(state)
+        result = {"content": [{"type": "text", "text": text}], "isError": error}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)

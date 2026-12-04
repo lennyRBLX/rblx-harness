@@ -2,7 +2,7 @@
 
 ### Layout
 
-- <a name="file-order"></a>Order a file: constants, services, requires, type requires, cyclic dependency `nil` locals, local types, `m`, `-- privates`, `-- publics`, `return m`. Put the longest line first in each group. Every constant lives there, in `LOUD_SNAKE_CASE`.
+- <a name="file-order"></a>Order a script: constants, services, requires, type requires, cyclic dependency `nil` locals, local types, `m`, `-- privates`, `-- publics`, `return m`. Put the longest line first in each group. Every constant lives there, in `LOUD_SNAKE_CASE`.
 - <a name="services-and-requires"></a>In the header, get services with `GetService`, Workspace included, and require modules statically by absolute path, each bound to its own name. Climb at most one `Parent`.
 - <a name="module-table"></a>Name module tables `m` (WRIT1), laid out across lines: `__` private fields, public fields, then signals.
 - <a name="section-comments"></a>Put local functions and lowerCamelCase methods under `-- privates`, PascalCase methods under `-- publics`. Use no other section comments.
@@ -37,5 +37,5 @@
 
 ### Naming and comments
 
-- <a name="names"></a>Use PascalCase for public APIs, types and enums, and lowerCamelCase for locals and internal methods. Spell words out, and case acronyms as words except sets. Suffix yielding functions with `Async`. Name each file after its module.
+- <a name="names"></a>Use PascalCase for public APIs, types and enums, and lowerCamelCase for locals and internal methods. Spell words out, and case acronyms as words except sets. Suffix yielding functions with `Async`. Name each module script after its module.
 - <a name="comments"></a>Comment why, in present tense, with `--`. Leave history, changelogs, authors and dates to Git.

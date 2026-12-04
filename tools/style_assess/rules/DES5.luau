@@ -55,9 +55,8 @@ local function lint(ast, sourcepath, context)
 		if touchesRelease then
 			local when = literalDate
 			if when == nil then
-				local p = lib.pathString(sourcepath)
-				local stem = p:match("([^/]+)%.luau$") or p:match("([^/]+)%.lua$")
-				if stem and updates[stem] then
+				local stem = lib.scope.name(sourcepath)
+				if updates[stem] then
 					when = parseDate(updates[stem])
 				end
 			end

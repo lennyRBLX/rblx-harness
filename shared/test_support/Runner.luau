@@ -27,6 +27,18 @@ function Runner.run(driver, spec)
 	local executionDeadline
 	local state = "readiness"
 	local context = {}
+	local function recordFailure(id, why)
+		if result.failed >= 16 then
+			result.failed += 1
+			return
+		end
+		local reason = Codec.reason(if type(why) == "function" then why() else why)
+		result.failed += 1
+		if result.failed == 1 then result.reason = reason end
+		result.failures = result.failures or {}
+		table.insert(result.failures, { id = id or "check-" .. tostring(result.failed), reason = reason })
+	end
+
 	local function setState(value)
 		state = value
 		driver:SetAttribute("State", value)
@@ -46,8 +58,7 @@ function Runner.run(driver, spec)
 			if not done then task.cancel(thread) end
 			if not done or not ok then
 				result.status = "fail"
-				result.failed += 1
-				result.reason = Codec.reason("cleanup: " .. tostring(why))
+				recordFailure("cleanup", function() return "cleanup: " .. tostring(why) end)
 			end
 		end
 		table.clear(owned)
@@ -77,10 +88,17 @@ function Runner.run(driver, spec)
 			if object[key] == value then object[key] = before end
 		end)
 	end
-	function context:check(condition, why)
+	function context:check(condition, why, id)
 		if condition then result.passed += 1 else
-			result.failed += 1
-			result.reason = Codec.reason(why)
+			recordFailure(id, why)
+		end
+	end
+	function context:within(id, actual, expected, limit)
+		local delta = math.abs(actual - expected)
+		if delta <= limit then
+			result.passed += 1
+		else
+			recordFailure(id, function() return string.format("%s Δ=%.6g limit %.6g", id, delta, limit) end)
 		end
 	end
 	function context:metric(method, workload, kind, thresholdMs)
@@ -195,11 +213,10 @@ function Runner.run(driver, spec)
 		-- Capture owns a separate thread so workload cancellation cannot skip profiler cleanup.
 		task.cancel(worker)
 		result.status = if driver:GetAttribute("Cancel") then "cancelled" else "timeout"
-		result.reason = result.status .. " in " .. state
+		if result.failed == 0 then result.reason = result.status .. " in " .. state end
 	elseif workerError then
 		result.status = if driver:GetAttribute("Cancel") then "cancelled" elseif string.find(tostring(workerError), "readiness timeout", 1, true) then "timeout" else "fail"
-		result.failed += 1
-		result.reason = Codec.reason(workerError)
+		recordFailure("worker", workerError)
 	else
 		result.status = if result.failed > 0 then "fail" elseif result.passed > 0 then "pass" else "unrun"
 		if result.status == "pass" then result.reason = "-" end

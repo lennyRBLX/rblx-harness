@@ -1,17 +1,17 @@
-use crate::{buffer, checks, gates, luau_check, open_project_file, relative_source_path};
-use anyhow::{ensure, Context, Result};
+use crate::{buffer, checks, open_project_file, relative_source_path};
+use anyhow::{bail, ensure, Context, Result};
 use regex::Regex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::HashMap,
     fs,
     io::Read,
     path::Path,
-    process::Command,
     sync::LazyLock,
 };
+
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "UPPERCASE")]
@@ -53,12 +53,20 @@ pub(crate) struct DebugConsole {
     /// Events per page, 1 to 100. Default 20.
     #[schemars(range(min = 1, max = 100))]
     limit: Option<usize>,
+    /// Place name from the AGENTS.md places block. When set and the place is open in Studio,
+    /// each frame names its enclosing function from the language server's Document Symbol.
+    #[schemars(length(min = 1, max = 128))]
+    place: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PerformanceAudit {
-    /// 1 to 32 project-relative .lua or .luau files, 8 MiB in total.
+    /// Studio id from list_roblox_studios; the scripts are read from its stopped Edit place.
+    #[schemars(length(min = 1, max = 128))]
+    studio_id: String,
+    /// 1 to 32 escaped `/`-joined instance paths, such as `ServerScriptService/Services/Shop`;
+    /// each script and its descendants are checked.
     #[schemars(length(min = 1, max = 32))]
     paths: Vec<String>,
 }
@@ -115,6 +123,12 @@ static LEVEL: LazyLock<Regex> = LazyLock::new(|| {
 static FRAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^Script ['"]([^'"]+)['"],\s*Line (\d+)(?:\s*-\s*function (.+?))?(?:\s+-\s+(?:Studio|Server|Client)(?:\s+-.*)?)?$"#).unwrap()
 });
+static TRACEBACK_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^([^:]+):(\d+)(?:\s+function (.+?))?(?:\s+-\s+(?:Studio|Server|Client)(?:\s+-.*)?)?$",
+    )
+    .unwrap()
+});
 static LOCATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Za-z_][^:\n]{0,300}):(\d+):\s*(.+)$").unwrap());
 
@@ -145,26 +159,108 @@ fn clip(text: &str, max_chars: usize) -> (&str, bool) {
         .map_or((text, false), |(end, _)| (&text[..end], true))
 }
 
-#[derive(Serialize)]
 struct StackFrame<'a> {
-    log_line: usize,
     script: &'a str,
     line: u64,
     function: Option<&'a str>,
-    truncated: bool,
 }
 
-fn stack_frame(line: &str, log_line: usize) -> Option<StackFrame<'_>> {
-    let m = FRAME.captures(line)?;
-    let (script, shortened) = clip(m.get(1)?.as_str(), 256);
-    let function = m.get(3).map(|f| clip(f.as_str(), 128));
+fn frame<'a>(line: &'a str, pattern: &Regex) -> Option<StackFrame<'a>> {
+    let m = pattern.captures(line)?;
     Some(StackFrame {
-        log_line,
-        script,
+        script: m.get(1)?.as_str(),
         line: m.get(2)?.as_str().parse().ok()?,
-        function: function.map(|(name, _)| name),
-        truncated: shortened || function.is_some_and(|(_, short)| short),
+        function: m.get(3).map(|name| name.as_str()),
     })
+}
+
+/// The `/`-joined instance path of a dot-joined console script name, segments escaped the way
+/// `Codec.instancePath` does. Studio prints names joined with dots, so a name that holds a dot
+/// splits there.
+fn instance_path(script: &str) -> String {
+    let script = script.strip_prefix("game.").unwrap_or(script);
+    script
+        .split('.')
+        .map(crate::studio_write::escape_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn site(script: &str, line: u64) -> String {
+    format!("{}:{line}", clip(&instance_path(script), 256).0)
+}
+
+/// Innermost function or method symbol containing `line`, from a Document Symbol outline.
+fn enclosing(outline: &[Value], line: u64) -> Option<String> {
+    outline
+        .iter()
+        .filter(|row| matches!(row["kind"].as_str(), Some("function" | "method" | "constructor")))
+        .filter(|row| {
+            let first = row["line"].as_u64().unwrap_or(0);
+            let last = row["end_line"].as_u64().unwrap_or(first);
+            first <= line && line <= last
+        })
+        .max_by_key(|row| (row["depth"].as_u64().unwrap_or(0), row["line"].as_u64().unwrap_or(0)))
+        .and_then(|row| {
+            let name = row["name"].as_str()?;
+            Some(match row["container"].as_str() {
+                Some(container) if !name.contains(['.', ':']) => format!("{container}.{name}"),
+                _ => name.to_string(),
+            })
+        })
+}
+
+/// Document Symbol outlines by instance path, fetched once per script.
+struct Outlines<'a> {
+    root: &'a Path,
+    place: Option<&'a str>,
+    cached: HashMap<String, Option<Vec<Value>>>,
+    /// The first broker failure; later lookups are skipped.
+    failure: Option<String>,
+}
+
+impl Outlines<'_> {
+    fn function(&mut self, script: &str, line: u64) -> Option<String> {
+        let place = self.place?;
+        if self.failure.is_some() {
+            return None;
+        }
+        let path = instance_path(script);
+        if !self.cached.contains_key(&path) {
+            let args = json!({"place": place, "kind": "document", "path": path, "limit": 500});
+            let outline = match crate::lsp::query(self.root, "symbols", args) {
+                Ok(result) => result["items"].as_array().cloned(),
+                Err(error) => {
+                    let text = format!("{error:#}");
+                    // A script the place lacks is no reason to stop naming the others.
+                    if !text.starts_with("not-found") && !text.starts_with("ambiguous") {
+                        self.failure = Some(text);
+                    }
+                    None
+                }
+            };
+            self.cached.insert(path.clone(), outline);
+        }
+        enclosing(self.cached[&path].as_deref()?, line)
+    }
+}
+
+#[derive(Eq, Hash, PartialEq, Serialize)]
+struct ConsoleEvent<'a> {
+    severity: &'static str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    frames: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack_complete: Option<bool>,
+    #[serde(skip_serializing_if = "is_zero")]
+    omitted_frames: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 pub(crate) fn debug_console(root: &Path, input: DebugConsole) -> Result<Value> {
@@ -176,20 +272,25 @@ pub(crate) fn debug_console(root: &Path, input: DebugConsole) -> Result<Value> {
     );
     let (path, file) = open_project_file(root, &input.path, BYTE_LIMIT)?;
     let text = read_text(file, &path, BYTE_LIMIT)?;
+    let mut outlines = Outlines {
+        root,
+        place: input.place.as_deref(),
+        cached: HashMap::new(),
+        failure: None,
+    };
     let mut lines = text
         .lines()
         .enumerate()
         .map(|(i, l)| (i + 1, console_line(l)))
         .peekable();
-    let mut events = Vec::new();
-    let mut next_line = None;
+    let mut events = HashMap::new();
     while let Some((at, raw)) = lines.next() {
         let level = LEVEL.captures(raw);
         let message = level
             .as_ref()
             .map_or(raw, |m| &raw[m.get(0).unwrap().end()..]);
         let location = LOCATION.captures(message);
-        let initial_frame = stack_frame(raw, at);
+        let initial_frame = frame(raw, &FRAME);
         let begins = marker(raw, "Stack Begin");
         let followed_by_stack = lines.peek().is_some_and(|(_, l)| marker(l, "Stack Begin"));
         let severity = if let Some(m) = &level {
@@ -206,164 +307,163 @@ pub(crate) fn debug_console(root: &Path, input: DebugConsole) -> Result<Value> {
         } else {
             continue;
         };
-        if at >= start && events.len() == limit {
-            next_line = Some(at);
-            break;
-        }
-        if followed_by_stack {
-            lines.next();
-        }
+        let mut source = location
+            .as_ref()
+            .and_then(|m| Some(site(m.get(1)?.as_str(), m.get(2)?.as_str().parse().ok()?)));
+        let mut message = location
+            .as_ref()
+            .map_or(message, |m| m.get(3).unwrap().as_str());
         let mut frames = Vec::new();
-        if let Some(f) = initial_frame {
-            frames.push(f);
-        }
         let mut omitted_frames = 0;
-        let mut stack_complete = None;
-        if begins || followed_by_stack || !frames.is_empty() {
-            stack_complete = Some(false);
-            while let Some(&(line, raw)) = lines.peek() {
-                if marker(raw, "Stack End") {
-                    lines.next();
-                    stack_complete = Some(true);
-                    break;
-                }
-                let Some(frame) = stack_frame(raw, line) else {
-                    break;
-                };
-                lines.next();
-                if frames.len() < 32 {
-                    frames.push(frame);
-                } else {
-                    omitted_frames += 1;
+        let mut add_frame = |frame: StackFrame<'_>| {
+            if frames.len() == 32 {
+                omitted_frames += 1;
+                return;
+            }
+            let mut location = site(frame.script, frame.line);
+            if frames.is_empty() && source.as_ref() == Some(&location) {
+                source = None;
+            }
+            let named = outlines.function(frame.script, frame.line);
+            if let Some(function) = named.as_deref().or(frame.function) {
+                location.push(' ');
+                location.push_str(clip(function, 128).0);
+            }
+            frames.push(location);
+        };
+        if let Some(f) = initial_frame {
+            message = "";
+            add_frame(f);
+        }
+        while let Some(f) = lines
+            .peek()
+            .and_then(|(_, raw)| frame(raw, &TRACEBACK_FRAME))
+        {
+            if let Some(inner) = LOCATION.captures(message) {
+                if inner.get(1).unwrap().as_str() == f.script
+                    && inner.get(2).unwrap().as_str().parse::<u64>().ok() == Some(f.line)
+                {
+                    message = inner.get(3).unwrap().as_str();
                 }
             }
+            lines.next();
+            add_frame(f);
         }
-        if at >= start {
-            let (message, message_truncated) = clip(message, 1000);
-            let source = location.and_then(|m| Some(json!({"script":m.get(1)?.as_str(),"line":m.get(2)?.as_str().parse::<u64>().ok()?})));
-            events.push(json!({"log_line":at,"severity":severity,"message":message,"message_truncated":message_truncated,
-                "source":source,"frames":frames,"omitted_frames":omitted_frames,"stack_complete":stack_complete}));
+        let stack_begin = lines.peek().is_some_and(|(_, l)| marker(l, "Stack Begin"));
+        if stack_begin {
+            lines.next();
         }
+        let mut stack_complete = (begins || stack_begin).then_some(false);
+        while let Some(&(_, raw)) = lines.peek() {
+            if marker(raw, "Stack End") {
+                lines.next();
+                stack_complete = None;
+                break;
+            }
+            let Some(f) = frame(raw, &FRAME) else { break };
+            lines.next();
+            add_frame(f);
+        }
+
+        let event = ConsoleEvent {
+            severity,
+            message,
+            source,
+            frames,
+            stack_complete,
+            omitted_frames,
+        };
+        let (_, last, count) = events.entry(event).or_insert((at, at, 0));
+        *last = at;
+        *count += 1;
     }
-    Ok(json!({"path":relative_source_path(root,&path)?,"events":events,"next_line":next_line}))
+    let mut ordered: Vec<_> = events
+        .into_iter()
+        .filter(|(_, (first, _, _))| *first >= start)
+        .collect();
+    ordered.sort_unstable_by_key(|(_, (first, _, _))| *first);
+    let next_line = ordered.get(limit).map(|(_, (first, _, _))| *first);
+    let mut page = Vec::new();
+    for (event, (first, last, count)) in ordered.into_iter().take(limit) {
+        let (message, truncated) = clip(event.message, 1000);
+        let mut row = serde_json::to_value(ConsoleEvent { message, ..event })?;
+        row["first_log_line"] = json!(first);
+        row["last_log_line"] = json!(last);
+        row["count"] = json!(count);
+        if truncated {
+            row["message_truncated"] = json!(true);
+        }
+        page.push(row);
+    }
+    let mut out =
+        json!({"path":relative_source_path(root,&path)?,"events":page,"next_line":next_line});
+    if let Some(place) = &input.place {
+        out["functions"] = match &outlines.failure {
+            Some(error) => json!({"place": place, "status": "unavailable", "error": error}),
+            None => json!({"place": place, "status": "named", "scripts": outlines.cached.len()}),
+        };
+    }
+    Ok(out)
 }
 
 pub(crate) fn performance_audit(root: &Path, input: PerformanceAudit) -> Result<Value> {
     ensure!(
         (1..=32).contains(&input.paths.len()),
-        "select 1–32 project-relative Luau files"
+        "select 1–32 instance paths"
     );
-    let temp = tempfile::tempdir()?;
-    let scratch = temp.path().canonicalize()?;
-    let mut files = BTreeMap::new();
-    let mut remaining = BYTE_LIMIT;
-    for name in input.paths {
-        let (source, file) = open_project_file(root, &name, BYTE_LIMIT)?;
-        ensure!(
-            matches!(
-                source.extension().and_then(|x| x.to_str()),
-                Some("lua" | "luau")
-            ),
-            "expected a Luau file: {name}"
-        );
-        let relative = relative_source_path(root, &source)?;
-        let staged = scratch.join("sources").join(&relative);
-        if files.contains_key(&staged) {
-            continue;
-        }
-        let text = read_text(file, &source, remaining)?;
-        remaining -= text.len() as u64;
-        fs::create_dir_all(staged.parent().unwrap())?;
-        fs::write(&staged, text)?;
-        files.insert(staged, relative);
-    }
-    let tools = gates::harness_root().join("tools");
-    let rules = tools.join("perf_audit/rules");
-    let binary = crate::toolchain::pinned_tool("lute")?;
-    let cfg = scratch.join("config.luau");
-    fs::write(&cfg, "return { lute = { lint = { globals = {} } } }\n")?;
-    let mut command = Command::new(binary);
-    command
-        .current_dir(&scratch)
-        .env("PWD", &scratch)
-        .args(["lint", "--no-default-lints", "-r"])
-        .arg(&rules)
-        .arg("-c")
-        .arg(cfg)
-        .arg("-j")
-        .args(files.keys());
-    let (status, output) = luau_check::execute(command, "Lute performance audit")?;
-    ensure!(
-        status.success(),
-        "performance audit failed: {}",
-        clip(output.trim(), 800).0
-    );
-    // Lute prints parse failures before its JSON report and omits those files from items.
-    let start = if output.trim_start().starts_with('{') {
-        0
-    } else {
-        output.find("\n{").with_context(|| {
-            format!(
-                "Lute returned no performance report: {}",
-                clip(output.trim(), 600).0
-            )
-        })? + 1
+    let target = crate::studio_write::StudioTarget {
+        studio_id: input.studio_id,
+        mcp_cmd: None,
     };
-    let (prefix, body) = output.split_at(start);
-    let report: Value = serde_json::from_str(body).context("invalid Lute performance report")?;
-    let mut checked = BTreeSet::new();
-    let mut findings = Vec::new();
-    let parse_line = Regex::new(r"^\((\d+),\s*(\d+)\) - \(\d+,\s*\d+\): (.+)$")?;
-    let mut problem_file: Option<&str> = None;
-    for line in prefix.lines().filter(|line| !line.is_empty()) {
-        if let Some((path, _)) = line
-            .strip_prefix("Error linting file '")
-            .and_then(|s| s.rsplit_once("': "))
-        {
-            let original = files
-                .get(Path::new(path))
-                .context("unexpected parse-error path from Lute")?;
-            checked.insert(original.as_str());
-            problem_file = Some(original);
-        } else if let (Some(path), Some(at)) = (problem_file, parse_line.captures(line)) {
-            findings.push(json!({"path":path,"line":at[1].parse::<usize>()?.saturating_add(1),
-                "col":at[2].parse::<usize>()?.saturating_add(1),"id":"GATE4","subject":clip(&at[3], 600).0,
-                "remedy":"Fix the Luau syntax and rerun the audit.","severity":"error"}));
-        } else {
-            anyhow::bail!(
-                "Lute could not analyze the selected sources: {}",
-                clip(line, 600).0
-            );
-        }
+    let mut rpc = target.connect()?;
+    let set = rpc.read_sources(
+        &crate::source::Scope::Roots(input.paths.clone()),
+        &mut crate::source::SourceCache::new(),
+    )?;
+    audit_set(root, &set, input.paths)
+}
+
+/// The performance family over the `selected` instance paths of `set`, as the tool reports it.
+pub(crate) fn audit_set(
+    root: &Path,
+    set: &crate::source::SourceSet,
+    selected: Vec<String>,
+) -> Result<Value> {
+    let families = checks::check_source_set(
+        set,
+        &checks::SourceCheck {
+            families: vec!["performance".into()],
+            selected: Some(selected.clone()),
+            now: None,
+        },
+    )?;
+    let family = families
+        .into_iter()
+        .next()
+        .context("the performance family returned no result")?;
+    let output = format!("{}{}", family.stdout, family.stderr);
+    if family.status == 3 {
+        bail!("performance audit unavailable: {}", clip(output.trim(), 600).0);
     }
-    if problem_file.is_some() && findings.is_empty() {
-        anyhow::bail!("Lute could not parse the selected source. Check its syntax and retry.");
-    }
-    for doc in report["items"]
-        .as_array()
-        .context("Lute performance report has no file results")?
-    {
-        let path = Path::new(
-            doc["uri"]
-                .as_str()
-                .context("Lute report has no source path")?,
-        );
-        let original = files
-            .get(path)
-            .context("unexpected source path in the Lute report")?;
-        ensure!(
-            doc["items"].is_array() && checked.insert(original.as_str()),
-            "invalid source entry in the Lute performance report"
-        );
-    }
-    ensure!(
-        checked.len() == files.len(),
-        "Lute did not cover every requested source file"
-    );
-    let mut lint = checks::lint_findings(&report, &rules)?;
-    let count = findings.len() + lint.len();
-    let blocked = !findings.is_empty() || lint.iter().any(|f| f.id == "GATE4");
     let is_error = |id: &str| id == "GATE4" || crate::checks::performance_error(id);
+    let mut lint = family.findings;
+    // A script the checker cannot parse blocks the audit as one GATE4 finding.
+    if lint.is_empty() && family.status != 0 {
+        let named = Regex::new(r"Error linting file '([^']+)'")
+            .unwrap()
+            .captures(&output)
+            .map(|c| c[1].to_string());
+        lint.push(checks::SourceFinding {
+            instance_path: named.unwrap_or_else(|| selected.first().cloned().unwrap_or_default()),
+            line: 0,
+            col: 0,
+            id: "GATE4".into(),
+            subject: "required checker failed".into(),
+            remedy: clip(output.trim(), 800).0.to_string(),
+        });
+    }
+    let count = lint.len();
+    let blocked = lint.iter().any(|f| f.id == "GATE4");
     let status = if blocked {
         "blocked"
     } else if lint.iter().any(|f| is_error(&f.id)) {
@@ -374,21 +474,16 @@ pub(crate) fn performance_audit(root: &Path, input: PerformanceAudit) -> Result<
         "clear"
     };
     lint.sort_by_key(|f| (f.id != "GATE4", !is_error(&f.id)));
-    for mut row in lint {
-        row.path = files
-            .get(Path::new(&row.path))
-            .context("unexpected path in the performance report")?
-            .clone();
-        let severity = if is_error(&row.id) {
-            "error"
-        } else {
-            "advisory"
-        };
-        let mut finding = serde_json::to_value(row)?;
-        finding["severity"] = json!(severity);
-        findings.push(finding);
-    }
-    let mut report = json!({"status":status,"paths":files.values().collect::<Vec<_>>(),"finding_count":count,"truncated":count>200,
+    let findings: Vec<Value> = lint
+        .into_iter()
+        .map(|f| {
+            json!({"path": f.instance_path, "line": f.line, "col": f.col, "id": f.id,
+                   "subject": f.subject, "remedy": f.remedy,
+                   "severity": if is_error(&f.id) { "error" } else { "advisory" }})
+        })
+        .collect();
+    let mut findings = findings;
+    let mut report = json!({"status":status,"paths":selected,"finding_count":count,"truncated":count>200,
         "scope":"Static source patterns. Measure the actual workload and confirm equivalent behavior before claiming a performance gain."});
     if count > 200 {
         report["report_path"] = json!(crate::save_report(
@@ -440,14 +535,28 @@ mod tests {
             path: "studio.log".into(),
             start_line: Some(start),
             limit: Some(1),
+            place: None,
         };
         let first = debug_console(&root, query(1)).unwrap();
         let event = &first["events"][0];
-        assert_eq!(event["log_line"], 2);
-        assert_eq!(event["source"]["line"], 12);
-        assert_eq!(event["frames"][0]["function"], "buy");
-        assert_eq!(event["frames"][1]["script"], "ServerScriptService.Cart");
-        assert_eq!(event["stack_complete"], true);
+        assert_eq!(event["first_log_line"], 2);
+        assert_eq!(event["last_log_line"], 2);
+        assert_eq!(event["count"], 1);
+        assert_eq!(event["message"], "bad price");
+        assert!(event.get("source").is_none());
+        assert_eq!(event["frames"][0], "ServerScriptService/Shop:12 buy");
+        assert_eq!(event["frames"][1], "ServerScriptService/Cart:10");
+        let old_event = json!({
+            "log_line": 2, "severity": "error", "message": "ServerScriptService.Shop:12: bad price",
+            "message_truncated": false, "source": {"script": "ServerScriptService.Shop", "line": 12},
+            "frames": [
+                {"log_line": 4, "script": "ServerScriptService.Shop", "line": 12, "function": "buy", "truncated": false},
+                {"log_line": 5, "script": "ServerScriptService.Cart", "line": 10, "function": null, "truncated": false}
+            ], "omitted_frames": 0, "stack_complete": true
+        });
+        let (old_bytes, new_bytes) = (old_event.to_string().len(), event.to_string().len());
+        println!("console fixture bytes {old_bytes} -> {new_bytes}");
+        assert!(new_bytes * 2 <= old_bytes);
         assert_eq!(first["next_line"], 7);
         let second = debug_console(&root, query(7)).unwrap();
         assert_eq!(second["events"][0]["severity"], "warning");
@@ -487,38 +596,67 @@ mod tests {
     }
 
     #[test]
-    fn audit_runs_the_shipped_rules_and_ignores_project_lute_configuration() {
+    fn embedded_tracebacks_keep_the_origin_and_repeated_warnings_fold_across_pages() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        fs::write(
-            root.join(".config.luau"),
-            "error('project config executed')",
-        )
-        .unwrap();
-        let subject = "return table.find({1, 2}, 2)\n";
-        fs::write(root.join("Lookup.luau"), subject).unwrap();
-        let input = || PerformanceAudit {
-            paths: vec!["Lookup.luau".into()],
+        let log = format!(
+            "{}[Error] ServerScriptService.Driver:20: ServerScriptService.Origin:11: CHECK bad value\n\
+            ServerScriptService.Origin:11 function verify\nServerScriptService.Driver:18\n\
+            Stack Begin - Studio\nScript 'ServerScriptService.Driver', Line 20 - Studio\nStack End - Studio\n{}",
+            "[Warning] repeated\n".repeat(500),
+            "[Warning] repeated\n".repeat(500)
+        );
+        fs::write(root.join("studio.log"), log).unwrap();
+        let query = |start_line| DebugConsole {
+            path: "studio.log".into(),
+            start_line,
+            limit: Some(1),
+            place: None,
         };
-        let report = performance_audit(&root, input()).unwrap();
+        let first = debug_console(&root, query(None)).unwrap();
+        assert_eq!(first["events"][0]["count"], 1000);
+        assert_eq!(first["events"][0]["first_log_line"], 1);
+        assert_eq!(first["events"][0]["last_log_line"], 1006);
+        assert_eq!(first["next_line"], 501);
+        let second = debug_console(&root, query(Some(501))).unwrap();
+        let error = &second["events"][0];
+        assert_eq!(error["message"], "CHECK bad value");
+        assert_eq!(error["frames"][0], "ServerScriptService/Origin:11 verify");
+        assert_eq!(error["source"], "ServerScriptService/Driver:20");
+        assert!(second["next_line"].is_null());
+    }
+
+    #[test]
+    fn audit_runs_the_shipped_rules_over_a_source_set() {
+        use crate::source::{SourceEntry, SourceSet};
+        if !crate::gates::bundled_tool("lute").is_file() {
+            println!("UNRUN|performance audit requires tools/bin/lute");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let set = |text: &str| SourceSet {
+            place_id: 1,
+            entries: vec![SourceEntry {
+                instance_path: "ReplicatedStorage/Lookup".into(),
+                class_name: "ModuleScript".into(),
+                run_context: None,
+                digest: crate::source_digest::digest(text.as_bytes()),
+                text: text.into(),
+            }],
+        };
+        let paths = || vec!["ReplicatedStorage/Lookup".to_string()];
+        let report = audit_set(&root, &set("return table.find({1, 2}, 2)\n"), paths()).unwrap();
         assert_eq!(report["status"], "advisory");
         let row = &report["findings"][0];
         assert_eq!(row["id"], "OPT21");
-        assert_eq!(row["path"], "Lookup.luau");
+        assert_eq!(row["path"], "ReplicatedStorage/Lookup");
         assert_eq!(row["line"], 1);
-        assert_eq!(
-            fs::read_to_string(root.join("Lookup.luau")).unwrap(),
-            subject
-        );
-        fs::write(root.join("Lookup.luau"), "return 1\n").unwrap();
-        assert_eq!(
-            performance_audit(&root, input()).unwrap()["status"],
-            "clear"
-        );
-        fs::write(root.join("Lookup.luau"), "local unfinished =\n").unwrap();
-        let broken = performance_audit(&root, input()).unwrap();
+        assert_eq!(audit_set(&root, &set("return 1\n"), paths()).unwrap()["status"], "clear");
+        let broken = audit_set(&root, &set("local unfinished =\n"), paths()).unwrap();
         assert_eq!(broken["status"], "blocked");
         assert_eq!(broken["findings"][0]["id"], "GATE4");
-        assert_eq!(broken["findings"][0]["path"], "Lookup.luau");
+        assert_eq!(broken["findings"][0]["path"], "ReplicatedStorage/Lookup");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 }

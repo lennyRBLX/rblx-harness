@@ -199,46 +199,41 @@ fn new_game_approval_installs_the_fixed_github_submodule_into_an_unborn_reposito
 }
 
 #[test]
-fn inspection_identifies_existing_scoped_modules_without_writing() {
+fn inspection_reads_places_and_modules_from_the_manifest_without_writing() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
     write(
         root,
-        "legacy/ServerScriptService/Services/Combat.luau",
-        b"return { existing = true }\n",
+        "manifest.json",
+        br#"{"schema":1,"places":["Lobby","Match"],"services":"shared: Combat; Match: Round","controllers":"Match: Movement","assets":[]}"#,
     );
-    write(
-        root,
-        "places/Match/src/StarterPlayer/StarterPlayerScripts/Controllers/Movement.luau",
-        b"return {}\n",
-    );
-    write(root, "Match.project.json", b"{}\n");
-    write(root, "plugins/Services/Hidden.luau", b"return {}\n");
-    assert_eq!(
-        command(root, &["scaffold", "project", "inspect"])
-            .status
-            .code(),
-        Some(2)
-    );
+    write(root, "AGENTS.md", b"## places\n\nLobby|1001\n- Match\n");
+    let before: Vec<_> = walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(|e| e.unwrap().path().to_path_buf())
+        .collect();
     let result = mcp::call(root, root, "project_inspect", json!({}));
     assert_ne!(result["isError"], true, "{result}");
     let report = &result["structuredContent"];
     assert_eq!(report["project"], "existing");
-    assert_eq!(report["places"], json!(["Match"]));
-    assert!(report["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v["name"] == "Combat" && v["scope"] == "shared"));
-    assert!(report["controllers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v["name"] == "Movement" && v["scope"] == "Match"));
-    assert_eq!(report["services"].as_array().unwrap().len(), 1);
-    assert!(!root.join("manifest.json").exists());
-    assert!(!root.join(".gitignore").exists());
-    assert_eq!(fs::read(root.join("Match.project.json")).unwrap(), b"{}\n");
+    assert_eq!(report["places"], json!(["Lobby", "Match"]));
+    let services = report["services"].as_array().unwrap();
+    assert_eq!(services.len(), 2, "{report}");
+    assert!(services.iter().any(|v| v["name"] == "Combat"
+        && v["scope"] == "shared"
+        && v["path"] == "ServerScriptService/Services/Combat"));
+    assert!(services.iter().any(|v| v["name"] == "Round"
+        && v["scope"] == "Match"
+        && v["path"] == "ServerScriptService/PlaceServices/Round"));
+    assert!(report["controllers"].as_array().unwrap().iter().any(|v| v["name"] == "Movement"
+        && v["scope"] == "Match"
+        && v["path"] == "StarterPlayer/StarterPlayerScripts/PlaceControllers/Movement"));
+    let after: Vec<_> = walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(|e| e.unwrap().path().to_path_buf())
+        .filter(|p| !p.starts_with(root.join(".cache")))
+        .collect();
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -287,7 +282,6 @@ fn integration_failure_retains_state_and_reports_setup_only_recovery() {
             && error.contains("--from-state"),
         "{error}"
     );
-    assert!(f.root.join("Lobby.project.json").is_file());
     let manifest = json_file(&f.root, "manifest.json");
     assert_eq!(manifest["places"], json!(["Lobby", "Match"]));
     fs::remove_file(f.root.join(".codex")).unwrap();
@@ -306,20 +300,8 @@ fn integration_failure_retains_state_and_reports_setup_only_recovery() {
 }
 
 #[test]
-fn full_scaffold_links_assets_and_preserves_existing_module_bytes() {
+fn full_scaffold_writes_guidance_and_no_script_files() {
     let f = Fixture::new();
-    let service = b"return { ExistingCombat = true }\n";
-    let controller = b"return { ExistingMovement = true }\n";
-    write(
-        &f.root,
-        "legacy/ServerScriptService/Services/Combat.luau",
-        service,
-    );
-    write(
-        &f.root,
-        "places/Match/src/StarterPlayer/StarterPlayerScripts/Controllers/Movement.luau",
-        controller,
-    );
     answers(&f.root, "all", "yes");
     f.install();
     let result = ok(command(&f.root, &["scaffold", "project", "emit"]));
@@ -330,85 +312,31 @@ fn full_scaffold_links_assets_and_preserves_existing_module_bytes() {
         "{readme}"
     );
     assert!(!readme.contains("setup_project.py"), "{readme}");
-    assert_eq!(
-        fs::read(
-            f.root
-                .join("shared/src/ServerScriptService/Services/Combat.luau")
-        )
-        .unwrap(),
-        service
-    );
-    assert_eq!(
-        fs::read(
-            f.root.join(
-                "places/Match/src/StarterPlayer/StarterPlayerScripts/Controllers/Movement.luau"
-            )
-        )
-        .unwrap(),
-        controller
-    );
-    for path in [
-        "shared/src/ReplicatedStorage/Packages/Signal.luau",
-        "shared/src/ServerScriptService/Services/Payments.luau",
-        "shared/src/ReplicatedStorage/Types/PlayerData.luau",
-        "shared/src/StarterPlayer/StarterPlayerScripts/Controllers/Effects/init.luau",
-    ] {
-        let p = f.root.join(path);
-        assert!(
-            fs::symlink_metadata(&p).unwrap().file_type().is_symlink(),
-            "{path}"
-        );
-        assert!(p.is_file(), "broken {path}");
+    for absent in ["shared", "places", "plugins", "tests"] {
+        assert!(!f.root.join(absent).exists(), "{absent}");
     }
-    assert!(f.root.join("plugins").is_dir());
     assert!(f.root.join(".claude/settings.json").is_file());
     let agents = fs::read_to_string(f.root.join("AGENTS.md")).unwrap();
-    assert!(agents.contains("[PACKAGES.md](PACKAGES.md) indexes shared modules"));
+    assert!(agents.contains("Search shared modules and public types with `lsp_symbols`"));
     assert!(f.root.join("TOOLS.md").is_file());
     assert_eq!(fs::read(f.root.join("CLAUDE.md")).unwrap(), b"@AGENTS.md\n");
-    let map = json_file(&f.root, "Match.project.json");
     assert_eq!(
-        map["tree"]["ServerScriptService"]["PlaceServices"]["$path"],
-        "places/Match/src/ServerScriptService/Services"
+        json_file(&f.root, "manifest.json")["assets"],
+        json!(["packages", "services", "controllers"])
     );
-    let controllers = map["tree"]["StarterPlayer"]["StarterPlayerScripts"]["PlaceControllers"]
-        ["$path"]
-        .as_str()
-        .unwrap();
-    let gui = mcp::call(
+    // Test drivers are created in Studio; without a Studio the command refuses and writes nothing.
+    let refused = command(
         &f.root,
-        &f.home,
-        "write_boilerplate",
-        json!({"kind":"gui","name":"Score","place":"Match"}),
+        &["scaffold", "module", "--test", "Fix.Score", "--place", "Match"],
     );
-    let expected = format!("{controllers}/Gui/Score.luau");
-    assert_eq!(gui["structuredContent"]["path"], expected);
-    assert!(f.root.join(expected).is_file());
-    ok(command(
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(text(&refused.stdout).contains("DEBUG2|--studio-id required"), "{}", text(&refused.stdout));
+    let expand = command(
         &f.root,
-        &[
-            "scaffold", "module", "--expand", "Round", "--place", "Match",
-        ],
-    ));
-    assert!(f
-        .root
-        .join("places/Match/src/ServerScriptService/Services/Round/init.luau")
-        .is_file());
-    ok(command(
-        &f.root,
-        &[
-            "scaffold",
-            "module",
-            "--test",
-            "Fix.Score",
-            "--place",
-            "Match",
-        ],
-    ));
-    assert!(f
-        .root
-        .join("tests/Match/server/Fix.Score.server.luau")
-        .is_file());
+        &["scaffold", "module", "--expand", "Round", "--place", "Match"],
+    );
+    assert_eq!(expand.status.code(), Some(2));
+    assert!(!f.root.join("tests").exists());
 }
 
 #[test]
@@ -422,26 +350,18 @@ fn plugins_directory_is_optional() {
 }
 
 #[test]
-fn legacy_plugin_support_migrates_when_the_harness_is_declined() {
+fn declined_harness_keeps_custom_instructions() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
-    write(root, "plugin/Example.luau", b"return 'custom'\n");
     write(root, "AGENTS.md", b"custom instructions\n");
     answers(root, "none", "no");
     ok(command(root, &["scaffold", "project", "emit"]));
-    assert!(!root.join("plugin").exists());
-    assert_eq!(
-        fs::read(root.join("plugins/Example.luau")).unwrap(),
-        b"return 'custom'\n"
-    );
-    assert_eq!(
-        json_file(root, "manifest.json")["assets"],
-        json!(["plugins"])
-    );
+    assert_eq!(json_file(root, "manifest.json")["assets"], json!([]));
     assert_eq!(
         fs::read(root.join("AGENTS.md")).unwrap(),
         b"custom instructions\n"
     );
+    assert!(!root.join("plugins").exists());
     assert!(!root.join("README.md").exists());
     assert!(!root.join("rblx-harness").exists());
 }
@@ -452,9 +372,9 @@ fn playerdata_scaffold_departure_cleanup_and_optional_packages() {
     let root = t.path();
     answers(root, "none", "no");
     ok(command(root, &["scaffold", "project", "emit"]));
-    assert!(!root.join("shared/src/ReplicatedStorage/Packages").exists());
-    let server = root.join("shared/src/ServerScriptService/Server.server.luau");
-    let generated = fs::read_to_string(&server).unwrap();
+    assert!(!root.join("shared").exists());
+    // `studio organize` creates the server entry from this template.
+    let generated = rblx_harness::scaffold::template("SERVER_ENTRY");
     // The generated entry must guard both absent package levels before connecting
     // departure cleanup, and connect before starting any services.
     let packages = generated
@@ -477,6 +397,37 @@ fn playerdata_scaffold_departure_cleanup_and_optional_packages() {
             && cleanup < start
     );
     assert!(generated[cleanup..start].contains("end)"));
-    ok(command(root, &["scaffold", "project", "emit"]));
-    assert_eq!(fs::read_to_string(server).unwrap(), generated);
+}
+
+#[test]
+fn studio_scaffold_emit_writes_only_manifest_and_guidance() {
+    let f = Fixture::new();
+    answers(&f.root, "packages, services", "yes");
+    f.install();
+    let result = ok(command(&f.root, &["scaffold", "project", "emit"]));
+    let log = text(&result.stdout);
+    assert!(log.contains("EMITTED|game|places=Lobby,Match|assets=packages,services\n"), "{log}");
+    assert!(
+        log.contains("NEXT|open Match in Studio and run: harness studio map Match"),
+        "{log}"
+    );
+    for absent in ["shared", "places", "tests", "plugins", "PACKAGES.md"] {
+        assert!(!f.root.join(absent).exists(), "{absent}");
+    }
+    let projects: Vec<_> = fs::read_dir(&f.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".json") && n != "manifest.json" && !n.starts_with('.'))
+        .collect();
+    assert!(projects.is_empty(), "{projects:?}");
+    for present in ["manifest.json", "AGENTS.md", "CLAUDE.md", "README.md", "TOOLS.md", ".gitignore"] {
+        assert!(f.root.join(present).is_file(), "{present}");
+    }
+    let manifest = json_file(&f.root, "manifest.json");
+    assert_eq!(manifest["schema"], 1);
+    assert!(manifest["layout"].is_null(), "{manifest}");
+    assert_eq!(manifest["places"], json!(["Lobby", "Match"]));
+    assert_eq!(manifest["services"], "shared: Combat; Match: Round");
+    let retired = command(&f.root, &["scaffold", "project", "emit", "--studio"]);
+    assert_ne!(retired.status.code(), Some(0));
 }

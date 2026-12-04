@@ -2,83 +2,46 @@
 mod mcp;
 
 use serde_json::json;
-use std::fs;
 
 #[test]
-fn luau_mcp_tools_resolve_a_shared_module_in_a_mapped_place() {
-    for tool in ["lute", "argon", "luau-lsp"] {
-        if !rblx_harness::gates::bundled_tool(tool).is_file() {
-            println!("UNRUN|Luau MCP integration requires {tool}");
-            return;
-        }
-    }
+fn mcp_tools_are_studio_only_and_the_language_server_replaces_file_lookups() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
-    let call = |tool, args| mcp::call(root, root, tool, args);
-    let created = call("write_boilerplate", json!({"kind":"module","name":"Units"}));
-    let module = created["structuredContent"]["path"].as_str().unwrap();
-    assert_eq!(module, "shared/src/ReplicatedStorage/Modules/Units.luau");
-    assert_eq!(created["structuredContent"]["created"], true);
+    let home = tempfile::tempdir().unwrap();
+    let call = |tool, args| mcp::call(root, home.path(), tool, args);
 
-    let server = "server/Main.server.luau";
-    fs::create_dir(root.join("server")).unwrap();
-    fs::write(root.join(server), "--!strict\nreturn\n").unwrap();
-    let mapping = json!({"name":"Lobby","tree":{
-        "$className":"DataModel",
-        "ReplicatedStorage":{"$path":"shared/src/ReplicatedStorage"},
-        "ServerScriptService":{"$path":"server"}
-    }});
-    fs::write(root.join("Lobby.project.json"), mapping.to_string()).unwrap();
-    let check = json!({"paths":[module, server]});
-    let result = call("type_check", check.clone());
-    assert_eq!(result["structuredContent"]["status"], "clean", "{result}");
+    // File lookups and the file type checker are gone; the lsp_* tools stand in for them.
+    let expected = [
+        "api_access", "debug_console", "lsp_diagnostics", "lsp_edit", "lsp_inspect",
+        "lsp_navigate", "lsp_symbols", "microprofiler_scopes", "microprofiler_snapshot",
+        "performance_audit", "profile_flamegraph", "profile_frames", "profile_memory",
+        "project_inspect", "script_hotspots", "studio_stats", "test_compare", "test_decode",
+        "write_boilerplate",
+    ];
+    assert_eq!(rblx_harness::docs::mcp_tool_names(), expected);
 
-    fs::write(
-        root.join(module),
-        concat!(
-            "--!strict\n",
-            "local Units = {}\n",
-            "export type Distance = number\n",
-            "-- Convert elapsed time into distance traveled.\n",
-            "function Units.travel(seconds: number): Distance\n",
-            "    return seconds * 4\n",
-            "end\n",
-            "return Units\n",
-        ),
-    )
-    .unwrap();
-    fs::write(
-        root.join(server),
-        concat!(
-            "--!strict\n",
-            "local Units = require(game:GetService(\"ReplicatedStorage\").Modules.Units)\n",
-            "local distance: string = Units.travel(2)\n",
-            "print(distance)\n",
-        ),
-    )
-    .unwrap();
-    let function = call("find_function", json!({"description":"elapsed time"}));
-    let row = &function["structuredContent"]["matches"][0];
-    assert_eq!(row["name"], "Units.travel", "{function}");
-    assert_eq!(row["path"], module);
-    let alias = call("find_type", json!({"name":"Distance","path":module}));
-    assert_eq!(
-        alias["structuredContent"]["matches"][0]["exported"], true,
-        "{alias}"
-    );
-    let result = call("type_check", check);
-    let report = &result["structuredContent"];
+    // A project that maps no place answers with a named error instead of guessing.
+    let result = call("lsp_diagnostics", json!({}));
     assert_eq!(result["isError"], true, "{result}");
-    assert_eq!(report["status"], "diagnostics", "{report}");
-    assert_eq!(report["project"], "Lobby.project.json");
-    assert!(
-        report["diagnostics"].as_array().unwrap().iter().any(|row| {
-            let message = row["message"].as_str().unwrap_or_default();
-            row["path"] == server
-                && row["line"] == 3
-                && message.contains("number")
-                && message.contains("string")
-        }),
-        "{report}"
-    );
+    assert!(result.to_string().contains("no-places"), "{result}");
+
+    // write_boilerplate and performance_audit read and write Studio only: an unreachable
+    // Studio is a named error, and nothing reaches the project.
+    let studio = home.path().join("studio.sh");
+    std::fs::write(&studio, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&studio, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let studio = studio.to_string_lossy().into_owned();
+    let envs = [("ROBLOX_STUDIO_MCP", studio.as_str()), ("RBLX_HARNESS_TESTING", "1")];
+    for (tool, args) in [
+        ("write_boilerplate", json!({"kind": "module", "name": "Units", "studio_id": "absent"})),
+        ("performance_audit", json!({"studio_id": "absent", "paths": ["ReplicatedStorage/Units"]})),
+    ] {
+        let result = mcp::call_env(root, home.path(), &envs, tool, args);
+        assert_eq!(result["isError"], true, "{tool}: {result}");
+    }
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
 }

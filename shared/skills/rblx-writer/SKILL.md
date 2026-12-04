@@ -7,7 +7,7 @@ description: Write or change Roblox Luau gameplay, services, controllers, and pl
 
 Follow project `AGENTS.md` and use the [shared rules](../../CORE.md) when it lacks Roblox guidance.
 
-Before writing a helper, check the project's `PACKAGES.md`, then search with `find_function` by plain words for the job, `scope` (`packages`, `modules`, `types`, `services` or `controllers`) and `detail` (`names`, `summaries` or `signatures`) before reading source. Reuse a module that does the job; a duplicate is a review finding. Locate Luau declarations with `find_type`. Inspect owners and callers. Reuse same-side math, helpers, APIs and packages (WRIT20). Use `write_boilerplate` for a new script or module. Use `types write` for coordinated data and public type edits. Follow the [source style](references/style.md).
+Before writing a helper, search with `lsp_symbols` (kind `workspace`) by the names the job suggests, and read header and doc comments with `lsp_inspect` hover before reading source. Reuse a module that does the job; a duplicate is a review finding. Locate Luau declarations with `lsp_symbols` and follow them with `lsp_navigate`. Inspect owners and callers. Reuse same-side math, helpers, APIs and packages (WRIT20). Edit scripts with the Studio MCP's `multi_edit` in stopped Edit. Use `write_boilerplate` with `studio_id` for a new script or module, and `types write --studio-id` for coordinated data and public type edits. Follow the [source style](references/style.md).
 
 | Change | Guidance |
 |---|---|
@@ -23,4 +23,4 @@ Before writing a helper, check the project's `PACKAGES.md`, then search with `fi
 | Subagent assignments | [Delegation](../rblx-plan/references/delegation.md) |
 | Independent review | [Review](../rblx-review/SKILL.md) |
 
-Check authority, lifecycle and affected performance before handing off. Use `type_check` on changed Luau and callers affected by a signature change. Run applicable [source rule checks](../../../TOOLS.md#checks) on changed paths.
+Check authority, lifecycle and affected performance before handing off. Use `lsp_diagnostics` on changed scripts and on callers that `lsp_navigate` references find for a signature change. Run `harness check studio` ([checks](../../../TOOLS.md#checks)) on changed scripts.

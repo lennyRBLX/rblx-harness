@@ -1,29 +1,13 @@
 -- shared helpers for the deny_scan lint rules. Rules read the CST, never raw
 -- bytes — a denied name in a comment is token trivia and one in a string is a
 -- CstExprConstantString value, and neither is a name node.
-local path = require("@std/path")
+-- Path scoping matches instance paths, ClassName and RunContext (see ../rule_scope).
+local scope = require("../rule_scope")
 
 local lib = {}
 
-function lib.pathString(sourcepath)
-	if sourcepath == nil then
-		return ""
-	end
-	return (path.format(sourcepath):gsub("\\", "/"))
-end
-
-function lib.inPaths(sourcepath, paths)
-	if paths == nil or #paths == 0 then
-		return true
-	end
-	local p = lib.pathString(sourcepath)
-	for _, needle in paths do
-		if p:find(needle, 1, true) then
-			return true
-		end
-	end
-	return false
-end
+lib.scope = scope
+lib.inPaths = scope.inPaths
 
 function lib.inList(value, list)
 	if list == nil then

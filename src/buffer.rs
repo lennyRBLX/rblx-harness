@@ -11,10 +11,12 @@ use std::{
     ffi::OsString,
     fs,
     path::PathBuf,
+    sync::LazyLock,
 };
 
 pub const LIMIT: usize = 65536;
-pub const CHUNK: usize = 512;
+const V1_CHUNK: usize = 512;
+const V2_CHUNK: usize = 8192;
 const MAX_INTEGER: u64 = (1u64 << 53) - 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +40,11 @@ pub struct SourceDigest {
     pub digest: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Failure {
+    pub id: String,
+    pub reason: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BufferResult {
     pub id: String,
     pub status: String,
@@ -46,6 +53,8 @@ pub struct BufferResult {
     pub skipped: u64,
     pub reason: String,
     pub metrics: Vec<Metric>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<Failure>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<SourceDigest>,
 }
@@ -82,7 +91,7 @@ fn integer(s: &str, min: u64) -> Result<u64> {
     Ok(n)
 }
 fn reason(s: &str) -> Result<&str> {
-    if s.len() > 160 || !s.bytes().all(|b| (32..=126).contains(&b) && b != b'|') {
+    if s.len() > 160 || s.chars().any(|c| c.is_control() || c == '|') {
         bail!("invalid reason")
     }
     Ok(s)
@@ -92,33 +101,40 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
     if raw.is_empty() || raw.len() > LIMIT {
         bail!("payload limit")
     }
-    if let Some((i, b)) = raw.iter().enumerate().find(|(_, b)| !b.is_ascii()) {
+    let v2 = raw.starts_with(b"HTB2\n");
+    if let Some((i, b)) = raw.iter().enumerate().find(|(_, b)| !v2 && !b.is_ascii()) {
         bail!(
             "'ascii' codec can't decode byte 0x{b:02x} in position {i}: ordinal not in range(128)"
         )
     }
     let text = std::str::from_utf8(raw)?;
-    let mut rows = Vec::new();
-    let mut previous_cr = false;
-    let mut start = 0;
-    for (i, c) in text.char_indices() {
-        if matches!(c, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e') {
-            if c == '\n' && previous_cr {
+    let rows: Vec<_> = if v2 {
+        text.split_terminator('\n').collect()
+    } else {
+        // Legacy buffers accept Python splitlines separators.
+        let mut rows = Vec::new();
+        let mut previous_cr = false;
+        let mut start = 0;
+        for (i, c) in text.char_indices() {
+            if matches!(c, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e') {
+                if c == '\n' && previous_cr {
+                    start = i + 1;
+                    previous_cr = false;
+                    continue;
+                }
+                rows.push(&text[start..i]);
                 start = i + 1;
+                previous_cr = c == '\r';
+            } else {
                 previous_cr = false;
-                continue;
             }
-            rows.push(&text[start..i]);
-            start = i + 1;
-            previous_cr = c == '\r';
-        } else {
-            previous_cr = false;
         }
-    }
-    if start < text.len() {
-        rows.push(&text[start..]);
-    }
-    if !text.ends_with('\n') || rows.first() != Some(&"HTB1") {
+        if start < text.len() {
+            rows.push(&text[start..]);
+        }
+        rows
+    };
+    if !text.ends_with('\n') || (!v2 && rows.first() != Some(&"HTB1")) {
         bail!("unsupported or truncated buffer")
     }
     if rows.len() < 2 {
@@ -139,6 +155,7 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
         skipped: integer(r[5], 0)?,
         reason: reason(r[6])?.into(),
         metrics: Vec::new(),
+        failures: Vec::new(),
         sources: Vec::new(),
     };
     if result.status == "pass" && (result.failed != 0 || result.passed == 0) {
@@ -150,7 +167,18 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
     let mut groups: HashMap<(String, String, String), usize> = HashMap::new();
     for line in &rows[2..] {
         let r: Vec<_> = line.split('\t').collect();
-        if r[0] == "M" && r.len() == 11 {
+        if r[0] == "F" && v2 && r.len() == 3 {
+            if result.status == "pass"
+                || result.failures.len() >= 16
+                || result.failures.len() as u64 >= result.failed
+            {
+                bail!("invalid failure detail count")
+            }
+            result.failures.push(Failure {
+                id: token(r[1])?.into(),
+                reason: reason(r[2])?.into(),
+            });
+        } else if r[0] == "M" && r.len() == 11 {
             let method = token(r[1])?;
             let workload = token(r[2])?;
             let kind = r[3];
@@ -222,23 +250,39 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
             if g.spikes.len() > 256 {
                 bail!("spike storage limit")
             }
-        } else if r[0] == "S" && r.len() == 3 {
-            let (instance, digest) = (r[1], r[2]);
+        } else if r[0] == "S" {
+            use crate::source_digest::{valid_digest, valid_digest_body, DIGEST_TAG};
+            let (instance, digest) = match r.as_slice() {
+                ["S", path, digest] if !v2 && valid_digest(digest) => {
+                    (path.to_string(), digest.to_string())
+                }
+                ["S", prefix, suffix, digest] if v2 && valid_digest_body(digest) => {
+                    let previous = result.sources.last().map_or("", |s| s.instance.as_str());
+                    let prefix = integer(prefix, 0)? as usize;
+                    let head = previous
+                        .get(..prefix)
+                        .ok_or_else(|| anyhow!("invalid source prefix"))?;
+                    let instance = format!("{head}{suffix}");
+                    if instance.as_str() <= previous {
+                        bail!("unsorted source paths")
+                    }
+                    (instance, format!("{DIGEST_TAG}{digest}"))
+                }
+                _ => bail!("invalid source digest"),
+            };
             if instance.is_empty()
                 || instance.len() > 400
-                || !instance.bytes().all(|b| (32..=126).contains(&b) && b != b'|')
-                || !crate::source_digest::valid_digest(digest)
-                || result.sources.iter().any(|s| s.instance == instance)
+                || !instance
+                    .bytes()
+                    .all(|b| (32..=126).contains(&b) && b != b'|')
+                || (!v2 && result.sources.iter().any(|s| s.instance == instance))
             {
                 bail!("invalid source digest")
             }
             if result.sources.len() >= 128 {
                 bail!("source digest limit")
             }
-            result.sources.push(SourceDigest {
-                instance: instance.into(),
-                digest: digest.into(),
-            });
+            result.sources.push(SourceDigest { instance, digest });
         } else {
             bail!("unsupported payload row")
         }
@@ -274,16 +318,34 @@ pub fn encode_records(raw: &[u8], side: &str, script: &str, run: &str) -> Result
     token(script)?;
     token(run)?;
     let sum = checksum(side, script, run, raw);
-    let count = raw.len().div_ceil(CHUNK);
-    Ok(raw
-        .chunks(CHUNK)
+    let v2 = raw.starts_with(b"HTB2\n");
+    let encoded: Vec<String> = if v2 {
+        let mut plain = std::str::from_utf8(raw)?.replace('\n', "|");
+        let mut chunks = Vec::new();
+        while plain.len() > V2_CHUNK {
+            let mut end = V2_CHUNK;
+            while !plain.is_char_boundary(end) {
+                end -= 1;
+            }
+            let rest = plain.split_off(end);
+            chunks.push(format!("{plain}|END"));
+            plain = rest;
+        }
+        chunks.push(format!("{plain}|END"));
+        chunks
+    } else {
+        raw.chunks(V1_CHUNK).map(hex::encode).collect()
+    };
+    let count = encoded.len();
+    let version = if v2 { 2 } else { 1 };
+    Ok(encoded
+        .into_iter()
         .enumerate()
         .map(|(i, c)| {
             format!(
-                "{side}|{script}|BUF|1|{run}|{}|{count}|{}|{sum:08x}|{}",
+                "{side}|{script}|BUF|{version}|{run}|{}|{count}|{}|{sum:08x}|{c}",
                 i + 1,
-                raw.len(),
-                hex::encode(c)
+                raw.len()
             )
         })
         .collect())
@@ -293,11 +355,71 @@ struct Group {
     side: String,
     script: String,
     run: String,
+    version: String,
     count: usize,
     size: usize,
     checksum: String,
     chunks: BTreeMap<usize, Vec<u8>>,
 }
+
+static TRANSPORT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(SERVER|CLIENT)\|([^|\s]+)\|BUF\|([^|\s]+)\|").unwrap());
+
+/// Keep the whole v2 record when saving a console snapshot, including embedded tabs and spaces.
+pub(crate) fn transport_record(line: &str) -> Option<&str> {
+    let found = TRANSPORT.captures(line)?;
+    let record = &line[found.get(0)?.start()..];
+    if &found[3] == "2" {
+        Some(
+            record
+                .rfind("|END")
+                .map_or(record, |end| &record[..end + 4]),
+        )
+    } else {
+        record.split_whitespace().next()
+    }
+}
+
+fn lower_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn transport_chunk(
+    version: &str,
+    text: &str,
+    seq: usize,
+    count: usize,
+    size: usize,
+) -> Result<Vec<u8>> {
+    if version == "1" {
+        if count != size.div_ceil(V1_CHUNK) {
+            bail!("invalid chunk bounds")
+        }
+        if !lower_hex(text) || text.len() % 2 != 0 || text.len() > V1_CHUNK * 2 {
+            bail!("invalid transport encoding")
+        }
+        let chunk = hex::decode(text)?;
+        if chunk.len() != V1_CHUNK.min(size - (seq - 1) * V1_CHUNK) {
+            bail!("truncated chunk")
+        }
+        return Ok(chunk);
+    }
+
+    let plain = text
+        .strip_suffix("|END")
+        .ok_or_else(|| anyhow!("truncated chunk"))?;
+    if !(size.div_ceil(V2_CHUNK)..=size.div_ceil(V2_CHUNK - 3)).contains(&count)
+        || plain.is_empty()
+        || plain.len() > V2_CHUNK
+        || (seq < count && plain.len() < V2_CHUNK - 3)
+        || plain.chars().any(|c| c.is_control() && c != '\t')
+    {
+        bail!("invalid chunk bounds or encoding")
+    }
+    Ok(plain.replace('|', "\n").into_bytes())
+}
+
 pub struct Collector {
     expected: Option<(String, String, String)>,
     groups: Vec<Group>,
@@ -312,12 +434,14 @@ impl Collector {
         }
     }
     pub fn feed(&mut self, console: &str) {
-        let re = Regex::new(r"(SERVER|CLIENT)\|([^|\s]+)\|BUF\|([^\s]+)").unwrap();
         for line in console.lines() {
-            if let Some(c) = re.captures(line) {
-                let (side, script, body) = (&c[1], &c[2], &c[3]);
+            if let Some(record) = transport_record(line) {
+                let mut names = record.splitn(4, '|');
+                let side = names.next().unwrap();
+                let script = names.next().unwrap();
+                let body = names.nth(1).unwrap();
                 let outcome = (|| -> Result<()> {
-                    let f: Vec<_> = body.split('|').collect();
+                    let f: Vec<_> = body.splitn(7, '|').collect();
                     if f.len() != 7 {
                         bail!("truncated transport")
                     }
@@ -330,7 +454,7 @@ impl Collector {
                             bail!("incorrect runtime prefix")
                         }
                     }
-                    if version != "1" {
+                    if !matches!(version, "1" | "2") {
                         bail!("unsupported transport")
                     }
                     token(script)?;
@@ -338,26 +462,13 @@ impl Collector {
                     let seq = integer(f[2], 1)? as usize;
                     let count = integer(f[3], 1)? as usize;
                     let size = integer(f[4], 1)? as usize;
-                    if size > LIMIT || count != size.div_ceil(CHUNK) || seq > count {
+                    if size > LIMIT || seq > count {
                         bail!("invalid chunk bounds")
                     }
-                    let lower_hex = |s: &str| {
-                        s.bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    };
-                    if f[5].len() != 8
-                        || !lower_hex(f[5])
-                        || f[6].is_empty()
-                        || f[6].len() > CHUNK * 2
-                        || f[6].len() % 2 != 0
-                        || !lower_hex(f[6])
-                    {
+                    if f[5].len() != 8 || !lower_hex(f[5]) {
                         bail!("invalid transport encoding")
                     }
-                    let chunk = hex::decode(f[6])?;
-                    if chunk.len() != CHUNK.min(size - (seq - 1) * CHUNK) {
-                        bail!("truncated chunk")
-                    }
+                    let chunk = transport_chunk(version, f[6], seq, count, size)?;
                     let pos = self
                         .groups
                         .iter()
@@ -372,6 +483,7 @@ impl Collector {
                                 side: side.into(),
                                 script: script.into(),
                                 run: run.into(),
+                                version: version.into(),
                                 count,
                                 size,
                                 checksum: f[5].into(),
@@ -381,7 +493,8 @@ impl Collector {
                         }
                     };
                     let g = &mut self.groups[idx];
-                    if (g.count, g.size, g.checksum.as_str()) != (count, size, f[5])
+                    if (g.version.as_str(), g.count, g.size, g.checksum.as_str())
+                        != (version, count, size, f[5])
                         || g.chunks.get(&seq).is_some_and(|v| v != &chunk)
                     {
                         bail!("conflicting transport")
@@ -427,6 +540,7 @@ impl Collector {
                 )
             }
             if raw.len() != g.size
+                || (g.version == "2") != raw.starts_with(b"HTB2\n")
                 || format!("{:08x}", checksum(&g.side, &g.script, &g.run, &raw)) != g.checksum
             {
                 bail!("buffer integrity failure")
@@ -442,25 +556,45 @@ impl Collector {
     }
 }
 pub fn summary(records: &[Record]) -> String {
+    use std::fmt::Write;
+
     let mut out = Vec::new();
     for r in records {
-        let p = format!("{}|{}|", r.side, r.script);
         let v = &r.result;
-        out.push(format!(
-            "{p}{}|{}|passed={} failed={} skipped={}{}",
-            v.id,
-            v.status,
-            v.passed,
-            v.failed,
-            v.skipped,
-            if v.reason != "-" {
-                format!("|{}", v.reason)
-            } else {
-                String::new()
+        let mut header = format!("{}|{}|{}|{}", r.side, r.script, v.id, v.status);
+        for (name, value) in [
+            ("passed", v.passed),
+            ("failed", v.failed),
+            ("skipped", v.skipped),
+        ] {
+            if value > 0 {
+                write!(header, " {name}={value}").unwrap();
             }
-        ));
+        }
+        if v.reason != "-" {
+            write!(header, "|{}", v.reason).unwrap();
+        }
+        out.push(header);
         for m in &v.metrics {
-            out.push(format!("{p}{}/{}|{}|average={:.3}ms|count={}|window={:.3}ms|spikes={} max={:.3}ms overflow={}",m.method,m.workload,m.kind,m.total_us as f64/m.count as f64/1000.0,m.count,m.window_us as f64/1000.0,m.spike_count,m.max_us as f64/1000.0,m.overflow));
+            let mut row = format!(
+                "{}/{}|{}|average={:.3}ms|count={}|max={:.3}ms",
+                m.method,
+                m.workload,
+                m.kind,
+                m.total_us as f64 / m.count as f64 / 1000.0,
+                m.count,
+                m.max_us as f64 / 1000.0
+            );
+            if m.window_us > 0 {
+                write!(row, "|window={:.3}ms", m.window_us as f64 / 1000.0).unwrap();
+            }
+            if m.spike_count > 0 {
+                write!(row, "|spikes={}", m.spike_count).unwrap();
+            }
+            if m.overflow > 0 {
+                write!(row, "|overflow={}", m.overflow).unwrap();
+            }
+            out.push(row);
         }
     }
     out.join("\n")

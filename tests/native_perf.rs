@@ -27,19 +27,51 @@ fn performance_audit_checks_microprofiler_capture_lifecycle() {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    let root = temp.path().join("project");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&home).unwrap();
     let fixtures: Fixtures =
         toml::from_str(include_str!("fixtures/microprofiler-audit.toml")).unwrap();
     let paths = fixtures
         .cases
         .iter()
-        .map(|case| {
-            let path = format!("{}.luau", case.name);
-            fs::write(root.join(&path), &case.source).unwrap();
-            path
-        })
+        .map(|case| format!("ReplicatedStorage/{}", case.name))
         .collect::<Vec<_>>();
-    let response = mcp::call(root, root, "performance_audit", json!({"paths": paths}));
+    let scripts: Vec<_> = fixtures
+        .cases
+        .iter()
+        .zip(&paths)
+        .map(|(case, path)| json!({"path": path, "class": "ModuleScript", "source": case.source}))
+        .collect();
+    let state = temp.path().join("studio.json");
+    fs::write(&state, json!({"place_id": 4242, "scripts": scripts}).to_string()).unwrap();
+    let launcher = temp.path().join("studio-mcp");
+    fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nexec /usr/bin/python3 '{}' '{}'\n",
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/studio_link/fake_studio.py")
+                .display(),
+            state.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let launcher = launcher.to_string_lossy().into_owned();
+    let envs = [("ROBLOX_STUDIO_MCP", launcher.as_str()), ("RBLX_HARNESS_TESTING", "1")];
+    let response = mcp::call_env(
+        &root,
+        &home,
+        &envs,
+        "performance_audit",
+        json!({"studio_id": "fake", "paths": ["ReplicatedStorage"]}),
+    );
     let report = &response["structuredContent"];
     assert_eq!(report["status"], "failed", "{response}");
     let findings = report["findings"].as_array().unwrap();
@@ -58,4 +90,5 @@ fn performance_audit_checks_microprofiler_capture_lifecycle() {
         }
         assert_eq!(observed, case.rules, "{}: {report}", case.name);
     }
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }

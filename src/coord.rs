@@ -23,6 +23,13 @@ struct Args {
     parent: Option<String>,
     #[arg(long = "path")]
     paths: Vec<String>,
+    /// PlaceId that `--instance` scopes belong to.
+    #[arg(long = "place-id", requires = "instances")]
+    place_id: Option<u64>,
+    /// Instance-path scope in that place, such as ServerScriptService/Services/Shop. Studio
+    /// scopes conflict across every worktree, because the place is shared.
+    #[arg(long = "instance", requires = "place_id")]
+    instances: Vec<String>,
     #[arg(long)]
     lease: Option<i64>,
     #[arg(long)]
@@ -90,6 +97,33 @@ fn identity(s: &str) -> Result<()> {
     }
     Ok(())
 }
+const STUDIO: &str = "studio:";
+
+/// Studio scopes as stored: `studio:<PlaceId>/<instance path>`.
+fn studio_scopes(place_id: Option<u64>, instances: &[String]) -> Result<Vec<String>> {
+    let mut result = Vec::new();
+    for path in instances {
+        if path.is_empty()
+            || path.chars().count() > 4096
+            || path.split('/').any(|s| s.is_empty() || s == "..")
+        {
+            bail!("instance scope must be a `/`-joined instance path")
+        }
+        result.push(format!("{STUDIO}{}/{path}", place_id.unwrap_or(0)));
+    }
+    Ok(result)
+}
+
+/// File scopes compare within one worktree; Studio scopes compare across all of them.
+fn clashes(lease: &Lease, root: &str, paths: &[String]) -> bool {
+    let split = |p: &[String]| -> (Vec<String>, Vec<String>) {
+        p.iter().cloned().partition(|s| !s.starts_with(STUDIO))
+    };
+    let (files, studio) = split(paths);
+    let (their_files, their_studio) = split(&lease.paths);
+    (lease.worktree == root && overlaps(&files, &their_files)) || overlaps(&studio, &their_studio)
+}
+
 fn scopes(root: &Path, paths: &[String]) -> Result<Vec<String>> {
     let mut result = Vec::new();
     for name in paths {
@@ -284,8 +318,20 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
                 .ok()
                 .filter(|x| !x.is_empty())
         });
-    let selected = if args.action == "begin" || (args.action == "check" && !args.paths.is_empty()) {
-        Some(scopes(root, &args.paths)?)
+    let wants = !args.paths.is_empty() || !args.instances.is_empty();
+    let selected = if args.action == "begin" || (args.action == "check" && wants) {
+        let mut all = if args.paths.is_empty() && !args.instances.is_empty() {
+            Vec::new()
+        } else {
+            scopes(root, &args.paths)?
+        };
+        all.extend(studio_scopes(args.place_id, &args.instances)?);
+        all.sort();
+        all.dedup();
+        if all.is_empty() || all.len() > 100 {
+            bail!("provide 1..100 scopes")
+        }
+        Some(all)
     } else {
         None
     };
@@ -332,7 +378,7 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
             } else {
                 let busy: Vec<_> = rows
                     .iter()
-                    .filter(|r| r.owner != owner && r.worktree == root && overlaps(paths, &r.paths))
+                    .filter(|r| r.owner != owner && clashes(r, &root, paths))
                     .collect();
                 if !busy.is_empty() {
                     json!({"state": if busy.iter().any(|r| r.expires <= now) {"unknown"} else {"busy"},"owners":busy.iter().take(10).map(|r| &r.owner).collect::<Vec<_>>(),"omitted":busy.len().saturating_sub(10)})
@@ -392,9 +438,9 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
             } else {
                 let busy: Vec<_> = rows
                     .iter()
-                    .filter(|r| {
-                        r.worktree == root
-                            && selected.as_ref().is_none_or(|p| overlaps(p, &r.paths))
+                    .filter(|r| match selected.as_ref() {
+                        Some(p) => clashes(r, &root, p),
+                        None => r.worktree == root,
                     })
                     .collect();
                 json!({"state":if busy.iter().any(|r| r.expires <= now) {"unknown"} else if busy.is_empty() {"clear"} else {"busy"},"owners":busy.iter().take(10).map(|r| &r.owner).collect::<Vec<_>>(),"omitted":busy.len().saturating_sub(10)})
@@ -436,6 +482,27 @@ fn hook() -> Result<()> {
     }
     Ok(())
 }
+/// Asks the broker to hold the leased place's baseline under the lease owner, for
+/// `inspect diff --studio --key <owner>`. Best effort: the lease stands without it.
+fn studio_snapshot(root: &Path, args: &Args) -> Value {
+    let Some(place_id) = args.place_id else {
+        return json!({"status": "unmapped"});
+    };
+    let places = crate::studio::read_places_block(&root.join("AGENTS.md")).unwrap_or_default();
+    let Some(name) = places
+        .iter()
+        .find(|(_, id)| **id == place_id)
+        .map(|(name, _)| name.clone())
+    else {
+        return json!({"status": "unmapped", "place_id": place_id});
+    };
+    let owner = args.owner.clone().unwrap_or_else(crate::lsp::session_key);
+    match crate::lsp::snapshot(root, &owner, Some(&name)) {
+        Ok(reply) => reply["places"][0].clone(),
+        Err(error) => json!({"place": name, "status": "unavailable", "reason": format!("{error:#}")}),
+    }
+}
+
 pub fn run(args: &[OsString]) -> Result<i32> {
     let args =
         Args::try_parse_from(std::iter::once(OsString::from("coord")).chain(args.iter().cloned()))?;
@@ -450,6 +517,9 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     let result = (|| -> Result<Value> {
         let root = resolve(&expand(&args.root))?;
         let mut result = operate(&args, &root)?;
+        if args.action == "begin" && result["state"] == "owned" && !args.instances.is_empty() {
+            result["snapshot"] = studio_snapshot(&root, &args);
+        }
         if args.overlap {
             let paths = if args.paths.is_empty() {
                 vec![".".to_owned()]

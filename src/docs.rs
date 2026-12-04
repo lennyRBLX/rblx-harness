@@ -1,34 +1,31 @@
-//! Generated indexes: the harness entries of a project's TOOLS.md, from command help and the MCP
-//! tool list, and PACKAGES.md, from module headers, public signatures and the vendored list.
+//! Generated index: the harness entries of a project's TOOLS.md, from command help and the MCP
+//! tool list. Also the module-header and typed-public-function checks of `check project`.
 
-use crate::luau_symbols::{self, ModuleSummary};
+use crate::checks::{check_source_set, SourceCheck};
+use crate::source::SourceSet;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    ffi::OsString,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, ffi::OsString, fs, path::Path};
 
 const TOOLS_BEGIN: &str = "<!-- BEGIN rblx-harness tools -->";
 const TOOLS_END: &str = "<!-- END rblx-harness tools -->";
-const PACKAGES: &str = "PACKAGES.md";
 const VENDORED: &str = "packages/vendored.json";
 
 /// MCP tool groups in the order an agent meets them; the server instructions use the same order.
 const TOOL_GROUPS: &[(&str, &[&str])] = &[
+    ("Find code", &["project_inspect"]),
+    ("Create code", &["write_boilerplate"]),
+    ("Check code", &["performance_audit"]),
     (
-        "Find code",
+        "Language server",
         &[
-            "find_function",
-            "find_type",
-            "source_read",
-            "project_inspect",
+            "lsp_diagnostics",
+            "lsp_symbols",
+            "lsp_navigate",
+            "lsp_inspect",
+            "lsp_edit",
         ],
     ),
-    ("Create code", &["write_boilerplate"]),
-    ("Check code", &["type_check", "performance_audit"]),
     ("Engine facts", &["api_access"]),
     (
         "Test results",
@@ -50,13 +47,10 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Shared module regions under each `src/` root: folder, side.
-const REGIONS: &[(&str, &str)] = &[
-    ("ReplicatedStorage/Packages", "shared"),
-    ("ReplicatedStorage/Modules", "shared"),
-    ("ReplicatedStorage/Types", "shared"),
-    ("ServerScriptService/Modules", "server"),
-];
+/// Names of the tools the MCP server serves, sorted.
+pub fn mcp_tool_names() -> Vec<String> {
+    crate::mcp::tools().into_iter().map(|(name, _)| name).collect()
+}
 
 pub fn run(root: &Path, args: &[OsString]) -> Result<i32> {
     let words: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
@@ -68,9 +62,7 @@ pub fn run(root: &Path, args: &[OsString]) -> Result<i32> {
     let (name, stale) = match words.first().map(|w| w.as_ref()) {
         Some("tools") if check => ("TOOLS.md", tools_drift(root)?),
         Some("tools") => ("TOOLS.md", write_tools(root)?),
-        Some("packages") if check => (PACKAGES, packages_drift(root)?),
-        Some("packages") => (PACKAGES, write_packages(root)?),
-        _ => bail!("usage: harness docs <tools|packages> [--check]"),
+        _ => bail!("usage: harness docs tools [--check]"),
     };
     if check {
         println!("docs|{}|{name}", if stale { "STALE" } else { "CURRENT" });
@@ -127,7 +119,7 @@ pub(crate) fn tools_block(root: &Path) -> String {
         }
     }
     out.push_str(&format!(
-        "\n- Paths are project-relative. Long results page or save under `.harness/reports/`.\n- Shared modules are indexed in [PACKAGES.md]({PACKAGES}).\n{TOOLS_END}"
+        "\n- Paths are project-relative. Long results page or save under `.harness/reports/`.\n- Find shared modules with `lsp_symbols`; `lsp_inspect` hover reads their header comments.\n{TOOLS_END}"
     ));
     out
 }
@@ -215,234 +207,76 @@ fn vendored_key<'a>(keys: &'a BTreeMap<String, String>, module: &str) -> Option<
         .find(|key| module == key.as_str() || module.starts_with(&format!("{key}/")))
 }
 
-/// A module path under `src/` without its extension or `/init`, such as
-/// `ReplicatedStorage/Packages/Blood`.
-fn module_key(under_src: &str) -> String {
-    let stem = under_src
-        .strip_suffix(".luau")
-        .or_else(|| under_src.strip_suffix(".lua"))
-        .unwrap_or(under_src);
-    stem.strip_suffix("/init").unwrap_or(stem).to_string()
-}
-
-fn is_module(name: &str) -> bool {
-    (name.ends_with(".luau") || name.ends_with(".lua"))
-        && !name.ends_with(".spec.luau")
-        && !name.ends_with(".server.luau")
-        && !name.ends_with(".client.luau")
-}
-
-struct Entry {
-    /// Project-relative path to read.
-    path: String,
-    side: &'static str,
-    /// Module path under `src/`.
-    key: String,
-}
-
-/// Source roots: `shared/src` and each `places/*/src`.
-fn source_roots(root: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![root.join("shared/src")];
-    if let Ok(places) = fs::read_dir(root.join("places")) {
-        let mut places: Vec<_> = places.flatten().map(|e| e.path().join("src")).collect();
-        places.sort();
-        roots.extend(places);
-    }
-    roots.into_iter().filter(|p| p.is_dir()).collect()
-}
-
-/// One entry per top-level module of each region: a script, or a folder's init.
-fn entries(root: &Path) -> Result<Vec<Entry>> {
-    let mut found = Vec::new();
-    for src in source_roots(root) {
-        for (region, side) in REGIONS {
-            let dir = src.join(region);
-            let Ok(items) = fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut items: Vec<_> = items.flatten().collect();
-            items.sort_by_key(|e| e.file_name());
-            for item in items {
-                let name = item.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || name == "_Index" {
-                    continue;
-                }
-                let path = item.path();
-                let file = if path.is_dir() {
-                    match ["init.luau", "init.lua"]
-                        .iter()
-                        .map(|n| path.join(n))
-                        .find(|p| p.is_file())
-                    {
-                        Some(init) => init,
-                        None => continue,
-                    }
-                } else if is_module(&name) {
-                    path
-                } else {
-                    continue;
-                };
-                let relative = crate::relative_source_path(root, &file)?;
-                let under = crate::relative_source_path(&src, &file)?;
-                found.push(Entry {
-                    path: relative,
-                    side,
-                    key: module_key(&under),
-                });
-            }
-        }
-    }
-    Ok(found)
-}
-
-fn api_names(summary: &ModuleSummary) -> String {
-    let mut names: Vec<String> = summary
-        .functions
-        .iter()
-        .map(|f| {
-            f.name
-                .rsplit([':', '.'])
-                .next()
-                .unwrap_or(&f.name)
-                .to_string()
-        })
-        .collect();
-    names.extend(summary.types.iter().map(|t| format!("type {t}")));
-    names.dedup();
-    if names.len() > 12 {
-        names.truncate(12);
-        names.push("…".into());
-    }
-    names.join(", ")
-}
-
-/// PACKAGES.md: one line per shared module and public type module.
-pub(crate) fn packages_document(root: &Path) -> Result<String> {
-    let entries = entries(root)?;
-    let vendored = vendored(root)?;
-    let owned: Vec<String> = entries
-        .iter()
-        .filter(|e| vendored_key(&vendored, &e.key).is_none())
-        .map(|e| e.path.clone())
-        .collect();
-    let summaries: BTreeMap<String, ModuleSummary> = luau_symbols::modules(root, &owned)?
-        .into_iter()
-        .map(|s| (s.path.clone(), s))
-        .collect();
-    let mut out = String::from(
-        "# Packages\n\nShared modules and public types. Generated by `harness docs packages` from module headers, public signatures and the harness's vendored list; do not edit. Check here and search with `find_function` (`scope`, `detail`) before writing a helper.\n\n| Module | Side | Path | Purpose | API |\n|---|---|---|---|---|\n",
-    );
-    for entry in &entries {
-        let name = entry.key.rsplit('/').next().unwrap_or(&entry.key);
-        let (purpose, api) = match vendored_key(&vendored, &entry.key) {
-            Some(key) => (vendored[key].clone(), "vendored".to_string()),
-            None => match summaries.get(&entry.path) {
-                Some(summary) => (
-                    summary
-                        .header
-                        .clone()
-                        .unwrap_or_else(|| "(no header)".into()),
-                    api_names(summary),
-                ),
-                None => ("(unread)".into(), String::new()),
-            },
-        };
-        out.push_str(&format!(
-            "| {name} | {} | `{}` | {} | {} |\n",
-            entry.side,
-            entry.path,
-            cell(&purpose),
-            cell(&api)
-        ));
-    }
-    Ok(out)
-}
-
-pub(crate) fn write_packages(root: &Path) -> Result<bool> {
-    let document = packages_document(root)?;
-    let path = root.join(PACKAGES);
-    if fs::read_to_string(&path).ok().as_deref() == Some(document.as_str()) {
-        return Ok(false);
-    }
-    fs::write(&path, document).with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(true)
-}
-
-fn packages_drift(root: &Path) -> Result<bool> {
-    Ok(fs::read_to_string(root.join(PACKAGES)).ok() != Some(packages_document(root)?))
-}
-
-/// Harness-owned modules linked into the project: Luau files under `shared/src` whose target is
-/// in the project's harness `packages/` and outside the vendored list.
-fn owned_modules(root: &Path) -> Result<Vec<String>> {
-    let packages = root.join("rblx-harness/packages");
-    let Ok(packages) = packages.canonicalize() else {
-        return Ok(Vec::new());
-    };
-    let vendored = vendored(root)?;
-    let mut owned = Vec::new();
-    let src = root.join("shared/src");
-    for entry in walkdir::WalkDir::new(&src)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_map(Result::ok)
-    {
-        let name = entry.file_name().to_string_lossy();
-        if !entry.file_type().is_symlink() || !is_module(&name) {
-            continue;
-        }
-        let Ok(target) = entry.path().canonicalize() else {
-            continue;
-        };
-        let Ok(under) = target.strip_prefix(&packages) else {
-            continue;
-        };
-        let key = module_key(&under.to_string_lossy().replace('\\', "/"));
-        if key.split('/').any(|part| part == "_Index") || vendored_key(&vendored, &key).is_some() {
-            continue;
-        }
-        owned.push(crate::relative_source_path(root, entry.path())?);
-    }
-    Ok(owned)
-}
-
-/// `harness check project` findings: stale indexes, and harness-owned modules without a header
-/// or with untyped public functions.
-pub fn check(root: &Path) -> Vec<String> {
-    let mut errors = Vec::new();
+/// `harness check project` findings from the project's files: a stale TOOLS.md entry only.
+pub fn check_tools(root: &Path) -> Vec<String> {
     match tools_drift(root) {
-        Ok(true) => errors.push(
+        Ok(true) => vec![
             "index drift: TOOLS.md harness entries are stale; run `harness docs tools`".into(),
-        ),
-        Ok(false) => {}
-        Err(e) => errors.push(format!("index: TOOLS.md: {e:#}")),
+        ],
+        Ok(false) => vec![],
+        Err(e) => vec![format!("index: TOOLS.md: {e:#}")],
     }
-    match packages_drift(root) {
-        Ok(true) => {
-            errors.push("index drift: PACKAGES.md is stale; run `harness docs packages`".into())
-        }
-        Ok(false) => {}
-        Err(e) => errors.push(format!("index: PACKAGES.md: {e:#}")),
+}
+
+/// Harness-owned ModuleScripts of a Studio `SourceSet`: those under a top-level package that the
+/// harness's `packages/` supplies, outside `_Index` and the vendored list.
+pub fn owned_studio_modules(set: &SourceSet, vendored: &BTreeMap<String, String>) -> Vec<String> {
+    let packages = crate::gates::harness_root().join("packages");
+    set.entries
+        .iter()
+        .filter(|e| e.class_name == "ModuleScript")
+        .map(|e| e.instance_path.clone())
+        .filter(|path| {
+            let parts: Vec<&str> = path.split('/').collect();
+            parts.len() >= 3
+                && !parts.contains(&"_Index")
+                && vendored_key(vendored, path).is_none()
+                && ["", ".luau", ".lua"]
+                    .iter()
+                    .any(|ext| packages.join(parts[..3].join("/") + ext).exists())
+        })
+        .collect()
+}
+
+/// WRIT66 and WRIT67 findings for the `selected` instance paths of `set`, as `check project`
+/// lines. `show` maps an instance path to the path a line names.
+pub fn module_errors(
+    set: &SourceSet,
+    selected: Vec<String>,
+    show: &dyn Fn(&str) -> String,
+) -> Vec<String> {
+    if selected.is_empty() {
+        return Vec::new();
     }
-    let summaries = owned_modules(root).and_then(|paths| luau_symbols::modules(root, &paths));
-    match summaries {
-        Ok(summaries) => {
-            for summary in summaries {
-                if summary.header.is_none() {
-                    errors.push(format!(
-                        "module header is absent: {} (start with a one-sentence `--` comment)",
-                        summary.path
-                    ));
-                }
-                for function in summary.functions.iter().filter(|f| !f.typed) {
-                    errors.push(format!(
-                        "public function is untyped: {}:{} {} (annotate every parameter and the return)",
-                        summary.path, function.first, function.name
-                    ));
-                }
-            }
+    let check = SourceCheck {
+        families: vec!["modules".into()],
+        selected: Some(selected),
+        now: None,
+    };
+    let families = match check_source_set(set, &check) {
+        Ok(families) => families,
+        Err(e) => return vec![format!("modules: {e:#}")],
+    };
+    let mut errors = Vec::new();
+    for family in families {
+        if family.findings.is_empty() && family.status != 0 {
+            let detail = format!("{}{}", family.stdout, family.stderr);
+            errors.push(format!("modules: {}", detail.trim()));
         }
-        Err(e) => errors.push(format!("modules: {e:#}")),
+        for f in family.findings {
+            let path = show(&f.instance_path);
+            errors.push(match f.id.as_str() {
+                "WRIT66" => format!("module header is absent: {path} ({})", f.remedy),
+                "WRIT67" => {
+                    let name = f.subject.rsplit(": ").next().unwrap_or(&f.subject);
+                    format!(
+                        "public function is untyped: {path}:{} {name} ({})",
+                        f.line, f.remedy
+                    )
+                }
+                _ => format!("{}: {path}:{} {} ({})", f.id, f.line, f.subject, f.remedy),
+            });
+        }
     }
     errors
 }
@@ -474,15 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn module_keys_drop_extensions_and_init() {
-        assert_eq!(
-            module_key("ReplicatedStorage/Packages/Blood/init.luau"),
-            "ReplicatedStorage/Packages/Blood"
-        );
-        assert_eq!(
-            module_key("ReplicatedStorage/Packages/Signal.luau"),
-            "ReplicatedStorage/Packages/Signal"
-        );
+    fn vendored_keys_cover_their_folders() {
         let keys = BTreeMap::from([("ReplicatedStorage/Packages/Cmdr".to_string(), String::new())]);
         assert!(vendored_key(&keys, "ReplicatedStorage/Packages/Cmdr/Shared/Util").is_some());
         assert!(vendored_key(&keys, "ReplicatedStorage/Packages/CmdrExtra").is_none());

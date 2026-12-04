@@ -1,6 +1,9 @@
+use rblx_harness::checks::{check_source_set, fix_texts, SourceCheck};
+use rblx_harness::source::{SourceEntry, SourceSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, OnceLock};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -104,88 +107,126 @@ fn repository_surface_is_eight_skills_and_five_agents_for_codex_and_claude_code(
 #[test]
 fn data_tools_require_no_human_schema_review() {
     if !lute().is_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_harness"))
-            .arg("--root")
-            .arg(temp.path())
-            .args(["data-write", "Score", "--default", "1", "--dev", "1"])
-            .output()
-            .unwrap();
-        assert_eq!(result.status.code(), Some(3), "{}", text(&result));
-        assert!(
-            text(&result).contains("bundled lute absent"),
-            "{}",
-            text(&result)
-        );
-        assert!(!temp
-            .path()
-            .join("shared/src/ServerScriptService/Services/PlayerData/Default.luau")
-            .exists());
         println!("UNRUN|data shape cases require tools/bin/lute");
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let before = temp.path().join("before.luau");
-    let after = temp.path().join("after.luau");
-    fs::write(&before, "return { score = 1, old = true }\n").unwrap();
-    let check = |source: &str, path: &Path| {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, source).unwrap();
-        Command::new(lute())
-            .arg("run")
-            .arg(root().join("tools/data_shape_diff/data_shape_diff.luau"))
-            .arg(&before)
-            .arg(path)
-            .output()
-            .unwrap()
+    let check = |proposed: &str, proposed_path: &str| {
+        rblx_harness::studio_write::run_lute_loopback(
+            &lute(),
+            &root().join("tools/data_shape_diff/data_shape_diff.luau"),
+            &serde_json::json!({
+                "baseline": "return { score = 1, old = true }\n",
+                "proposed": proposed,
+                "proposed_path": proposed_path,
+                "migrations": [],
+            }),
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap()
     };
-    let result = check("return { score = 2, old = true, extra = 3 }\n", &after);
-    assert!(result.status.success(), "{}", text(&result));
-    assert!(text(&result).starts_with("ALLOW"));
-    let result = check("return { score = 'two' }\n", &after);
-    assert!(result.status.success(), "{}", text(&result));
-    assert!(text(&result).contains("retyped"), "{}", text(&result));
-    assert!(text(&result).contains("dropped"), "{}", text(&result));
-    let result = check("return { score = math.random() }\n", &after);
-    assert!(!result.status.success(), "{}", text(&result));
-    assert!(text(&result).contains("GATE1"), "{}", text(&result));
+    let shared = "ServerScriptService/Services/PlayerData/Default";
+    let out = |run: &rblx_harness::studio_write::LuteRun| format!("{}{}", run.stdout, run.stderr);
+    let result = check("return { score = 2, old = true, extra = 3 }\n", shared);
+    assert!(result.success, "{}", out(&result));
+    assert!(result.stdout.starts_with("ALLOW"), "{}", out(&result));
+    let result = check("return { score = 'two' }\n", shared);
+    assert!(result.success, "{}", out(&result));
+    assert!(out(&result).contains("retyped"), "{}", out(&result));
+    assert!(out(&result).contains("dropped"), "{}", out(&result));
+    let result = check("return { score = math.random() }\n", shared);
+    assert!(!result.success, "{}", out(&result));
+    assert!(out(&result).contains("GATE1"), "{}", out(&result));
     let result = check(
         "return { score = 1 }\n",
-        &temp.path().join("places/A/Default.luau"),
+        "ServerScriptService/PlaceServices/PlayerData/Default",
     );
-    assert!(!result.status.success(), "{}", text(&result));
-    assert!(text(&result).contains("DATA5"), "{}", text(&result));
+    assert!(!result.success, "{}", out(&result));
+    assert!(out(&result).contains("DATA5"), "{}", out(&result));
 }
 
-fn scan(root: &Path, home: &Path, source: &str, file: &str, family: &str) -> Output {
-    let path = root.join(file);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, source).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_harness"))
-        .env("HOME", home)
-        .arg("--root")
-        .arg(root)
-        .args(["check", "source", "--only", family])
-        .arg(&path)
-        .output()
-        .unwrap()
+/// One HOME for this binary: the in-process checks read the API globals cache through it.
+fn home() -> &'static Path {
+    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join(".cache/harness");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            cache.join("api_globals.luau"),
+            r#"return { services = { "Players", "Workspace" } }"#,
+        )
+        .unwrap();
+        std::env::set_var("HOME", dir.path());
+        dir
+    })
+    .path()
+}
+
+/// Checks `source` as the Studio script at `path`, a ModuleScript unless the last segment ends
+/// in `.server` (Script) or `.client` (LocalScript). Returns the family status and report.
+fn scan(source: &str, path: &str, family: &str) -> (i32, String) {
+    home();
+    let (path, class, run) = if let Some(p) = path.strip_suffix(".server") {
+        (p, "Script", Some("Legacy"))
+    } else if let Some(p) = path.strip_suffix(".client") {
+        (p, "LocalScript", Some("Legacy"))
+    } else {
+        (path, "ModuleScript", None)
+    };
+    let set = SourceSet {
+        place_id: 4242,
+        entries: vec![SourceEntry {
+            instance_path: path.into(),
+            class_name: class.into(),
+            run_context: run.map(Into::into),
+            digest: rblx_harness::source_digest::digest(source.as_bytes()),
+            text: Arc::from(source),
+        }],
+    };
+    let mut result = check_source_set(
+        &set,
+        &SourceCheck {
+            families: vec![family.into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let family = result.remove(0);
+    (family.status, format!("{}{}", family.stdout, family.stderr))
+}
+
+#[test]
+fn lean_logging_rules_distinguish_flags_and_clean_code() {
+    if !lute().is_file() {
+        println!("UNRUN|logging rule cases require tools/bin/lute");
+        return;
+    }
+    let flagged = include_str!("fixtures/logging-flags.luau");
+    let clean = include_str!("fixtures/logging-clean.luau");
+    for (family, cases) in [
+        (
+            "correctness",
+            &[("WRIT64", 1), ("WRIT65", 2), ("BC8", 1)][..],
+        ),
+        ("performance", &[("OPT27", 4)][..]),
+    ] {
+        let blocked = scan(flagged, "Flags", family).1;
+        let clear = scan(clean, "Clean", family).1;
+        for (id, count) in cases {
+            assert_eq!(
+                blocked.matches(&format!("|{id}|")).count(),
+                *count,
+                "{blocked}"
+            );
+            assert!(!clear.contains(id), "{clear}");
+        }
+        assert!(!clear.contains("GATE4"), "{clear}");
+    }
 }
 
 #[test]
 fn luau_contracts_const_profile_parallel_pairing_codecs_and_remote_ownership() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("home");
-    fs::create_dir_all(home.join(".cache/harness")).unwrap();
-    fs::write(home.join(".cache/harness/api_globals.luau"), "return {}\n").unwrap();
     if !lute().is_file() {
-        let output = scan(
-            temp.path(),
-            &home,
-            "return {}",
-            "Example.luau",
-            "correctness",
-        );
-        assert_eq!(output.status.code(), Some(3), "{}", text(&output));
         println!("UNRUN|Luau rule cases require tools/bin/lute");
         return;
     }
@@ -220,41 +261,26 @@ fn luau_contracts_const_profile_parallel_pairing_codecs_and_remote_ownership() {
         ("buffer.writeu8(b, 0, 256)", 0, "DATA38"),
         ("buffer.writebits(b, 0, 4, 16)", 0, "DATA38"),
     ] {
-        let result = scan(temp.path(), &home, source, "Example.luau", "correctness");
-        assert_eq!(
-            result.status.code(),
-            Some(status),
-            "{source}: {}",
-            text(&result)
-        );
-        assert!(
-            rule.is_empty() || text(&result).contains(rule),
-            "{source}: {}",
-            text(&result)
-        );
+        let (code, report) = scan(source, "Example", "correctness");
+        assert_eq!(code, status, "{source}: {report}");
+        assert!(rule.is_empty() || report.contains(rule), "{source}: {report}");
     }
     for source in [
         "buffer.writeu8(b, 0, 255)",
         "buffer.writebits(b, 0, 4, 15)",
         "local function f(buffer) buffer.writeu8(b, 0, 999) end",
     ] {
-        let result = scan(temp.path(), &home, source, "Example.luau", "correctness");
-        assert_eq!(result.status.code(), Some(0), "{}", text(&result));
-        assert!(!text(&result).contains("DATA38"), "{}", text(&result));
+        let (code, report) = scan(source, "Example", "correctness");
+        assert_eq!(code, 0, "{report}");
+        assert!(!report.contains("DATA38"), "{report}");
     }
     let remote = "const Remote = Instance.new('UnreliableRemoteEvent')";
-    let outside = scan(temp.path(), &home, remote, "Feature.luau", "replication");
-    assert_eq!(outside.status.code(), Some(2), "{}", text(&outside));
-    assert!(text(&outside).contains("WRIT8"), "{}", text(&outside));
-    let owner = scan(
-        temp.path(),
-        &home,
-        remote,
-        "Packages/Event.luau",
-        "replication",
-    );
-    assert_eq!(owner.status.code(), Some(0), "{}", text(&owner));
-    assert!(!text(&owner).contains("WRIT8"), "{}", text(&owner));
+    let (code, report) = scan(remote, "Feature", "replication");
+    assert_eq!(code, 2, "{report}");
+    assert!(report.contains("WRIT8"), "{report}");
+    let (code, report) = scan(remote, "Packages/Event", "replication");
+    assert_eq!(code, 0, "{report}");
+    assert!(!report.contains("WRIT8"), "{report}");
 }
 
 #[test]
@@ -280,18 +306,6 @@ fn collisions_package_registry_ownership_and_lifecycle() {
 }
 
 
-fn style_home(root: &Path) -> PathBuf {
-    let home = root.join("home");
-    let cache = home.join(".cache/harness");
-    fs::create_dir_all(&cache).unwrap();
-    fs::write(
-        cache.join("api_globals.luau"),
-        r#"return { services = { "Players", "Workspace" } }"#,
-    )
-    .unwrap();
-    home
-}
-
 #[test]
 fn style_fixtures_isolate_rule_ids_and_advisory_severity() {
     if !lute().is_file() {
@@ -313,8 +327,6 @@ fn style_fixtures_isolate_rule_ids_and_advisory_severity() {
     }
 
     let fixtures: Fixtures = toml::from_str(include_str!("fixtures/style_cases.toml")).unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let home = style_home(temp.path());
     let advisory = [
         "WRIT52", "WRIT53", "WRIT54", "WRIT55", "WRIT56", "WRIT57", "WRIT59", "WRIT60", "WRIT61",
         "WRIT62", "WRIT63",
@@ -324,13 +336,12 @@ fn style_fixtures_isolate_rule_ids_and_advisory_severity() {
             let failing = label == "fail";
             let is_advisory = advisory.contains(&fixture.id.as_str());
             let expected_status = if failing && !is_advisory { 2 } else { 0 };
-            let default_path = format!("{}_{label}.luau", fixture.name);
-            let path = fixture.path.as_deref().unwrap_or(&default_path);
-            let output = scan(temp.path(), &home, source, path, "style");
-            let rendered = text(&output);
+            let default_path = format!("{}_{label}", fixture.name);
+            let path = fixture.path.as_deref().map(studio_path).unwrap_or(default_path);
+            let (status, rendered) = scan(source, &path, "style");
             assert_eq!(
-                output.status.code(),
-                Some(expected_status),
+                status,
+                expected_status,
                 "{} {label}: {rendered}",
                 fixture.name
             );
@@ -350,11 +361,18 @@ fn style_fixtures_isolate_rule_ids_and_advisory_severity() {
             };
             assert_eq!(codes, expected, "{} {label}: {rendered}", fixture.name);
             if failing && is_advisory {
-                assert!(output.stderr.is_empty(), "{rendered}");
                 assert!(rendered.starts_with("style_assess: NOTED"), "{rendered}");
             }
         }
     }
+}
+
+/// A style fixture's file path as an instance path: the extension and `init` drop, keeping the
+/// `.server` and `.client` suffixes `scan` reads.
+fn studio_path(file: &str) -> String {
+    let stem = file.strip_suffix(".luau").unwrap_or(file);
+    let stem = stem.strip_suffix("/init").unwrap_or(stem);
+    stem.to_string()
 }
 
 #[test]
@@ -363,8 +381,7 @@ fn style_autofixes_preserve_const_and_source_trivia() {
         println!("UNRUN|style autofixes require tools/bin/lute");
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let home = style_home(temp.path());
+    home();
     #[derive(serde::Deserialize)]
     struct Fixture {
         before: String,
@@ -372,33 +389,18 @@ fn style_autofixes_preserve_const_and_source_trivia() {
     }
 
     let fixture: Fixture = toml::from_str(include_str!("fixtures/style_fix.toml")).unwrap();
-    let input = temp.path().join("Example.luau");
-    let fix = || {
-        Command::new(env!("CARGO_BIN_EXE_harness"))
-            .env("HOME", &home)
-            .args(["check", "style", "--fix"])
-            .arg(&input)
-            .output()
-            .unwrap()
-    };
-
     for newline in ["\n", "\r\n"] {
         let before = fixture.before.replace('\n', newline);
         let after = fixture.after.replace('\n', newline);
-        fs::write(&input, before).unwrap();
-
-        let first = fix();
-        assert_eq!(first.status.code(), Some(0), "{}", text(&first));
+        let first = fix_texts(&[before]).unwrap().remove(0).unwrap();
         for id in [
             "BC5", "WRIT12", "WRIT14", "WRIT15", "WRIT22", "WRIT36", "WRIT37", "WRIT40", "WRIT43",
         ] {
-            assert!(text(&first).contains(id), "{}", text(&first));
+            assert!(first.1.iter().any(|x| x == id), "{id}: {:?}", first.1);
         }
-        assert_eq!(fs::read_to_string(&input).unwrap(), after);
-
-        let second = fix();
-        assert_eq!(second.status.code(), Some(0), "{}", text(&second));
-        assert!(text(&second).is_empty(), "{}", text(&second));
-        assert_eq!(fs::read_to_string(&input).unwrap(), after);
+        assert_eq!(first.0, after);
+        let second = fix_texts(&[after.clone()]).unwrap().remove(0).unwrap();
+        assert!(second.1.is_empty(), "{:?}", second.1);
+        assert_eq!(second.0, after);
     }
 }

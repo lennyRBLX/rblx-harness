@@ -16,19 +16,20 @@ from mcp import StdioServerParameters
 
 
 HERE = Path(__file__).resolve().parent
-PROJECT = HERE / "project"
-SOURCE = "shared/src/ServerScriptService/Services/Inventory.luau"
-MOVEMENT = "places/Lobby/src/StarterPlayer/StarterPlayerScripts/Controllers/Movement.luau"
+FAKE_STUDIO = HERE.parent / "fixtures/studio_link/fake_studio.py"
+MANIFEST = {"schema": 1, "places": ["Lobby"], "assets": [],
+            "services": "shared: Inventory", "controllers": "Lobby: Movement"}
+SERIALIZE = 'return game:GetService("HttpService"):JSONEncode({})\n'
 TOOLS = {
-    "api_access", "project_inspect", "source_read", "test_decode",
-    "find_function", "find_type", "write_boilerplate", "type_check",
+    "api_access", "project_inspect", "test_decode", "write_boilerplate",
+    "lsp_diagnostics", "lsp_symbols", "lsp_navigate", "lsp_inspect", "lsp_edit",
     "performance_audit", "debug_console", "test_compare", "profile_frames",
     "profile_memory", "script_hotspots", "profile_flamegraph", "microprofiler_scopes",
     "studio_stats", "microprofiler_snapshot",
 }
 
 
-async def exercise(client, rpc_error, cache, root):
+async def exercise(client, rpc_error, cache, root, state):
     listed = await client.list_tools()
     names = [tool.name for tool in listed.tools]
     assert len(names) == len(TOOLS) and set(names) == TOOLS, names
@@ -45,15 +46,6 @@ async def exercise(client, rpc_error, cache, root):
         if "structuredContent" in result:
             assert json.loads(result["content"][0]["text"]) == result["structuredContent"], result
         return result
-
-    read = await call("source_read", {"path": SOURCE, "first": 2, "last": 2})
-    pack = read["structuredContent"]
-    assert pack["preview_complete"] and len(pack["items"]) == 1, pack
-    item = pack["items"][0]
-    assert item["text"].splitlines() == ["Inventory.Capacity = 12"], item
-    assert item["sha256"] == hashlib.sha256(item["text"].encode()).hexdigest(), item
-    assert item["file_sha256"] == hashlib.sha256((root / SOURCE).read_bytes()).hexdigest(), item
-    print("PASS source_read: exact line, source and excerpt digests")
 
     query = {"class_name": "SmokeChild", "member": "Locked Value/Mode"}
     unavailable = await call("api_access", query, expected_error=True)
@@ -93,7 +85,7 @@ async def exercise(client, rpc_error, cache, root):
         assert bad_args.get("isError") and bad_args["content"], bad_args
     print("PASS schema: invalid side rejected")
 
-    rejected = await call("source_read", {"path": "../fixtures/API-Dump.json"}, expected_error=True)
+    rejected = await call("debug_console", {"path": "../fixtures/API-Dump.json"}, expected_error=True)
     message = rejected["content"][0]["text"]
     assert message.strip() and "SmokeBase" not in message, message
     print("PASS project boundary: outside read rejected")
@@ -118,62 +110,20 @@ async def exercise(client, rpc_error, cache, root):
     assert project_files() == before, "inspection changed project files"
     print("PASS project_inspect: correct scopes, unchanged fixture and healthy session after errors")
 
-    async def matches(tool, query):
-        return (await call(tool, query))["structuredContent"]["matches"]
+    def studio_source(path):
+        scripts = json.loads(state.read_text())["scripts"]
+        return next((s["source"] for s in scripts if s["path"] == path), None)
 
-    named = await matches("find_function", {"name": "Movement:TravelSeconds"})
-    assert len(named) == 1 and named[0]["path"] == MOVEMENT, named
-    assert (named[0]["first"], named[0]["last"]) == (10, 15), named
-    inner = await matches("find_function", {"path": MOVEMENT, "line": 12})
-    assert inner[0]["name"] == "clampSpeed" and inner[0]["last"] == 13, inner
-    described = await matches("find_function", {"description": "predict arrival between checkpoints"})
-    assert described[0]["name"] == named[0]["name"], described
-    await call("find_function", {"line": 12}, expected_error=True)
-    print("PASS find_function: qualified method name, innermost function and description")
-
-    declared = await matches("find_type", {"path": MOVEMENT})
-    assert {d["name"] for d in declared} == {"Waypoint", "Speed"}, declared
-    (waypoint,) = await matches("find_type", {"name": "Waypoint"})
-    assert (waypoint["path"], waypoint["first"], waypoint["last"]) == (MOVEMENT, 4, 6), waypoint
-    assert not await matches("find_type", {"name": "Waypoint", "path": SOURCE})
-    index = "TypeIndex.luau"
-    (root / index).write_text(" ".join(f"type Item{i} = number;" for i in range(24)) +
-                             " export type function Wrap(t) return t end\n")
-    query = {"path": index}
-    page = (await call("find_type", query))["structuredContent"]
-    remaining = (await call("find_type", {**query, "cursor": page["next_cursor"]}))["structuredContent"]
-    rows = page["matches"] + remaining["matches"]
-    assert len(page["matches"]) == 20 and len(remaining["matches"]) == 5, rows
-    assert [r["name"] for r in rows] == [f"Item{i}" for i in range(24)] + ["Wrap"], rows
-    assert rows[-1]["exported"] and rows[-1]["kind"] == "type_function", rows[-1]
-    print("PASS find_type: local and exported aliases, type functions and complete pagination")
-
-    query = {"kind": "service", "name": "Shop"}
+    query = {"kind": "service", "name": "Shop", "studio_id": "fake"}
     created = (await call("write_boilerplate", query))["structuredContent"]
-    assert created["created"] and created["path"] == "shared/src/ServerScriptService/Services/Shop.luau", created
-    target = root / created["path"]
-    assert "function m:Start()" in target.read_text(), target
+    assert created["created"] and created["path"] == "ServerScriptService/Services/Shop", created
+    assert "function m:Start()" in studio_source(created["path"]), state.read_text()
     repeated = (await call("write_boilerplate", query))["structuredContent"]
     assert repeated == {**created, "created": False}, repeated
-    target.write_text("return { edited = true }\n")
-    await call("write_boilerplate", query, expected_error=True)
-    assert target.read_text() == "return { edited = true }\n"
-    await call("write_boilerplate", {"kind": "service", "name": "../Outside"}, expected_error=True)
-    print("PASS write_boilerplate: creates the mapped service, supports retries and preserves edits")
+    await call("write_boilerplate", {**query, "name": "../Outside"}, expected_error=True)
+    assert project_files() == before, "write_boilerplate wrote a project file"
+    print("PASS write_boilerplate: creates the service in Studio, supports retries and writes no file")
 
-    options = {"paths": [MOVEMENT], "project": "Lobby.project.json"}
-    clean = (await call("type_check", options))["structuredContent"]
-    assert clean["status"] == "clean" and not clean["diagnostics"], clean
-    with (root / MOVEMENT).open("r+") as script:
-        text = script.read().replace("return math.max(value, 1)", 'return "slow"')
-        script.seek(0)
-        script.write(text)
-        script.truncate()
-    broken = (await call("type_check", options, expected_error=True))["structuredContent"]
-    assert broken["status"] == "diagnostics", broken
-    assert any(d["path"] == MOVEMENT and d["line"] == 12 and "number" in d["message"]
-               for d in broken["diagnostics"]), broken
-    print("PASS type_check: strict Roblox types and an accurately located type error")
     await exercise_profiling(call, root)
 
 
@@ -267,7 +217,7 @@ async def exercise_profiling(call, root):
     )
     page = await report("debug_console", {"path": "console.log", "limit": 1})
     event = page["events"][0]
-    assert event["severity"] == "error" and event["frames"][0]["line"] == 12, page
+    assert event["severity"] == "error" and event["frames"][0] == "ServerScriptService/Shop:12 buy", page
     tail = await report("debug_console", {"path": "console.log", "start_line": page["next_line"]})
     assert tail["events"][0]["severity"] == "warning", tail
     print("PASS debug_console: error, attached stack frame and next warning")
@@ -285,9 +235,8 @@ async def exercise_profiling(call, root):
     assert group["delta_us"] == -20 and group["delta_percent"] == -40, timing
     print("PASS test_compare: paired workload timing and percentage delta")
 
-    (root / "serialize.luau").write_text('return game:GetService("HttpService"):JSONEncode({})\n')
-    audit = await report("performance_audit", {"paths": ["serialize.luau"]})
-    assert any(f["id"] == "OPT21" for f in audit["findings"]), audit
+    audit = await report("performance_audit", {"studio_id": "fake", "paths": ["ServerScriptService/Serialize"]})
+    assert any(f["id"] == "OPT21" and f["path"] == "ServerScriptService/Serialize" for f in audit["findings"]), audit
     await call("script_hotspots", {"path": "../fixtures/API-Dump.json"}, expected_error=True)
     await call("studio_stats", {"studio_id": "", "side": "CLIENT"}, expected_error=True)
     await call("microprofiler_snapshot", {"studio_id": "", "datamodel": "Edit"}, expected_error=True)
@@ -297,7 +246,16 @@ async def exercise_profiling(call, root):
 async def main(binary, profiles):
     with tempfile.TemporaryDirectory(prefix="harness-mcp-") as tmp:
         root = Path(tmp) / "project"
-        shutil.copytree(PROJECT, root)
+        root.mkdir()
+        (root / "manifest.json").write_text(json.dumps(MANIFEST))
+        shutil.copyfile(HERE / "fixtures/results.log", root / "results.log")
+        state = Path(tmp) / "studio.json"
+        state.write_text(json.dumps({"place_id": 4242, "scripts": [
+            {"path": "ServerScriptService/Serialize", "class": "ModuleScript", "source": SERIALIZE},
+        ]}))
+        launcher = Path(tmp) / "studio-mcp"
+        launcher.write_text(f"#!/bin/sh\nexec /usr/bin/python3 '{FAKE_STUDIO}' '{state}'\n")
+        launcher.chmod(0o755)
         for name in ["microprofiler-viewer-data.json", "script-profiler-v2.json"]:
             shutil.copyfile(profiles / name, root / name)
         (Path(tmp) / "fixtures").mkdir()
@@ -308,7 +266,8 @@ async def main(binary, profiles):
             command=str(Path(binary).resolve(strict=True)),
             args=["--root", str(root), "mcp"],
             cwd=HERE,
-            env={"HOME": tmp, "USERPROFILE": tmp},
+            env={"HOME": tmp, "USERPROFILE": tmp, "ROBLOX_STUDIO_MCP": str(launcher),
+                 "RBLX_HARNESS_TESTING": "1"},
         )
         sdk = version("mcp")
         if sdk.startswith("1."):
@@ -320,7 +279,7 @@ async def main(binary, profiles):
                     info = await client.initialize()
                     assert info.protocolVersion == "2025-11-25" and info.capabilities.tools is not None, info
                     print(f"PASS SDK {sdk} initialized {info.protocolVersion}")
-                    await exercise(client, McpError, cache, root)
+                    await exercise(client, McpError, cache, root, state)
         else:
             from mcp import Client, MCPError
 
@@ -328,7 +287,7 @@ async def main(binary, profiles):
                 assert client.protocol_version == "2026-07-28", client.protocol_version
                 assert client.server_capabilities.tools is not None, client.server_capabilities
                 print(f"PASS SDK {sdk} discovered {client.protocol_version}")
-                await exercise(client, MCPError, cache, root)
+                await exercise(client, MCPError, cache, root, state)
 
 
 if __name__ == "__main__":

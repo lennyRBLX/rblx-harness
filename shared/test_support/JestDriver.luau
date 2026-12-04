@@ -73,6 +73,27 @@ local function checkRequest(roots: { Instance }, options: Options)
 	assert(type(options.runId) == "string", "runId is required")
 end
 
+local function failureLine(message: string): string
+	local plain = string.gsub(message, "\027%[[%d;]*m", "")
+	return Codec.reason(string.match(plain, "^%s*(.*)") or plain)
+end
+
+local function failureReason(summary): string
+	local suiteFailure
+	for _, suite in summary.testResults do
+		for _, test in suite.testResults do
+			if test.status == "failed" then
+				local detail = test.failureMessages and test.failureMessages[1]
+				return Codec.reason(test.fullName .. ": " .. (if detail then failureLine(detail) else "assertion failed"))
+			end
+		end
+		if not suiteFailure and suite.testExecError then
+			suiteFailure = failureLine(suite.testExecError.message)
+		end
+	end
+	return suiteFailure or "Jest run failed"
+end
+
 -- publics
 
 -- Start a run in a spawned thread and return its run ID.
@@ -83,7 +104,7 @@ function m.Start(roots: { Instance }, options: Options): string
 	return options.runId
 end
 
--- Run matching specs, record their source digests and print the HTB1 result.
+-- Run matching specs, record their source digests and print the buffer result.
 function m.RunAsync(roots: { Instance }, options: Options): Result
 	checkRequest(roots, options)
 
@@ -103,6 +124,8 @@ function m.RunAsync(roots: { Instance }, options: Options): Result
 			ci = true,
 			runInBand = true,
 			passWithNoTests = true,
+			reporters = {},
+			silent = true,
 			testPathPattern = options.testPathPattern,
 			testNamePattern = options.testNamePattern,
 		}, roots):awaitStatus()
@@ -119,7 +142,7 @@ function m.RunAsync(roots: { Instance }, options: Options): Result
 			result.status = "cancelled"
 			result.reason = "Jest run interrupted"
 		elseif not summary.success or summary.numFailedTestSuites > 0 or result.failed > 0 then
-			result.reason = "Jest failed. See reporter output for details."
+			result.reason = failureReason(summary)
 		elseif result.passed == 0 then
 			result.status = "unrun"
 			result.reason = "No Jest tests ran"

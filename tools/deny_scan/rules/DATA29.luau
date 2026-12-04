@@ -10,18 +10,8 @@ local name = "DATA29"
 local function lint(ast, sourcepath, context)
 	local entry = context.options or {}
 	local paths = entry.paths or { "Services/PlayerData/" }
-	if #paths > 0 then
-		local p = lib.pathString(sourcepath)
-		local hit = false
-		for _, needle in paths do
-			if p:find(needle, 1, true) then
-				hit = true
-				break
-			end
-		end
-		if not hit then
-			return {}
-		end
+	if not lib.inPaths(sourcepath, paths) then
+		return {}
 	end
 	local sawIsStudio, sawMock = false, false
 	local v = visitor.create()

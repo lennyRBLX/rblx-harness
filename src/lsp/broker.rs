@@ -1,0 +1,828 @@
+//! `harness lsp serve`: the per-project broker. It runs one luau-lsp server per place, keeps
+//! each server's documents in step with Studio, and answers agent tools over a Unix socket.
+use super::docs::{Docs, SyncCounts};
+use super::features;
+use super::server::{Launch, LspChild};
+use super::{port as port_for, probe_info, BrokerFiles};
+use crate::source::{Scope, SourceCache};
+use crate::studio_link::{
+    decode_reply, is_transport_error, luau_request, BatchEntry, BatchResult, StudioRpc,
+};
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
+use fs2::FileExt;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+const SYNC_LUAU: &str = include_str!("sync.luau");
+/// Diff replies larger than this fall back to a full paged read.
+const DIFF_BUDGET: usize = 90 * 1024;
+/// More changed scripts than this are read as a whole place (cached texts are not refetched).
+const ROOTS_LIMIT: usize = 200;
+const CRASH_WINDOW: Duration = Duration::from_secs(60);
+const CRASH_LIMIT: usize = 5;
+const RETRY_BLOCKED: Duration = Duration::from_secs(10);
+
+pub struct Options {
+    pub project: PathBuf,
+    pub home: PathBuf,
+    pub idle: Duration,
+    /// StudioMCP command; None runs the installed one (or `ROBLOX_STUDIO_MCP`).
+    pub studio_cmd: Option<String>,
+}
+
+/// Writes harness edits to Studio in one commit. S5's shared batch writer replaces this.
+pub(super) fn write_batch(rpc: &mut StudioRpc, batch: &[BatchEntry]) -> Result<BatchResult> {
+    rpc.apply_batch(batch)
+}
+
+struct Place {
+    name: String,
+    place_id: u64,
+    port: u16,
+    /// A named error that keeps this place's server from running.
+    blocked: Option<String>,
+    /// Blocks that never clear (two places sharing a port).
+    permanent: bool,
+    blocked_at: Option<Instant>,
+    child: Option<LspChild>,
+    generation: u64,
+    binary_hash: String,
+    docs: Docs,
+    cache: SourceCache,
+    studio_id: Option<String>,
+    synced: bool,
+    ack: Option<u64>,
+    crashes: VecDeque<Instant>,
+}
+
+impl Place {
+    fn key(&self, broker: &str) -> String {
+        format!("{broker}-{}-{}", self.place_id, self.generation)
+    }
+
+    fn reset_docs(&mut self) {
+        self.docs = Docs::default();
+        self.cache = SourceCache::new();
+        self.synced = false;
+        self.ack = None;
+        self.studio_id = None;
+    }
+}
+
+struct Broker {
+    id: String,
+    /// Project root, for `packages/vendored.json` in rule runs.
+    project: PathBuf,
+    /// Place names in `places` order, readable while a place is busy.
+    names: Vec<String>,
+    launch: Launch,
+    places: Vec<Arc<Mutex<Place>>>,
+    studio: Mutex<Option<StudioRpc>>,
+    studio_cmd: Option<String>,
+    connections: AtomicUsize,
+    last_active: Mutex<Instant>,
+    stop: AtomicBool,
+    binary: Mutex<(u64, Option<SystemTime>, String)>,
+    /// Session baselines for `inspect diff --studio`, by key, then place name. `None` waits for
+    /// the place's first successful sync. Held in memory only and lost when the broker exits.
+    snapshots: Mutex<BTreeMap<String, BTreeMap<String, Option<Baseline>>>>,
+}
+
+/// Each script's digest and text when a baseline was taken.
+type Baseline = BTreeMap<String, (String, Arc<str>)>;
+
+const SNAPSHOT_KEYS: usize = 64;
+const DIFF_CHARS: usize = 4000;
+
+fn baseline(docs: &Docs) -> Baseline {
+    docs.open
+        .iter()
+        .map(|(path, doc)| (path.clone(), (doc.digest.clone(), Arc::clone(&doc.text))))
+        .collect()
+}
+
+/// The changed middle of two texts after their common leading and trailing lines, as one hunk
+/// with 1-based line numbers, clipped to `DIFF_CHARS`.
+fn hunk(before: &str, after: &str) -> Value {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let removed = &a[head..a.len() - tail];
+    let added = &b[head..b.len() - tail];
+    let mut text = String::new();
+    for line in removed {
+        text.push_str(&format!("-{line}\n"));
+    }
+    for line in added {
+        text.push_str(&format!("+{line}\n"));
+    }
+    let total = text.chars().count();
+    let clipped: String = text.chars().take(DIFF_CHARS).collect();
+    json!({"line": head + 1, "removed": removed.len(), "added": added.len(),
+           "diff": clipped, "omitted_chars": total.saturating_sub(DIFF_CHARS)})
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+fn binary_stamp(path: &Path) -> (u64, Option<SystemTime>) {
+    fs::metadata(path)
+        .map(|m| (m.len(), m.modified().ok()))
+        .unwrap_or((0, None))
+}
+
+fn port_held(port: u16) -> Option<String> {
+    if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        return None;
+    }
+    Some(match probe_info(port, Duration::from_millis(300)) {
+        Some(info) if info["name"] == "luau-lsp" => format!(
+            "port-held: 127.0.0.1:{port} is served by another luau-lsp for PlaceId {} (another broker or a leftover server); stop it, then retry",
+            info["placeId"]
+        ),
+        _ => format!("port-held: 127.0.0.1:{port} is held by another process; free it, then retry"),
+    })
+}
+
+impl Broker {
+    fn start_place(&self, place: &mut Place) {
+        place.child = None;
+        place.reset_docs();
+        if place.permanent {
+            return;
+        }
+        if let Some(error) = port_held(place.port) {
+            place.blocked = Some(error);
+            place.blocked_at = Some(Instant::now());
+            return;
+        }
+        place.generation += 1;
+        let hash = self.binary.lock().unwrap().2.clone();
+        match LspChild::start(&self.launch, place.place_id) {
+            Ok(child) if child.bind_failed() => {
+                place.blocked = Some(format!(
+                    "port-held: 127.0.0.1:{} could not be bound by the language server",
+                    place.port
+                ));
+                place.blocked_at = Some(Instant::now());
+            }
+            Ok(child) => {
+                place.child = Some(child);
+                place.blocked = None;
+                place.blocked_at = None;
+                place.binary_hash = hash;
+            }
+            Err(error) => {
+                place.blocked = Some(format!("lsp-start-failed: {error:#}"));
+                place.blocked_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Restarts crashed servers, servers that lost the plugin's tree, and servers whose binary
+    /// changed; retries places blocked by a held port.
+    fn tick(&self) {
+        let stamp = binary_stamp(&self.launch.binary);
+        let current_hash = {
+            let mut binary = self.binary.lock().unwrap();
+            if (binary.0, binary.1) != stamp {
+                if let Ok(hash) = sha256_file(&self.launch.binary) {
+                    *binary = (stamp.0, stamp.1, hash);
+                }
+            }
+            binary.2.clone()
+        };
+        for place in &self.places {
+            let Ok(mut place) = place.try_lock() else {
+                continue;
+            };
+            let stale_binary = place.binary_hash != current_hash;
+            let alive = place.child.as_mut().map(LspChild::alive);
+            let restart = match (alive, place.child.as_ref()) {
+                (Some(false), _) => {
+                    let now = Instant::now();
+                    place.crashes.push_back(now);
+                    while place
+                        .crashes
+                        .front()
+                        .is_some_and(|t| now.duration_since(*t) > CRASH_WINDOW)
+                    {
+                        place.crashes.pop_front();
+                    }
+                    if place.crashes.len() > CRASH_LIMIT {
+                        place.child = None;
+                        place.reset_docs();
+                        place.blocked = Some(format!(
+                            "lsp-crash-loop: the server for {} crashed {} times in 60 s",
+                            place.name,
+                            place.crashes.len()
+                        ));
+                        place.blocked_at = Some(now);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                (_, Some(child)) => child.tree_dropped() || stale_binary,
+                (_, None) => {
+                    !place.permanent
+                        && place
+                            .blocked_at
+                            .is_none_or(|t| t.elapsed() >= RETRY_BLOCKED)
+                }
+            };
+            if restart {
+                self.start_place(&mut place);
+            }
+        }
+    }
+
+    fn with_studio<T>(&self, work: impl FnOnce(&mut StudioRpc) -> Result<T>) -> Result<T> {
+        let mut slot = self.studio.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(StudioRpc::new(self.studio_cmd.as_deref(), 30)?);
+        }
+        let result = work(slot.as_mut().unwrap());
+        if let Err(error) = &result {
+            if is_transport_error(error) {
+                *slot = None;
+            }
+        }
+        result
+    }
+
+    fn place(&self, name: Option<&str>) -> Result<Arc<Mutex<Place>>> {
+        let names = &self.names;
+        let index = match name {
+            Some(name) => names.iter().position(|n| n == name).ok_or_else(|| {
+                anyhow!(
+                    "unknown-place: {name}; AGENTS.md places are {}",
+                    names.join(", ")
+                )
+            })?,
+            None if names.len() == 1 => 0,
+            None => bail!(
+                "bad-request: name the place; AGENTS.md places are {}",
+                names.join(", ")
+            ),
+        };
+        Ok(Arc::clone(&self.places[index]))
+    }
+
+    fn status(&self) -> Value {
+        let places: Vec<Value> = self
+            .places
+            .iter()
+            .zip(&self.names)
+            .map(|(place, name)| {
+                // A place busy with a query reports `busy` instead of waiting for it.
+                let Ok(mut place) = place.try_lock() else {
+                    return json!({"name": name, "state": "busy", "error": null});
+                };
+                let pid = place.child.as_ref().map(LspChild::pid);
+                let running = place.child.as_mut().is_some_and(LspChild::alive);
+                json!({
+                    "name": place.name,
+                    "place_id": place.place_id,
+                    "port": place.port,
+                    "state": if running { "listening" } else if place.blocked.is_some() { "blocked" } else { "starting" },
+                    "error": place.blocked,
+                    "pid": pid,
+                    "log": place.child.as_ref().map(LspChild::stderr_tail),
+                    "documents": place.docs.open.len(),
+                    "ambiguous": place.docs.ambiguous.len(),
+                })
+            })
+            .collect();
+        json!({"pid": std::process::id(), "workspace": self.launch.root, "places": places})
+    }
+
+    fn diff(&self, rpc: &mut StudioRpc, key: &str, ack: Option<u64>, reset: bool) -> Result<Value> {
+        let request = json!({"op": "diff", "key": key, "ack": ack, "reset": reset,
+                             "budget": DIFF_BUDGET});
+        let text = rpc.call_retrying(
+            "execute_luau",
+            json!({"code": luau_request(SYNC_LUAU, &request), "datamodel_type": "Edit"}),
+        )?;
+        decode_reply(&text)
+    }
+
+    /// Brings the place's documents in step with its open Studio. One diff call when nothing
+    /// changed; changed scripts are read in pages.
+    fn sync(&self, rpc: &mut StudioRpc, place: &mut Place) -> Result<SyncCounts> {
+        let studios = rpc.list_studios()?;
+        let matching: Vec<String> = studios
+            .iter()
+            .filter(|s| {
+                s["place_id"]
+                    .as_u64()
+                    .or_else(|| s["place_id"].as_str()?.parse().ok())
+                    == Some(place.place_id)
+            })
+            .filter_map(|s| s["id"].as_str().map(str::to_string))
+            .collect();
+        let studio_id = match matching.as_slice() {
+            [] => bail!(
+                "place-not-connected: no open Roblox Studio has {} (PlaceId {}); open it in Studio, and the companion plugin connects to 127.0.0.1:{}",
+                place.name, place.place_id, place.port
+            ),
+            [one] => one.clone(),
+            _ => bail!(
+                "ambiguous-studio: {} Studio windows have {} open; close all but one",
+                matching.len(),
+                place.name
+            ),
+        };
+        if place.studio_id.as_deref() != Some(studio_id.as_str()) {
+            place.synced = false;
+            place.studio_id = Some(studio_id.clone());
+        }
+        rpc.set_target(&studio_id);
+        rpc.set_datamodel("Edit");
+        let key = place.key(&self.id);
+        let mut reply = self.diff(rpc, &key, place.ack, !place.synced)?;
+        if reply["missing_key"] == true {
+            place.synced = false;
+            reply = self.diff(rpc, &key, None, true)?;
+        }
+        if let Some(found) = reply["place_id"].as_u64() {
+            ensure!(
+                found == place.place_id,
+                "wrong-place: the Studio for {} reports PlaceId {found}",
+                place.name
+            );
+        }
+        let gen = reply["gen"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("lsp-sync-unparseable: diff returned no generation"))?;
+        let server = place
+            .child
+            .as_ref()
+            .ok_or_else(|| anyhow!("lsp-down: the server for {} is not running", place.name))?;
+        let root = self.launch.root.clone();
+        let full = reply["reset"] == true || reply["overflow"] == true;
+        let counts = if full {
+            let set = rpc.read_sources(&Scope::Place, &mut place.cache)?;
+            let counts = place.docs.reconcile_full(server, &root, &set)?;
+            place.synced = true;
+            counts
+        } else {
+            let mut counts = SyncCounts::default();
+            for path in reply["removed"].as_array().into_iter().flatten() {
+                if let Some(path) = path.as_str() {
+                    place.docs.close(server, &root, path, &mut counts)?;
+                }
+            }
+            let ambiguous: BTreeSet<String> = reply["ambiguous"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str().map(str::to_string))
+                .collect();
+            for path in &ambiguous {
+                place.docs.close(server, &root, path, &mut counts)?;
+            }
+            place.docs.ambiguous = ambiguous;
+            let wanted: BTreeSet<String> = ["added", "changed"]
+                .iter()
+                .flat_map(|k| reply[*k].as_array().cloned().unwrap_or_default())
+                .filter_map(|p| p.as_str().map(str::to_string))
+                .collect();
+            if !wanted.is_empty() {
+                let partial = if wanted.len() > ROOTS_LIMIT {
+                    None
+                } else {
+                    match rpc.read_sources(
+                        &Scope::Roots(wanted.iter().cloned().collect()),
+                        &mut place.cache,
+                    ) {
+                        Ok(set) => Some(set),
+                        Err(error) if is_transport_error(&error) => return Err(error),
+                        // A script moved between the diff and the read: read the whole place.
+                        Err(_) => None,
+                    }
+                };
+                let more = match partial {
+                    Some(set) => place.docs.reconcile_paths(server, &root, &set, &wanted)?,
+                    None => {
+                        let set = rpc.read_sources(&Scope::Place, &mut place.cache)?;
+                        place.docs.reconcile_full(server, &root, &set)?
+                    }
+                };
+                counts.opened += more.opened;
+                counts.changed += more.changed;
+                counts.closed += more.closed;
+            }
+            counts
+        };
+        place.ack = Some(gen);
+        let keep: BTreeSet<String> = place.docs.open.values().map(|d| d.digest.clone()).collect();
+        place.cache.retain(|d| keep.contains(d));
+        Ok(counts)
+    }
+
+    /// Starts the place's server when needed and syncs its documents with Studio. A baseline
+    /// that waits for this place is filled from the synced documents.
+    fn ready(&self, place: &mut Place) -> Result<SyncCounts> {
+        let running = place.child.as_mut().is_some_and(LspChild::alive);
+        if !running {
+            if let Some(error) = &place.blocked {
+                bail!("{error}")
+            }
+            self.start_place(place);
+            if let Some(error) = &place.blocked {
+                bail!("{error}")
+            }
+        }
+        let counts = self.with_studio(|rpc| self.sync(rpc, place))?;
+        let mut snapshots = self.snapshots.lock().unwrap();
+        for places in snapshots.values_mut() {
+            if let Some(slot @ None) = places.get_mut(&place.name) {
+                *slot = Some(baseline(&place.docs));
+            }
+        }
+        Ok(counts)
+    }
+
+    /// `snapshot`: records a baseline of every named place (default: all) under `key`. A place
+    /// that cannot sync now waits, and its first later sync fills it.
+    fn snapshot(&self, request: &Value) -> Result<Value> {
+        let key = request["key"]
+            .as_str()
+            .filter(|k| !k.is_empty() && k.len() <= 160)
+            .ok_or_else(|| anyhow!("bad-request: key is required"))?;
+        let names: Vec<String> = match request["place"].as_str() {
+            Some(name) => vec![self.place(Some(name)).map(|_| name.to_string())?],
+            None => self.names.clone(),
+        };
+        {
+            let mut snapshots = self.snapshots.lock().unwrap();
+            if !snapshots.contains_key(key) && snapshots.len() >= SNAPSHOT_KEYS {
+                let oldest = snapshots.keys().next().cloned().unwrap();
+                snapshots.remove(&oldest);
+            }
+            let places = snapshots.entry(key.to_string()).or_default();
+            for name in &names {
+                places.insert(name.clone(), None);
+            }
+        }
+        let mut out = Vec::new();
+        for name in names {
+            let place = self.place(Some(&name))?;
+            let mut place = place.lock().unwrap();
+            let row = match self.ready(&mut place) {
+                Ok(_) => json!({"place": name, "status": "taken",
+                                "scripts": place.docs.open.len()}),
+                Err(error) => json!({"place": name, "status": "pending",
+                                     "reason": format!("{error:#}")}),
+            };
+            out.push(row);
+        }
+        Ok(json!({"key": key, "places": out}))
+    }
+
+    /// `changes`: syncs one place and compares its scripts with the baseline under `key`.
+    fn changes(&self, request: &Value) -> Result<Value> {
+        let key = request["key"]
+            .as_str()
+            .ok_or_else(|| anyhow!("bad-request: key is required"))?;
+        let place = self.place(request["place"].as_str())?;
+        let mut place = place.lock().unwrap();
+        let name = place.name.clone();
+        let known = self
+            .snapshots
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|p| p.contains_key(&name));
+        if !known {
+            bail!("no-baseline: no snapshot for {name} under {key}; run `harness coord begin` or start a session first")
+        }
+        let pending = self.snapshots.lock().unwrap()[key][&name].is_none();
+        self.ready(&mut place)?;
+        let snapshots = self.snapshots.lock().unwrap();
+        let before = snapshots[key][&name].as_ref().expect("filled by ready");
+        let now = baseline(&place.docs);
+        let mut items = Vec::new();
+        for (path, (digest, text)) in &now {
+            match before.get(path) {
+                Some((old, _)) if old == digest => {}
+                Some((old, old_text)) => items.push(json!({"path": path, "state": "changed",
+                    "before": old, "after": digest, "hunk": hunk(old_text, text)})),
+                None => items.push(json!({"path": path, "state": "added", "after": digest,
+                    "hunk": hunk("", text)})),
+            }
+        }
+        for (path, (old, _)) in before {
+            if !now.contains_key(path) {
+                items.push(json!({"path": path, "state": "removed", "before": old}));
+            }
+        }
+        Ok(json!({"key": key, "place": name, "place_id": place.place_id,
+                  "baseline": if pending { "taken-now" } else { "held" },
+                  "scripts": now.len(), "changed": items.len(), "items": items,
+                  "ambiguous": place.docs.ambiguous}))
+    }
+
+    fn query(&self, request: &Value) -> Result<Value> {
+        let tool = request["tool"]
+            .as_str()
+            .ok_or_else(|| anyhow!("bad-request: tool is required"))?;
+        let args = &request["args"];
+        let place = self.place(args["place"].as_str())?;
+        let mut place = place.lock().unwrap();
+        let place = &mut *place;
+        let started = Instant::now();
+        let counts = self.ready(place)?;
+        let sync_ms = started.elapsed().as_millis() as u64;
+        let plugin = match probe_info(place.port, Duration::from_millis(300)) {
+            Some(info) if info["owned"] == true => "connected",
+            Some(_) => "waiting",
+            None => "unreachable",
+        };
+        let root = self.launch.root.clone();
+        let server = place.child.as_ref().unwrap();
+        let mut write = |batch: &[BatchEntry]| self.with_studio(|rpc| write_batch(rpc, batch));
+        // The Studio lock is free again here: sync released it, and a write takes it anew.
+        let mut cx = features::Cx {
+            server,
+            docs: &mut place.docs,
+            root: &root,
+            write: &mut write,
+        };
+        let mut result = features::run(tool, args, &mut cx)?;
+        if let Some(object) = result.as_object_mut() {
+            object.insert("place".into(), json!(place.name));
+            object.insert("plugin".into(), json!(plugin));
+            object.insert(
+                "sync".into(),
+                json!({"opened": counts.opened, "changed": counts.changed,
+                       "closed": counts.closed, "documents": place.docs.open.len(),
+                       "ms": sync_ms}),
+            );
+            if plugin != "connected" {
+                object.insert(
+                    "warning".into(),
+                    json!(format!(
+                        "the companion plugin is not connected to 127.0.0.1:{}; cross-script require types may be missing until it connects",
+                        place.port
+                    )),
+                );
+            }
+        }
+        Ok(result)
+    }
+
+    /// `rules`: syncs the place, reads it through the place's digest cache (only scripts whose
+    /// text is not held are fetched) and runs the rule families on `paths`.
+    fn rules(&self, request: &Value) -> Result<Value> {
+        let strings = |key: &str| -> Vec<String> {
+            request[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        };
+        let paths = strings("paths");
+        ensure!(!paths.is_empty(), "bad-request: paths is required");
+        let families = strings("families");
+        let place = self.place(request["place"].as_str())?;
+        let mut place = place.lock().unwrap();
+        let place = &mut *place;
+        let started = Instant::now();
+        self.ready(place)?;
+        let set = self.with_studio(|rpc| rpc.read_sources(&Scope::Place, &mut place.cache))?;
+        let read_ms = started.elapsed().as_millis() as u64;
+        let mut report = crate::checks::studio::rule_report(&self.project, &set, &paths, &families)?;
+        report["source"] = json!({"read": "broker", "scripts": set.entries.len(), "ms": read_ms});
+        // Keep every text of the place so the next run fetches only changed scripts.
+        let keep: BTreeSet<String> = set.entries.iter().map(|e| e.digest.clone()).collect();
+        place.cache.retain(|d| keep.contains(d));
+        Ok(report)
+    }
+
+    fn handle(&self, line: &str, stream: &mut UnixStream) -> Result<bool> {
+        let request: Value = serde_json::from_str(line).map_err(|e| anyhow!("bad-request: {e}"))?;
+        let reply = match request["op"].as_str() {
+            Some("ping") => Ok(json!({"pid": std::process::id()})),
+            Some("attach") => Ok(json!({"attached": true})),
+            Some("status") => Ok(self.status()),
+            Some("query") => self.query(&request),
+            Some("snapshot") => self.snapshot(&request),
+            Some("changes") => self.changes(&request),
+            Some("rules") => self.rules(&request),
+            Some("stop") => {
+                self.stop.store(true, Ordering::SeqCst);
+                Ok(json!({"stopping": true}))
+            }
+            other => Err(anyhow!("bad-request: unknown op {other:?}")),
+        };
+        let message = match reply {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": format!("{error:#}")}),
+        };
+        writeln!(stream, "{message}")?;
+        stream.flush()?;
+        Ok(request["op"] == "stop")
+    }
+
+    fn connection(self: &Arc<Self>, stream: UnixStream) {
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        *self.last_active.lock().unwrap() = Instant::now();
+        let Ok(mut writer) = stream.try_clone() else {
+            self.connections.fetch_sub(1, Ordering::SeqCst);
+            return;
+        };
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            *self.last_active.lock().unwrap() = Instant::now();
+            match self.handle(&line, &mut writer) {
+                Ok(true) | Err(_) => break,
+                Ok(false) => {}
+            }
+        }
+        *self.last_active.lock().unwrap() = Instant::now();
+        self.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn read_places(project: &Path) -> Result<BTreeMap<String, u64>> {
+    let places = crate::studio::read_places_block(&project.join("AGENTS.md"))?;
+    ensure!(
+        !places.is_empty(),
+        "no-places: AGENTS.md has no `## places` block; map places with `harness studio map <Name>`"
+    );
+    Ok(places)
+}
+
+fn private_root() -> Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new().prefix("harness-lsp-").tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+/// Runs the broker until `stop` or until it has had no client for `idle`.
+pub fn serve(options: Options) -> Result<i32> {
+    let files = BrokerFiles::new(&options.home, &options.project)?;
+    fs::create_dir_all(&files.dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&files.lock)?;
+    if lock.try_lock_exclusive().is_err() {
+        println!(
+            "lsp|RUNNING|another broker serves {}",
+            options.project.display()
+        );
+        return Ok(0);
+    }
+    let places = read_places(&options.project)?;
+    let binary = crate::session_start::global_lsp_path(&options.home);
+    ensure!(
+        binary.is_file(),
+        "lsp-absent: {} is missing; run `harness hook session-start`",
+        binary.display()
+    );
+    let workspace = private_root()?;
+    let root = workspace.path().canonicalize()?;
+    let hash = sha256_file(&binary)?;
+    let stamp = binary_stamp(&binary);
+    let mut by_port: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+    for (name, id) in &places {
+        by_port.entry(port_for(*id)).or_default().push(name.clone());
+    }
+    let broker = Arc::new(Broker {
+        id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+        project: options.project.clone(),
+        names: places.keys().cloned().collect(),
+        launch: Launch {
+            binary,
+            tools: crate::gates::harness_root().join("tools"),
+            root,
+        },
+        places: places
+            .iter()
+            .map(|(name, id)| {
+                let port = port_for(*id);
+                let sharing = &by_port[&port];
+                let conflict = (sharing.len() > 1).then(|| {
+                    format!(
+                        "port-conflict: places {} share 127.0.0.1:{port} (20000 + PlaceId % 12768); only one can have a server",
+                        sharing.join(" and ")
+                    )
+                });
+                Arc::new(Mutex::new(Place {
+                    name: name.clone(),
+                    place_id: *id,
+                    port,
+                    permanent: conflict.is_some(),
+                    blocked: conflict,
+                    blocked_at: None,
+                    child: None,
+                    generation: 0,
+                    binary_hash: hash.clone(),
+                    docs: Docs::default(),
+                    cache: SourceCache::new(),
+                    studio_id: None,
+                    synced: false,
+                    ack: None,
+                    crashes: VecDeque::new(),
+                }))
+            })
+            .collect(),
+        studio: Mutex::new(None),
+        studio_cmd: options.studio_cmd.clone(),
+        connections: AtomicUsize::new(0),
+        last_active: Mutex::new(Instant::now()),
+        stop: AtomicBool::new(false),
+        binary: Mutex::new((stamp.0, stamp.1, hash)),
+        snapshots: Mutex::new(BTreeMap::new()),
+    });
+    // Start every server (each warms its workspace) before clients can connect.
+    std::thread::scope(|scope| {
+        for place in &broker.places {
+            let broker = &broker;
+            scope.spawn(move || {
+                let mut place = place.lock().unwrap();
+                broker.start_place(&mut place);
+            });
+        }
+    });
+    let _ = fs::remove_file(&files.socket);
+    let listener = UnixListener::bind(&files.socket).map_err(|e| {
+        anyhow!(
+            "lsp-socket: cannot bind {} ({e}); socket paths must stay under 104 bytes",
+            files.socket.display()
+        )
+    })?;
+    fs::write(&files.pid, std::process::id().to_string())?;
+    {
+        let broker = Arc::clone(&broker);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let broker = Arc::clone(&broker);
+                std::thread::spawn(move || broker.connection(stream));
+            }
+        });
+    }
+    let mut last_tick = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        if broker.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let idle = broker.connections.load(Ordering::SeqCst) == 0
+            && broker.last_active.lock().unwrap().elapsed() >= options.idle;
+        if idle {
+            break;
+        }
+        if last_tick.elapsed() >= Duration::from_secs(1) {
+            broker.tick();
+            last_tick = Instant::now();
+        }
+    }
+    // Remove the socket first so no new client reaches a broker that is going away.
+    let _ = fs::remove_file(&files.socket);
+    let _ = fs::remove_file(&files.pid);
+    for place in &broker.places {
+        let mut place = place.lock().unwrap();
+        place.child = None;
+    }
+    if let Ok(mut studio) = broker.studio.lock() {
+        studio.take();
+    }
+    workspace.close()?;
+    drop(lock);
+    Ok(0)
+}

@@ -1,24 +1,30 @@
 pub mod api;
-pub mod argon;
 pub mod buffer;
 pub mod checks;
 pub mod coord;
 mod diagnostics_mcp;
 pub mod docs;
 pub mod gates;
+pub mod guards;
 pub mod hooks;
-mod luau_check;
-mod luau_symbols;
+pub mod lsp;
 mod mcp;
 pub mod offline;
+pub mod organize;
+pub mod packages;
 pub mod profile;
 pub mod project_gate;
 pub mod scaffold;
 pub mod session;
+pub mod session_start;
 pub mod setup;
+pub mod source;
 pub mod source_digest;
 pub mod studio;
+pub mod studio_link;
+pub mod studio_write;
 pub mod toolchain;
+pub mod transfer;
 pub mod types;
 pub mod verify;
 
@@ -43,49 +49,47 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "types",
-        "Find consumers of changed owner types and apply journaled type and data edits.",
+        "Apply type and data edits to Studio scripts in one batch.",
         &[
-            "harness types read --affected <git_ref>",
-            "harness types write --request-file <file>",
-            "harness types write --request -",
+            "harness types write --request-file <file> --studio-id <id>",
+            "harness types write --request - --studio-id <id>",
         ],
     ),
     (
         "data-write",
         "Edit one paired PlayerData default and development value.",
-        &["harness data-write <Key.Path> --default <literal> --dev <literal>"],
+        &["harness data-write <Key.Path> --default <literal> --dev <literal> --studio-id <id>"],
     ),
     (
         "check",
-        "Check selected source, the project scaffold and indexes, or the harness itself.",
+        "Check Studio scripts, the project scaffold and index, or the harness itself.",
         &[
-            "harness check source [--only correctness,replication,style,performance] <path>...",
-            "harness check style --fix <path>...",
-            "harness check project",
+            "harness check studio (--changed | --studio-id <id> --path <instance path>...) [--only <families>]",
+            "harness check style [--fix] --studio-id <id> --path <instance path>...",
+            "harness check project [--studio-id <id>]",
             "harness check harness [--list] [--case <match>]",
         ],
     ),
     (
         "docs",
-        "Write the harness entries of TOOLS.md and the PACKAGES.md module index.",
-        &[
-            "harness docs tools [--check]",
-            "harness docs packages [--check]",
-        ],
+        "Write the harness entries of TOOLS.md.",
+        &["harness docs tools [--check]"],
     ),
     (
         "inspect",
-        "Show changed files, compare worktrees and audit session usage.",
+        "Show changed files or Studio scripts, compare worktrees and audit session usage.",
         &[
             "harness inspect diff --path <path> [--overlap]",
+            "harness inspect diff --studio [--place <name>] [--key <owner>]",
             "harness inspect session --project <project> --output <stem>",
         ],
     ),
     (
         "coord",
-        "Reserve, renew and release write scopes across agents and worktrees.",
+        "Reserve, renew and release file and Studio write scopes across agents and worktrees.",
         &[
             "harness coord begin --owner <id> --path <path> [--parent <id>]",
+            "harness coord begin --owner <id> --place-id <id> --instance <path> [--parent <id>]",
             "harness coord check [--owner <id> --lease <n>] [--path <path>] [--overlap]",
             "harness coord end --owner <id> --lease <n>",
         ],
@@ -100,28 +104,32 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "studio",
-        "Generate Studio source, hot reload and output commands, and boot or map places.",
+        "Generate Studio source, hot reload and output commands, and boot, map or organize places.",
         &[
-            "harness studio source <snapshot|persist> --side <side> --path-file <file> --output <file>",
-            "harness studio reload <action> --side <side> --session <id> --output <file>",
+            "harness studio source snapshot --side <side> --path <json>",
+            "harness studio source persist --studio-id <id> --path <json> --expected-digest <digest> --source <text|-> | --pairs <json|->",
+            "harness studio reload <action> --side <side> --session <id> [--path <json>]",
             "harness studio output --studio-id <id> --side <side> --script <name> --run <id> --wait <seconds>",
-            "harness studio boot [--project <name>] [--play-seconds <n>] [--console-log <file>]",
-            "harness studio map | census | clean",
+            "harness studio artifact --studio-id <id> --driver <path> --run <id> --out <file> [--side <side>]",
+            "harness studio boot [--place <name>] [--play-seconds <n>] [--console-log <file>]",
+            "harness studio map <Name> [--studio-id <id>]",
+            "harness studio census [--studio-id <id>] | clean",
+            "harness studio organize --place <Name> [--studio-id <id>]",
         ],
     ),
     (
-        "argon",
-        "Serve places through Argon and record developer-confirmed place mappings.",
+        "packages",
+        "Push harness packages into Studio, and record and check the game's Roblox Packages.",
         &[
-            "harness argon ensure [--project <name> --port <port>]",
-            "harness argon status",
-            "harness argon stop",
-            "harness argon map <name> <place_id>",
+            "harness packages list",
+            "harness packages push <name|--all> --studio-id <id> [--parent <path>] [--replace]",
+            "harness packages record --place <Name> [--studio-id <id>] [--replace-id]",
+            "harness packages status [--place <Name> | --all] [--studio-id <id>]",
         ],
     ),
     (
         "scaffold",
-        "Record new-game answers, install the harness dependency and expand modules.",
+        "Record new-game answers, install the harness dependency and create test drivers.",
         &[
             "harness scaffold project <status|answer|emit>",
             "harness scaffold dependency <status|init|setup>",
@@ -130,7 +138,7 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "setup",
-        "Install harness rules, links, indexes and MCP registration into a project or this checkout.",
+        "Install harness rules, indexes and MCP registration into a project or this checkout.",
         &[
             "harness setup --project <project> (--from-state | --manifest <file>)",
             "harness setup --harness",
@@ -141,7 +149,21 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
     (
         "hook",
         "Run harness lifecycle hooks for agent hosts.",
-        &["harness hook coord"],
+        &[
+            "harness hook coord",
+            "harness hook session-start",
+            "harness hook pre-commit",
+        ],
+    ),
+    (
+        "lsp",
+        "Run the per-project luau-lsp broker for Studio places and query its tools.",
+        &[
+            "harness lsp serve [--idle-seconds <n>] [--studio-cmd <cmd>]",
+            "harness lsp status",
+            "harness lsp stop",
+            "harness lsp query <diagnostics|symbols|navigate|inspect|edit> [--args <json>]",
+        ],
     ),
     (
         "mcp",
@@ -160,10 +182,10 @@ fn help() -> String {
 
 /// Families whose own parsers lack a family-level help screen.
 const SHARED_HELP: &[&str] = &[
-    "api", "types", "check", "docs", "profile", "studio", "scaffold", "hook",
+    "api", "types", "check", "docs", "profile", "studio", "scaffold", "hook", "packages",
 ];
 
-fn family_help(family: &str) -> Option<String> {
+pub(crate) fn family_help(family: &str) -> Option<String> {
     let (name, purpose, usage) = FAMILIES.iter().find(|(name, ..)| *name == family)?;
     let mut text = format!("{purpose}\n\nUsage:\n");
     for line in *usage {
@@ -311,7 +333,13 @@ where
         }
         "api" => api::run(&args)?,
         "types" => types::run(&args)?,
-        "data-write" => checks::run_data(&args)?,
+        "data-write" => match studio_write::StudioTarget::take_from(&mut args)? {
+            Some(target) => studio_write::run_data(&target, &args)?,
+            None => {
+                println!("data_write: REFUSED\n\nPlayerData lives in Studio; pass --studio-id <id>");
+                2
+            }
+        },
         "check" => match args.first().and_then(|value| value.to_str()) {
             Some("harness") => verify::run(&args[1..])?,
             Some("project") => {
@@ -323,7 +351,8 @@ where
                 project_gate::run(&forwarded)?
             }
             Some("style") => checks::run_style(&args[1..])?,
-            _ => checks::run(&args)?,
+            Some("studio") => checks::studio::run(&root, &args[1..])?,
+            _ => checks::run(&root, &args)?,
         },
         "inspect" => {
             if args.first().is_some_and(|value| value == "session") {
@@ -335,11 +364,12 @@ where
         "coord" => coord::run(&args)?,
         "profile" => profile::run(&args)?,
         "studio" => studio::run(&args)?,
-        "argon" => argon::run(&args)?,
+        "packages" => transfer::run(&args)?,
         "scaffold" => scaffold::run(&args)?,
         "setup" => setup::run(&args)?,
         "hook" => hooks::run(&args)?,
         "docs" => docs::run(&root, &args)?,
+        "lsp" => lsp::run(&root, &args)?,
         other => anyhow::bail!("unknown command family '{other}'\n{}", help()),
     };
     Ok(code)

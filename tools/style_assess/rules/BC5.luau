@@ -47,8 +47,8 @@ local function lint(ast, sourcepath)
 		end
 	end
 	if exported and exportedValue and exportedValue.tag == "function" then
-		local basename = lib.pathString(sourcepath):match("([^/]+)%.luau?$")
-		if basename and basename ~= "init" and basename ~= exported.name.text then
+		local basename = lib.scope.name(sourcepath)
+		if basename ~= "" and basename ~= exported.name.text then
 			report(exported.name.location, exported.name.text, "name the file after its exported function")
 		end
 	end

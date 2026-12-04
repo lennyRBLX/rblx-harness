@@ -1,5 +1,10 @@
--- Apply staged source edits and parse the result before writing it.
-local fs = require("@std/fs")
+-- Apply staged style repairs to Studio sources served on loopback and post the repaired texts
+-- back; each result parses, keeps binding keywords and literals, and is idempotent.
+-- Usage: lute run fix_pass.luau --loopback http://127.0.0.1:<port>/<token>
+--   GET <url>/input returns {"texts": [...]}; POST <url>/output receives
+--   {"results": [{"text": ..., "changed": [ids]} or {"error": ...}]} in input order.
+local json = require("@std/json")
+local net = require("@std/net")
 local syntax = require("@std/syntax")
 local lib = require("./stylelib")
 
@@ -73,11 +78,23 @@ local function pipeline(text)
 	return text, changed
 end
 
-local _, input, output = ...
-assert(input and output, "usage: lute run fix_pass.luau <in> <out>")
-local original = fs.readFileToString(input)
-local formatted, changed = pipeline(original)
-assert(pipeline(formatted) == formatted, "style repair is not idempotent")
-fs.writeStringToFile(output, formatted)
-table.sort(changed)
-print(if #changed == 0 then "clean" else "changed|" .. table.concat(changed, ","))
+local ARGS = { ... }
+local LOOPBACK = if ARGS[2] == "--loopback" then ARGS[3] else nil
+assert(LOOPBACK, "usage: lute run fix_pass.luau --loopback <url>")
+local response = net.request(LOOPBACK .. "/input")
+assert(response.ok, "loopback input unavailable")
+local input = json.deserialize(response.body) :: any
+
+local results = {}
+for index, text in input.texts do
+	local ok, formatted, changed = pcall(function()
+		local formatted, changed = pipeline(text)
+		assert(pipeline(formatted) == formatted, "style repair is not idempotent")
+		table.sort(changed)
+		return formatted, changed
+	end)
+	results[index] = if ok then { text = formatted, changed = changed } else { error = tostring(formatted) }
+end
+local posted = net.request(LOOPBACK .. "/output", { method = "POST", body = json.serialize({ results = results }) })
+assert(posted.ok, "loopback output refused")
+print("fix_pass|posted")

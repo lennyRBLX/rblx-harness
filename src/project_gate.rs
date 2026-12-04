@@ -12,17 +12,141 @@ fn json_file(path: &Path) -> Result<Value, String> {
 fn exists_link(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
-fn has_link(root: &Path) -> bool {
-    root.is_dir()
-        && walkdir::WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok)
-            .any(|e| e.path_is_symlink())
+/// Where `check project` reads the project's Studio tree.
+#[derive(Clone, Debug, Default)]
+pub struct StudioOptions {
+    /// Check only this Studio; otherwise every open Studio whose PlaceId is mapped.
+    pub studio_id: Option<String>,
+    /// StudioMCP command, for tests.
+    pub mcp_cmd: Option<String>,
+    /// Home holding the session-start record; defaults to the user's home.
+    pub home: Option<PathBuf>,
 }
+
 pub fn validate(root: &Path) -> Vec<String> {
+    validate_report(root, &StudioOptions::default()).0
+}
+
+/// File guard, session-start record and Studio tree checks.
+fn studio_checks(
+    root: &Path,
+    manifest: &Value,
+    options: &StudioOptions,
+    errors: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) {
+    use crate::organize;
+    for path in crate::guards::project_files(root) {
+        errors.push(format!(
+            "file guard: the Studio layout keeps scripts in Studio only: {path}"
+        ));
+    }
+    match options.home.clone().or_else(dirs::home_dir) {
+        Some(home) => {
+            if !crate::session_start::status_file(&home, root).is_file() {
+                errors.push("session start: no check is recorded; run `harness hook session-start`".into());
+            } else if let Some(blocker) = crate::session_start::blocker_in(&home, root) {
+                errors.push(format!("session start: blocked: {blocker}"));
+            }
+        }
+        None => errors.push("session start: no home directory to read the record from".into()),
+    }
+    let places: Vec<String> = manifest["places"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let mapping = match crate::studio::read_places_block(&root.join("AGENTS.md")) {
+        Ok(m) => m,
+        Err(e) => {
+            errors.push(format!("places: {e:#}"));
+            return;
+        }
+    };
+    let mut mapped = Vec::new();
+    for place in &places {
+        match mapping.get(place) {
+            Some(id) => mapped.push((place.clone(), *id)),
+            None => errors.push(format!(
+                "places: {place} has no PlaceId in the AGENTS.md `## places` block"
+            )),
+        }
+    }
+    if mapped.is_empty() {
+        return;
+    }
+    let mut rpc = match crate::studio_link::StudioRpc::new(options.mcp_cmd.as_deref(), 60) {
+        Ok(rpc) => rpc,
+        Err(e) => {
+            errors.push(format!("studio: {e:#}"));
+            return;
+        }
+    };
+    let studios = match rpc.list_studios() {
+        Ok(s) => s,
+        Err(e) => {
+            errors.push(format!("studio: {e:#}"));
+            return;
+        }
+    };
+    let mut checked = 0;
+    for (place, id) in &mapped {
+        let open: Vec<&Value> = studios
+            .iter()
+            .filter(|s| match &options.studio_id {
+                Some(wanted) => s["id"] == wanted.as_str() && s["place_id"].as_u64() == Some(*id),
+                None => s["place_id"].as_u64() == Some(*id),
+            })
+            .collect();
+        let Some(entry) = open.first() else {
+            notes.push(format!("studio:{place}|SKIPPED|place {id} is not open in Studio"));
+            continue;
+        };
+        let studio = entry["id"].as_str().unwrap_or_default().to_string();
+        let result = (|| -> anyhow::Result<(Vec<String>, Vec<String>, Vec<String>)> {
+            if entry["file"].as_str().is_some_and(|f| !f.is_empty()) {
+                anyhow::bail!("local-place: a local file is open, not the cloud-saved place");
+            }
+            let manifest_layout = organize::layout(manifest, place)?;
+            rpc.set_target(&studio);
+            let probes = organize::probe(
+                &mut rpc,
+                &organize::probe_paths(&manifest_layout, &[]),
+                *id,
+            )?;
+            let findings = organize::tree_findings(&manifest_layout, place, &probes);
+            let (package_errors, package_notes) =
+                crate::packages::project_findings(&mut rpc, manifest, place, *id);
+            Ok((findings, package_errors, package_notes))
+        })();
+        checked += 1;
+        match result {
+            Ok((findings, package_errors, package_notes)) => {
+                if findings.is_empty() {
+                    notes.push(format!("studio:{place}|READY|studio={studio}"));
+                }
+                errors.extend(findings);
+                errors.extend(package_errors);
+                notes.extend(package_notes);
+            }
+            Err(e) => errors.push(format!("studio {place}: {e:#}")),
+        }
+    }
+    if checked == 0 {
+        errors.push(match &options.studio_id {
+            Some(id) => format!("studio: {id} has no mapped place open"),
+            None => "studio: no mapped place is open in Studio; open one and rerun".into(),
+        });
+    }
+}
+
+/// Errors, then notes such as places skipped because no Studio has them open.
+pub fn validate_report(root: &Path, options: &StudioOptions) -> (Vec<String>, Vec<String>) {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut errors = Vec::new();
+    let mut notes = Vec::new();
     if !root.join(".roblox").is_file() {
         errors.push("marker: .roblox is absent".into());
     }
@@ -49,36 +173,7 @@ pub fn validate(root: &Path) -> Vec<String> {
     if places.is_empty() {
         errors.push("places: at least one place is required".into());
     }
-    for place in places {
-        let Some(place) = place.as_str() else {
-            errors.push("manifest places must be names".into());
-            continue;
-        };
-        match json_file(&root.join(format!("{place}.project.json"))) {
-            Ok(v) => {
-                if !v.get("tree").is_some_and(Value::is_object) {
-                    errors.push(format!("project {place}: tree is absent"));
-                }
-            }
-            Err(e) => {
-                errors.push(format!("project {place}: {e}"));
-                continue;
-            }
-        };
-        for tail in [
-            "ServerScriptService/Services",
-            "StarterPlayer/StarterPlayerScripts/Controllers",
-        ] {
-            let rel = format!("places/{place}/src/{tail}");
-            if !root.join(&rel).is_dir() {
-                errors.push(format!("place path is absent: {rel}"));
-            }
-        }
-    }
-    if !root.join("default.project.json").is_file() {
-        errors.push("default.project.json is absent".into());
-    }
-    for name in ["AGENTS.md", "CLAUDE.md", "README.md"] {
+    for name in ["AGENTS.md", "CLAUDE.md", "README.md", "TOOLS.md"] {
         if !root.join(name).is_file() {
             errors.push(format!("template output is absent: {name}"));
         }
@@ -153,16 +248,12 @@ pub fn validate(root: &Path) -> Vec<String> {
         .filter(|v| !v.is_null())
         .cloned()
         .unwrap_or(Value::Array(vec![]));
-    let mut asset_names = Vec::new();
     if let Some(a) = assets.as_array().filter(|a| a.iter().all(Value::is_string)) {
-        asset_names = a.iter().filter_map(Value::as_str).collect();
-        if asset_names.contains(&"plugin") {
-            errors.push("manifest uses legacy plugin asset; use plugins".into());
-        }
+        let asset_names: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
         let mut unknown: Vec<_> = asset_names
             .iter()
             .copied()
-            .filter(|n| !["packages", "services", "controllers", "plugins"].contains(n))
+            .filter(|n| !["packages", "services", "controllers"].contains(n))
             .collect();
         unknown.sort();
         unknown.dedup();
@@ -175,38 +266,18 @@ pub fn validate(root: &Path) -> Vec<String> {
     } else {
         errors.push("manifest assets must be a list of names".into());
     }
-    for (name, path) in [
-        ("packages", "shared/src/ReplicatedStorage/Packages"),
-        ("services", "shared/src/ServerScriptService/Services"),
-        (
-            "controllers",
-            "shared/src/StarterPlayer/StarterPlayerScripts/Controllers",
-        ),
-    ] {
-        if asset_names.contains(&name) && !has_link(&root.join(path)) {
-            errors.push(format!("{name} asset links are absent"));
-        }
-    }
-    if exists_link(&root.join("plugin")) {
-        errors.push("legacy plugin/ is present; use plugins/".into());
-    }
-    if asset_names.contains(&"plugins") && !root.join("plugins").is_dir() {
-        errors.push("plugin support is selected but plugins/ is absent".into());
-    }
-    for base in ["shared", ".agents"] {
-        let p = root.join(base);
-        if p.is_dir() {
-            for e in walkdir::WalkDir::new(p)
-                .follow_links(false)
-                .into_iter()
-                .filter_map(Result::ok)
-            {
-                if e.path_is_symlink() && !e.path().exists() {
-                    errors.push(format!(
-                        "dead symlink: {}",
-                        e.path().strip_prefix(&root).unwrap_or(e.path()).display()
-                    ));
-                }
+    let agents = root.join(".agents");
+    if agents.is_dir() {
+        for e in walkdir::WalkDir::new(agents)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if e.path_is_symlink() && !e.path().exists() {
+                errors.push(format!(
+                    "dead symlink: {}",
+                    e.path().strip_prefix(&root).unwrap_or(e.path()).display()
+                ));
             }
         }
     }
@@ -217,7 +288,6 @@ pub fn validate(root: &Path) -> Vec<String> {
         "src/main.rs",
         "src/lib.rs",
         "src/api.rs",
-        "src/argon.rs",
         "src/buffer.rs",
         "src/checks.rs",
         "src/coord.rs",
@@ -237,21 +307,28 @@ pub fn validate(root: &Path) -> Vec<String> {
             errors.push(format!("harness tool is absent: {p}"));
         }
     }
-    errors.extend(crate::docs::check(&root));
-    errors
+    errors.extend(crate::docs::check_tools(&root));
+    studio_checks(&root, &manifest, options, &mut errors, &mut notes);
+    (errors, notes)
 }
 pub fn run(args: &[OsString]) -> anyhow::Result<i32> {
     let mut root = std::env::current_dir()?;
+    let mut options = StudioOptions::default();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--project-root" && i + 1 < args.len() {
-            root = PathBuf::from(&args[i + 1]);
-            i += 2;
-        } else {
-            anyhow::bail!("unrecognized argument: {}", args[i].to_string_lossy());
+        let value = args.get(i + 1).map(|v| v.to_string_lossy().into_owned());
+        match (args[i].to_str().unwrap_or(""), value) {
+            ("--project-root", Some(v)) => root = PathBuf::from(v),
+            ("--studio-id", Some(v)) => options.studio_id = Some(v),
+            ("--mcp-cmd", Some(v)) => options.mcp_cmd = Some(v),
+            _ => anyhow::bail!("unrecognized argument: {}", args[i].to_string_lossy()),
         }
+        i += 2;
     }
-    let errors = validate(&root);
+    let (errors, notes) = validate_report(&root, &options);
+    for note in notes {
+        println!("project-gate|NOTE|{note}");
+    }
     if errors.is_empty() {
         println!("project-gate|READY");
         Ok(0)

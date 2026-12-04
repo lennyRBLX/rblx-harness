@@ -1,15 +1,12 @@
 -- shared helpers for replication_audit and perf_audit rules
-local path = require("@std/path")
+local scope = require("../rule_scope")
 local visitor = require("@std/syntax/visitor")
 
 local lib = {}
 
-function lib.pathString(sourcepath)
-	if sourcepath == nil then
-		return ""
-	end
-	return (path.format(sourcepath):gsub("\\", "/"))
-end
+-- Path scoping matches instance paths, ClassName and RunContext.
+lib.scope = scope
+lib.inPaths = scope.inPaths
 
 function lib.violation(name, location, subject, remedy, sourcepath)
 	return {
@@ -78,13 +75,9 @@ function lib.chainText(node)
 	return nil
 end
 
--- the service that owns this file, derived from Services/<Name>/ or
--- Services/<Name>.lua[u]; nil outside a service tree
-function lib.serviceOwner(sourcepath)
-	local p = lib.pathString(sourcepath)
-	local owner = p:match("/Services/([^/]+)/") or p:match("/Services/([^/]+)%.luau$") or p:match("/Services/([^/]+)%.lua$")
-	return owner
-end
+-- the service that owns this script: the name below a Services folder; nil
+-- outside a service tree
+lib.serviceOwner = scope.serviceOwner
 
 -- locals bound from a require whose argument chain contains `needle`, and
 -- locals bound from game:GetService("<literal>") — the normal form binds the
