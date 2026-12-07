@@ -31,6 +31,8 @@ const GE: &str = "<!-- END rblx-harness project guidance -->";
 const CB: &str = "<!-- BEGIN rblx-harness Claude Code import -->";
 const CE: &str = "<!-- END rblx-harness Claude Code import -->";
 const MCP_NAME: &str = "rblx_harness";
+/// User-level MCP servers that harness projects keep switched off.
+const BLOCKED_MCP: &[&str] = &["serena"];
 fn harness() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors() {
@@ -257,6 +259,15 @@ fn merge_claude(existing: &str, canonical: &str) -> Result<String> {
                     }
                 }
             }
+        } else if let (Some(items), Some(a)) =
+            (value.as_array(), obj.get_mut(key).and_then(Value::as_array_mut))
+        {
+            for v in items {
+                if !a.contains(v) {
+                    a.push(v.clone());
+                    changed = true
+                }
+            }
         } else if !obj.contains_key(key) {
             obj.insert(key.clone(), value.clone());
             changed = true
@@ -318,10 +329,18 @@ fn merge_codex(existing: &str, canonical: &str, command: &str, args: &[&str]) ->
     } else {
         format!("{}\n\n{}", add.join("\n"), existing)
     };
-    if let Some(server) = cur.get("mcp_servers").and_then(|v| v.get(MCP_NAME)) {
+    let servers = cur.get("mcp_servers");
+    let blocked = BLOCKED_MCP.iter().all(|name| {
+        servers
+            .and_then(|v| v.get(*name))
+            .and_then(|v| v.get("enabled"))
+            .and_then(toml::Value::as_bool)
+            == Some(false)
+    });
+    if let Some(server) = servers.and_then(|v| v.get(MCP_NAME)) {
         let server = serde_json::to_value(server)?;
         validate_mcp_slot(&server, command)?;
-        if server["command"] == command && server["args"] == json!(args) {
+        if blocked && server["command"] == command && server["args"] == json!(args) {
             return Ok(merged);
         }
     }
@@ -331,6 +350,16 @@ fn merge_codex(existing: &str, canonical: &str, command: &str, args: &[&str]) ->
         .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
         .as_table_like_mut()
         .context("mcp_servers must contain a table")?;
+    for name in BLOCKED_MCP {
+        if !servers.contains_key(name) {
+            servers.insert(name, toml_edit::Item::Table(toml_edit::Table::new()));
+        }
+        servers
+            .get_mut(name)
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .context("MCP server entry must contain a table")?
+            .insert("enabled", toml_edit::value(false));
+    }
     if !servers.contains_key(MCP_NAME) {
         servers.insert(MCP_NAME, toml_edit::Item::Table(toml_edit::Table::new()));
     }

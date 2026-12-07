@@ -237,6 +237,7 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 - Both setup modes install Lute 1.0.0 from its upstream GitHub release and verify the archive's SHA-256. Automatic download supports macOS arm64, Linux arm64/x86_64, and Windows x86_64.
 - luau-lsp is the [Studio build](#luau-lsp-studio-build) tracked in `tools/luau-lsp/` with `SHA256SUMS`; nothing downloads it. Only macOS arm64 is supplied.
+- Both setup modes keep the user-level Serena MCP server off in the project: `deniedMcpServers` in `.claude/settings.json` and `enabled = false` under `[mcp_servers.serena]` in `.codex/config.toml`. Each run restores both.
 - Both setup modes print `harness-binary|STALE|…` with the install command when the `harness` on `PATH` is older than the checkout's `src/`, `shared/`, `tools/` or Cargo files.
 - Lute takes only relative and alias requires, cannot climb past the filesystem root, cannot read stdin and runs interpreted. Harness rules receive script text from the harness over loopback; never give Lute a script file.
 

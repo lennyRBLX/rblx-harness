@@ -279,6 +279,10 @@ fn codex_config_merge_preserves_custom_tables() {
     let config: toml::Value = toml::from_str(&first).unwrap();
     assert_eq!(config["custom"]["value"].as_integer(), Some(7));
     assert_eq!(config["tool_output_token_limit"].as_integer(), Some(6000));
+    assert_eq!(
+        config["mcp_servers"]["serena"]["enabled"].as_bool(),
+        Some(false)
+    );
     setup(root);
     assert_eq!(first, read(root, ".codex/config.toml"));
 }
@@ -379,7 +383,7 @@ fn setup_keeps_project_mcp_registration_out_of_linked_user_config() {
 fn claude_settings_merge_preserves_custom_values() {
     let dir = project();
     let root = dir.path();
-    put(root, ".claude/settings.json", &json!({"custom":{"value":7},"env":{"MAX_MCP_OUTPUT_TOKENS":"9000"},"permissions":{"allow":["Bash(custom)"]}}).to_string());
+    put(root, ".claude/settings.json", &json!({"custom":{"value":7},"deniedMcpServers":[{"serverName":"other"}],"env":{"MAX_MCP_OUTPUT_TOKENS":"9000"},"permissions":{"allow":["Bash(custom)"]}}).to_string());
     setup(root);
     let first = read(root, ".claude/settings.json");
     let doc: Value = serde_json::from_str(&first).unwrap();
@@ -388,6 +392,10 @@ fn claude_settings_merge_preserves_custom_values() {
     assert_eq!(doc["env"]["BASH_MAX_OUTPUT_LENGTH"], "24000");
     let allow = doc["permissions"]["allow"].as_array().unwrap();
     assert!(allow.contains(&json!("Bash(custom)")) && allow.contains(&json!("Agent(researcher)")));
+    assert_eq!(
+        doc["deniedMcpServers"],
+        json!([{"serverName":"other"},{"serverName":"serena"}])
+    );
     setup(root);
     assert_eq!(first, read(root, ".claude/settings.json"));
 }

@@ -1,4 +1,9 @@
 {
+  "deniedMcpServers": [
+    {
+      "serverName": "serena"
+    }
+  ],
   "env": {
     "BASH_MAX_OUTPUT_LENGTH": "24000",
     "MAX_MCP_OUTPUT_TOKENS": "6000"
