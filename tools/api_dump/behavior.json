@@ -2257,6 +2257,43 @@
         }
       ],
       "exceptions": "Compact schemas/packing and transport compression remain separate decisions. ProfileStore.Mock and local codecs cannot establish production backend storage or throughput savings."
+    },
+    {
+      "id": "logservice-history-and-capture",
+      "topics": [
+        "logservice",
+        "logging",
+        "output"
+      ],
+      "apis": [
+        "LogService",
+        "LogService.MessageOut",
+        "LogService.GetLogHistory",
+        "LogService.GetLogHistoryAsync",
+        "LogService.ClearOutput"
+      ],
+      "category": "constraint",
+      "need": "conditional",
+      "limit_type": "engine",
+      "context": "Game code that captures or reads its own output through LogService",
+      "fact": "GetLogHistory keeps at most the 512 latest entries, and ClearOutput empties it. MessageOut fires for print, warn and the structured LogService methods with the fully rendered text. LogService content may be truncated, and a printed table or Instance arrives as a long text dump. ServerMessageOut, RequestServerOutput and ExecuteScript need RobloxScript security.",
+      "action": "Use MessageOut and GetLogHistory for diagnostics only, never for game logic. Log names from GetFullName() and chosen values, not whole tables or Instances.",
+      "sources": [
+        {
+          "path": "reference/engine/classes/LogService.yaml",
+          "excerpt": "The history is capped at a maximum of 512 entries by default.",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/LogService.yaml",
+          "sha256": "e8522c3d35ca946a2a4cf099e0dff8ac67e3aa2ca7baf639bc5fa1a8eb54c5a3"
+        }
+      ],
+      "exceptions": "Whether MessageOut fires on live servers is not documented.",
+      "status": "documented",
+      "confidence": "high for documented contract; live-server behavior unrun",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck the decisive source when API dump, Creator Docs, Studio/MCP version, relevant feature setting or project implementation changes.",
+      "unknown": "MessageOut on live servers, live-server log retention and output rate limits.",
+      "next_evidence": "Print strings of increasing length in a published server and compare MessageOut with the Developer Console.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
     }
   ]
 }

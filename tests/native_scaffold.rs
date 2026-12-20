@@ -404,6 +404,9 @@ fn studio_scaffold_emit_writes_only_manifest_and_guidance() {
     let f = Fixture::new();
     answers(&f.root, "packages, services", "yes");
     f.install();
+    let mut recorded = json_file(&f.root, "manifest.json");
+    recorded["out_of_scope"] = json!(["water"]);
+    fs::write(f.root.join("manifest.json"), recorded.to_string()).unwrap();
     let result = ok(command(&f.root, &["scaffold", "project", "emit"]));
     let log = text(&result.stdout);
     assert!(log.contains("EMITTED|game|places=Lobby,Match|assets=packages,services\n"), "{log}");
@@ -428,6 +431,7 @@ fn studio_scaffold_emit_writes_only_manifest_and_guidance() {
     assert!(manifest["layout"].is_null(), "{manifest}");
     assert_eq!(manifest["places"], json!(["Lobby", "Match"]));
     assert_eq!(manifest["services"], "shared: Combat; Match: Round");
+    assert_eq!(manifest["out_of_scope"], json!(["water"]));
     let retired = command(&f.root, &["scaffold", "project", "emit", "--studio"]);
     assert_ne!(retired.status.code(), Some(0));
 }

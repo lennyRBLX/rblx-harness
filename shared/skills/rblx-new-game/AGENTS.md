@@ -17,13 +17,14 @@ Do not edit `rblx-harness/` from this project. Propose all harness changes as pr
 | `ReplicatedStorage.Packages` | Shared, game-agnostic helpers and vendored libraries. |
 | `ReplicatedStorage.Modules` | Shared game data and pure logic. |
 | `ReplicatedStorage.Types` | Public API types, one module per service or controller. |
+| `ServerStorage.Plugins` | Studio plugin source. The developer saves each as a local plugin to install it. |
 
 ### Placement
 
 1. If the client uses it, place it in `Packages` when it's game-agnostic, otherwise in `ReplicatedStorage.Modules`.
 2. If it's server-only and owns gameplay state, remotes, lifecycle, or loops, make it a Service.
 3. If it's a server-only helper used by several services, place it in `ServerScriptService.Modules`.
-4. If one service uses it, make it a child of that service.
+4. If one service uses it and no plugin requires it, make it a child of that service.
 
 ### Modules and Packages
 

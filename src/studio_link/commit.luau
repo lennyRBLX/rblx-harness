@@ -1,7 +1,7 @@
 -- Batch script writes: `stage` keeps text parts in `shared.__HarnessWrite[id]`, `commit` checks
 -- every digest, writes all entries (script updates, script and Folder creates, then attribute
--- sets) and restores every original on any failure, `readback` reports current digests, and
--- `clear` drops staged text.
+-- sets, then attribute removals under roots) and restores every original on any failure,
+-- `readback` reports current digests, and `clear` drops staged text.
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local RunService = game:GetService("RunService")
 
@@ -131,6 +131,17 @@ for _, request in Request.attributes or {} do
 	table.insert(attributeSets, { request = request, target = target, targetPlan = targetPlan })
 	table.insert(outcomes, outcome(request.path, status, nil))
 end
+local removals = {}
+for _, request in Request.removals or {} do
+	local status = "ready"
+	local root, cause = resolve(request.path)
+	if not root then
+		status = "removal-root-" .. tostring(cause)
+	end
+	refused = refused or status ~= "ready"
+	table.insert(removals, { request = request, root = root })
+	table.insert(outcomes, outcome(request.path, status, nil))
+end
 if refused then
 	return finish("refused", "studio-write-refused: nothing was written", outcomes)
 end
@@ -173,6 +184,27 @@ local ok, failure = pcall(function()
 			error("studio-write-readback: " .. set.request.path .. " did not keep attribute " .. name)
 		end
 	end
+	for _, removal in removals do
+		local function strip(item: Instance)
+			if item:GetAttribute("HarnessBackup") == true then
+				return
+			end
+			for _, name in removal.request.names do
+				local original = item:GetAttribute(name)
+				if original ~= nil then
+					table.insert(applied, { removal = removal, instance = item, name = name, original = original })
+					item:SetAttribute(name, nil)
+					if item:GetAttribute(name) ~= nil then
+						error("studio-write-readback: " .. removal.request.path .. " kept attribute " .. name)
+					end
+				end
+			end
+			for _, child in item:GetChildren() do
+				strip(child)
+			end
+		end
+		strip(removal.root)
+	end
 end)
 outcomes = {}
 if ok then
@@ -184,6 +216,9 @@ if ok then
 	for _, set in attributeSets do
 		table.insert(outcomes, outcome(set.request.path, "attribute-set", nil))
 	end
+	for _, removal in removals do
+		table.insert(outcomes, outcome(removal.request.path, "attributes-removed", nil))
+	end
 	return finish("committed", nil, outcomes)
 end
 
@@ -192,7 +227,10 @@ local restored = {}
 for position = #applied, 1, -1 do
 	local step = applied[position]
 	local restoredOk = pcall(function()
-		if step.attribute then
+		if step.removal then
+			step.instance:SetAttribute(step.name, step.original)
+			assert(step.instance:GetAttribute(step.name) == step.original, "attribute did not return")
+		elseif step.attribute then
 			step.instance:SetAttribute(step.attribute.request.name, step.original)
 			assert(step.instance:GetAttribute(step.attribute.request.name) == step.original, "attribute did not return")
 		elseif step.plan.entry.create then
@@ -204,7 +242,8 @@ for position = #applied, 1, -1 do
 		end
 	end)
 	restoredAll = restoredAll and restoredOk
-	restored[step.plan or step.attribute] = restoredOk
+	local key = step.plan or step.attribute or step.removal
+	restored[key] = restoredOk and restored[key] ~= false
 end
 for _, plan in plans do
 	local status, current = "untouched", nil
@@ -222,5 +261,12 @@ for _, set in attributeSets do
 		status = if restored[set] then "restored" else "restore-failed"
 	end
 	table.insert(outcomes, outcome(set.request.path, status, nil))
+end
+for _, removal in removals do
+	local status = "untouched"
+	if restored[removal] ~= nil then
+		status = if restored[removal] then "restored" else "restore-failed"
+	end
+	table.insert(outcomes, outcome(removal.request.path, status, nil))
 end
 return finish(if restoredAll then "rolled_back" else "rollback_failed", tostring(failure), outcomes)

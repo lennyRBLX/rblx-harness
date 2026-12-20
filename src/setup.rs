@@ -568,13 +568,36 @@ fn sh_quote(s: &str) -> String {
     }
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
+/// Claude Code's project folder, expanded by the hook shell. Hooks pass it as `--root`.
+const PROJECT_DIR: &str = "${CLAUDE_PROJECT_DIR}";
+/// `exe --root ${CLAUDE_PROJECT_DIR} args…` for a Claude Code hook.
+fn rooted(exe: &Path, args: &[&str]) -> Vec<String> {
+    let mut argv = vec![
+        exe.to_string_lossy().into_owned(),
+        "--root".into(),
+        PROJECT_DIR.into(),
+    ];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    argv
+}
+/// A hook argv without a leading `--root <dir>`.
+fn unrooted(mut args: Vec<String>) -> Vec<String> {
+    if args.len() >= 3 && args[1] == "--root" {
+        args.drain(1..3);
+    }
+    args
+}
 fn hook_command(argv: &[String]) -> String {
     if cfg!(windows) {
         use base64::Engine;
         let expression = format!(
             "& {}",
             argv.iter()
-                .map(|s| format!("'{}'", s.replace('\'', "''")))
+                .map(|s| if s == PROJECT_DIR {
+                    "$env:CLAUDE_PROJECT_DIR".to_string()
+                } else {
+                    format!("'{}'", s.replace('\'', "''"))
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
         );
@@ -588,7 +611,11 @@ fn hook_command(argv: &[String]) -> String {
         )
     } else {
         argv.iter()
-            .map(|s| sh_quote(s))
+            .map(|s| if s == PROJECT_DIR {
+                format!("\"{PROJECT_DIR}\"")
+            } else {
+                sh_quote(s)
+            })
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -613,18 +640,22 @@ fn hook_argv(entry: &Value) -> Option<Vec<String>> {
             .map(|x| u16::from_le_bytes([x[0], x[1]]))
             .collect();
         let expr = String::from_utf16(&words).ok()?;
-        let re = regex::Regex::new(r"'((?:[^']|'')*)'").unwrap();
+        let re = regex::Regex::new(r"'((?:[^']|'')*)'|\$env:CLAUDE_PROJECT_DIR").unwrap();
         args = re
             .captures_iter(&expr)
-            .map(|m| m[1].replace("''", "'"))
+            .map(|m| match m.get(1) {
+                Some(word) => word.as_str().replace("''", "'"),
+                None => PROJECT_DIR.to_string(),
+            })
             .collect();
     }
     Some(args)
 }
 fn installed_cleanup(entry: &Value) -> bool {
-    let Some(args) = hook_argv(entry) else {
+    let Some(full) = hook_argv(entry) else {
         return false;
     };
+    let args = unrooted(full.clone());
     let native = args.len() == 3 && (args[1] == "hook" || args[1] == "hooks") && args[2] == "coord";
     let python = args.len() == 4
         && args[1] == "-B"
@@ -634,9 +665,9 @@ fn installed_cleanup(entry: &Value) -> bool {
             .unwrap()
             .is_match(args[0].replace('\\', "/").rsplit('/').next().unwrap_or(""));
     (native || python)
-        && *entry == json!({"hooks":[{"type":"command","command":hook_command(&args),"timeout":5}]})
+        && *entry == json!({"hooks":[{"type":"command","command":hook_command(&full),"timeout":5}]})
 }
-fn coord_hooks(p: &Path, exe: &Path) -> Result<()> {
+fn coord_hooks(p: &Path, exe: &Path, claude: bool) -> Result<()> {
     let raw = text(p);
     let mut doc: Value = if raw.trim().is_empty() {
         json!({})
@@ -651,11 +682,15 @@ fn coord_hooks(p: &Path, exe: &Path) -> Result<()> {
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| anyhow!("project hooks must contain an object"))?;
-    let command = hook_command(&[
-        exe.to_string_lossy().into_owned(),
-        "hook".into(),
-        "coord".into(),
-    ]);
+    let command = hook_command(&if claude {
+        rooted(exe, &["hook", "coord"])
+    } else {
+        vec![
+            exe.to_string_lossy().into_owned(),
+            "hook".into(),
+            "coord".into(),
+        ]
+    });
     let entry = json!({"hooks":[{"type":"command","command":command,"timeout":5}]});
     let mut changed = false;
     for event in ["SubagentStop", "SessionEnd"] {
@@ -679,12 +714,13 @@ fn coord_hooks(p: &Path, exe: &Path) -> Result<()> {
 }
 const SESSION_START_TIMEOUT: u64 = 60;
 fn installed_session_start(entry: &Value) -> bool {
-    hook_argv(entry).is_some_and(|args| {
+    hook_argv(entry).is_some_and(|full| {
+        let args = unrooted(full.clone());
         args.len() == 3
             && args[1] == "hook"
             && args[2] == "session-start"
             && *entry
-                == json!({"hooks":[{"type":"command","command":hook_command(&args),"timeout":SESSION_START_TIMEOUT}]})
+                == json!({"hooks":[{"type":"command","command":hook_command(&full),"timeout":SESSION_START_TIMEOUT}]})
     })
 }
 /// Install the Claude Code SessionStart hook, replacing an earlier harness copy and keeping
@@ -703,11 +739,7 @@ fn session_start_hook(p: &Path, exe: &Path) -> Result<()> {
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| anyhow!("project hooks must contain an object"))?;
-    let command = hook_command(&[
-        exe.to_string_lossy().into_owned(),
-        "hook".into(),
-        "session-start".into(),
-    ]);
+    let command = hook_command(&rooted(exe, &["hook", "session-start"]));
     let entry =
         json!({"hooks":[{"type":"command","command":command,"timeout":SESSION_START_TIMEOUT}]});
     let arr = hm
@@ -731,6 +763,7 @@ const STUDIO_EDIT_TIMEOUT: u64 = 120;
 fn installed_studio_edit(entry: &Value) -> bool {
     entry["matcher"] == STUDIO_EDIT_MATCHER
         && hook_argv(entry).is_some_and(|args| {
+            let args = unrooted(args);
             args.len() == 4 && args[1..] == ["check", "studio", "--changed"]
         })
 }
@@ -750,12 +783,7 @@ fn studio_edit_hook(p: &Path, exe: &Path) -> Result<()> {
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| anyhow!("project hooks must contain an object"))?;
-    let command = hook_command(&[
-        exe.to_string_lossy().into_owned(),
-        "check".into(),
-        "studio".into(),
-        "--changed".into(),
-    ]);
+    let command = hook_command(&rooted(exe, &["check", "studio", "--changed"]));
     let entry = json!({"matcher": STUDIO_EDIT_MATCHER,
         "hooks":[{"type":"command","command":command,"timeout":STUDIO_EDIT_TIMEOUT}]});
     let arr = hm
@@ -773,6 +801,72 @@ fn studio_edit_hook(p: &Path, exe: &Path) -> Result<()> {
         put_json(p, &doc)?;
     }
     Ok(())
+}
+/// Replaces the harness copy of one hook entry under `event`, keeping every other entry.
+fn guard_hook(
+    p: &Path,
+    event: &str,
+    entry: Value,
+    ours: impl Fn(&Value) -> bool,
+) -> Result<()> {
+    let raw = text(p);
+    let mut doc: Value = if raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&raw)?
+    };
+    let arr = doc
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("project hooks must contain an object"))?
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("project hooks must contain an object"))?
+        .entry(event)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("project hook entries must contain hooks arrays"))?;
+    if arr.iter().any(|x| !x.is_object() || !x["hooks"].is_array()) {
+        bail!("project hook entries must contain hooks arrays");
+    }
+    let old = arr.clone();
+    arr.retain(|x| !ours(x));
+    arr.push(entry);
+    if *arr != old {
+        put_json(p, &doc)?;
+    }
+    Ok(())
+}
+/// Hook argv `[exe, (--root dir,) hook, <name>]` without the exe and root.
+fn hook_words(entry: &Value) -> Vec<String> {
+    hook_argv(entry)
+        .map(|args| unrooted(args).into_iter().skip(1).collect())
+        .unwrap_or_default()
+}
+const SPILL_READ_MATCHER: &str = "^mcp__Roblox_Studio__script_read$";
+const SPILL_MATCHER: &str = "^mcp__Roblox_Studio__(script_read|execute_luau|script_grep)$";
+/// Install the Claude Code spill guard: a PreToolUse hook that refuses whole reads of long
+/// scripts and a PostToolUse hook that deletes spill files holding Studio text.
+fn spill_hooks(p: &Path, exe: &Path) -> Result<()> {
+    let command = hook_command(&rooted(exe, &["hook", "spill-guard"]));
+    let ours = |x: &Value| hook_words(x) == ["hook", "spill-guard"];
+    for (event, matcher) in [("PreToolUse", SPILL_READ_MATCHER), ("PostToolUse", SPILL_MATCHER)] {
+        let entry = json!({"matcher": matcher,
+            "hooks":[{"type":"command","command":command,"timeout":30}]});
+        guard_hook(p, event, entry, ours)?;
+    }
+    Ok(())
+}
+/// Install the Claude Code PreToolUse hook that gives one agent at a time the Studio drive lease.
+fn drive_hook(p: &Path, exe: &Path) -> Result<()> {
+    let command = hook_command(&rooted(exe, &["hook", "drive"]));
+    let matcher = format!(
+        "^mcp__Roblox_Studio__({})$",
+        crate::coord::DRIVING_TOOLS.join("|")
+    );
+    let entry = json!({"matcher": matcher,
+        "hooks":[{"type":"command","command":command,"timeout":10}]});
+    guard_hook(p, "PreToolUse", entry, |x| hook_words(x) == ["hook", "drive"])
 }
 fn support(project: &Path, checkout: bool) -> Result<()> {
     let h = harness();
@@ -823,7 +917,7 @@ fn support(project: &Path, checkout: bool) -> Result<()> {
                     }
                 }
             }
-            coord_hooks(&hp, &exe)?;
+            coord_hooks(&hp, &exe, false)?;
         } else {
             let p = root.join("settings.json");
             let raw = text(&p);
@@ -842,9 +936,11 @@ fn support(project: &Path, checkout: bool) -> Result<()> {
                 &fs::read_to_string(h.join("anthropic/config/settings.json"))?,
             )?;
             put(&p, &merged)?;
-            coord_hooks(&p, &exe)?;
+            coord_hooks(&p, &exe, true)?;
             session_start_hook(&p, &exe)?;
             studio_edit_hook(&p, &exe)?;
+            spill_hooks(&p, &exe)?;
+            drive_hook(&p, &exe)?;
         }
         let skills = if host == "codex" {
             project.join(".agents/skills")
@@ -914,12 +1010,21 @@ fn render(project: &Path, manifest: &Value, places: &[String], assets: &[String]
             .to_string()
     };
     let gameplay = field("gameplay", "Not recorded.");
-    let summary = format!(
+    let mut summary = format!(
         "Gameplay loop: {}\n\nServices: {}\n\nControllers: {}",
         gameplay,
         field("services", "none"),
         field("controllers", "none")
     );
+    let lacks = manifest["out_of_scope"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .collect::<Vec<_>>();
+    if !lacks.is_empty() {
+        summary.push_str(&format!("\n\nOut of scope: {}", lacks.join(", ")));
+    }
     let template = fs::read_to_string(skill.join("AGENTS.md"))?
         .replace(
             "{{RULES}}",

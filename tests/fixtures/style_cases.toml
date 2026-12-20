@@ -1677,3 +1677,101 @@ remote.OnClientEvent:Connect(function(payload: unknown)
 	end
 end)
 '''
+
+[[case]]
+id = "WRIT29"
+name = "pcall_wrapped_call"
+pass = '''
+const Workspace = game:GetService("Workspace")
+const ok = pcall(function()
+	Workspace.Bindable:Fire()
+end)
+consume(ok)
+'''
+fail = '''
+const Workspace = game:GetService("Workspace")
+Workspace.Bindable:Fire()
+'''
+
+[[case]]
+id = "WRIT35"
+name = "cyclic_start_require"
+pass = '''
+local Effects = nil
+
+const m = {}
+
+-- publics
+function m:Start(): ()
+	Effects = require(script.Effects)
+	consume(Effects)
+end
+
+return m
+'''
+fail = '''
+local Effects = nil
+
+const m = {}
+
+-- publics
+function m:Stop(): ()
+	Effects = require(script.Effects)
+	consume(Effects)
+end
+
+return m
+'''
+
+[[case]]
+id = "WRIT35"
+name = "clashing_require_name"
+pass = '''
+const Workspace = game:GetService("Workspace")
+const Maps = require(Workspace.Services.Maps)
+const MapTypes = require(Workspace.Types.Maps)
+consume(Maps, MapTypes)
+'''
+fail = '''
+const Workspace = game:GetService("Workspace")
+const MapTypes = require(Workspace.Types.Maps)
+consume(MapTypes)
+'''
+
+[[case]]
+id = "WRIT41"
+name = "boolean_condition"
+pass = '''
+if isReady and hasTarget or forced then
+	finish()
+end
+'''
+fail = '''
+consume(isReady and first or second)
+'''
+
+[[case]]
+id = "WRIT47"
+name = "caught_error_rethrow"
+pass = '''
+const ok, err = pcall(consume)
+if not ok then
+	error(err, 0)
+end
+'''
+fail = '''
+const ok, err = pcall(consume)
+if not ok then
+	error(err)
+end
+'''
+
+[[case]]
+id = "WRIT31"
+name = "constraint_without_body_mover"
+pass = '''
+consume(Instance.new("RopeConstraint"))
+'''
+fail = '''
+consume(Instance.new("AlignPosition"))
+'''

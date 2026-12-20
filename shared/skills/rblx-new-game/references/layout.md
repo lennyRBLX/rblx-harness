@@ -3,6 +3,7 @@
 - Fields: `gameplay`, `places`, `services`, `controllers`, `assets`, `harness`.
 - Services/Controllers: `shared: Name, Name; Place: Name` or `none`. New names are bare PascalCase nouns, letters/digits, starting with a letter; no Service/Controller suffix. Propose detected modules first; exclude harness assets.
 - Assets: `packages`, `services`, `controllers`, or `all`. Root `manifest.json` stores choices and, later, the recorded Roblox Packages.
+- Optional `manifest.json` field `out_of_scope`: an array of short strings naming systems the game lacks. Edit it in the manifest and run `harness setup --project ROOT --from-state`; setup lists it under `## project`.
 - Install this skill nowhere inside a project. Ignore generated `.agents/`, `.codex/`, `.roblox` and Serena-owned `.serena/`. Preserve project docs and unrelated user configuration.
 
 ## Studio layout

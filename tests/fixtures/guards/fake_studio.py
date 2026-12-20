@@ -1,8 +1,10 @@
 """Fake StudioMCP for the guard tests: the studio_link fake's place, reads, commits, probes,
-package probes and transfers, the broker's `shared.__HarnessLsp` diff program, place identity,
-`return game.PlaceId`, replace_all remnant counts (a script's optional `editor` text is
-its draft), an empty part census, console output and play toggles, all over one
-state file outside the project."""
+package probes and transfers, the broker's `shared.__HarnessLsp` diff program, the
+`shared.__HarnessTree` program and attribute removals, place identity,
+`return game.PlaceId`, script line counts, replace_all remnant counts (a script's optional `editor` text is
+its draft), an empty part census, console output, play toggles and the invariants probe (a
+script or instance's optional `enabled` is its Enabled), all over one state file outside the
+project."""
 import json, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -10,6 +12,8 @@ _link = open(os.path.join(HERE, "..", "studio_link", "fake_studio.py")).read()
 exec(_link[:_link.index("\nfor line in sys.stdin:")])
 _lsp = open(os.path.join(HERE, "..", "lsp", "fake_studio.py")).read()
 exec(_lsp[_lsp.index("\ndef sync("):_lsp.index("\nfor line in sys.stdin:")])
+_tree = open(os.path.join(HERE, "..", "sec1_c", "fake_studio.py")).read()
+exec("import base64\n" + _tree[_tree.index("\nlink_commit = commit"):_tree.index("\nfor line in sys.stdin:")])
 
 def remnants(state, req):
     found = matches(state, req["path"])
@@ -21,8 +25,36 @@ def remnants(state, req):
                              for n in req["needles"]]})
 
 
-PROGRAMS = [("__HarnessRemnants", "remnants", remnants), ("shared.__HarnessLsp", "sync", sync), ("shared.__HarnessRead", "read", read),
-            ("shared.__HarnessProbe", "probe", probe), ("shared.__HarnessPackages", "packages", packages)]
+def invariants(state, req):
+    rows = []
+    for item in req["checks"]:
+        found = nodes(state, item["path"])
+        if len(found) != 1:
+            rows.append({"found": "ambiguous" if found else "missing"})
+            continue
+        row = {"found": "present"}
+        if item["kind"] == "enabled" and isinstance(found[0].get("enabled"), bool):
+            row["value"] = found[0]["enabled"]
+        elif item["kind"] == "count":
+            below = [x for x in state["scripts"] + state.get("instances", [])
+                     if x["path"].startswith(item["path"] + "/")]
+            row["value"] = len([x for x in below if item.get("class") in (None, x["class"])])
+        rows.append(row)
+    return reply({"rows": rows})
+
+
+def lines(state, req):
+    found = matches(state, req["path"])
+    if len(found) != 1:
+        return reply({"missing": "ambiguous" if found else "missing"})
+    text = found[0].get("editor", found[0]["source"])
+    count = text.count("\n") + (0 if text == "" or text.endswith("\n") else 1)
+    return reply({"lines": count})
+
+
+PROGRAMS = [("__HarnessLineCount", "lines", lines), ("__HarnessInvariants", "invariants", invariants), ("__HarnessRemnants", "remnants", remnants), ("shared.__HarnessLsp", "sync", sync), ("shared.__HarnessRead", "read", read),
+            ("shared.__HarnessProbe", "probe", probe), ("shared.__HarnessPackages", "packages", packages),
+            ("shared.__HarnessTree", "tree", tree)]
 
 
 def execute(state, code):

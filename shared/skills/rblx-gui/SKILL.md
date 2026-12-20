@@ -19,4 +19,6 @@ Inspect GUI owners, stack, devices and behavior. Create a GUI module with `write
 | Prior research scope | [coverage.md](references/coverage.md) |
 | Requested harness agents | [handoffs](../rblx-plan/references/delegation.md) |
 
+For a new or reworked plugin UI, list each state and wireframe it at the default and minimum dock sizes, then build a clickable prototype on fake data. Write plugin Luau only after the user accepts the prototype.
+
 Inspect simple text/spacing edits directly. Logs cannot prove visual acceptance.

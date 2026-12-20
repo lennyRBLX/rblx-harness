@@ -46,8 +46,8 @@ pub struct SourceFamily {
 #[derive(Clone, Debug, Default)]
 pub struct SourceCheck {
     /// Families to run; empty means correctness, replication and style. `modules` checks module
-    /// headers (WRIT66) and typed public functions (WRIT67); select it for harness-owned
-    /// modules only.
+    /// headers (WRIT66), typed public functions (WRIT67) and `any` in them (WRIT68, advisory);
+    /// select it for harness-owned modules only.
     pub families: Vec<String>,
     /// Instance paths whose scripts and descendants are checked; `None` checks every entry.
     pub selected: Option<Vec<String>>,

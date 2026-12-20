@@ -33,8 +33,8 @@ struct Diagnostics {
     /// Place name from the AGENTS.md places block; omit when the project has one place.
     #[serde(skip_serializing_if = "Option::is_none")]
     place: Option<String>,
-    /// Instance paths joined with `/` from the service, such as ServerScriptService/Main.
-    /// Omit to check every script in the place.
+    /// Instance paths joined with `/` from the service, such as ServerScriptService/Main, JSON
+    /// arrays of names, or dot paths that match one script. Omit to check every script.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 256))]
     paths: Option<Vec<String>>,
@@ -42,12 +42,17 @@ struct Diagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 500))]
     limit: Option<usize>,
+    /// Return only diagnostics that are not in the session baseline, and fail only on new
+    /// errors. Rows carry `new` whenever a baseline is held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_only: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum SymbolKind {
-    /// Symbols across the place matching query.
+    /// Symbols across the place matching query, after the scripts whose name contains it
+    /// (with their line counts).
     Workspace,
     /// The outline of one script.
     Document,
@@ -205,7 +210,11 @@ impl Harness {
     ) -> CallToolResult {
         let root = self.root.clone();
         native_call(move || {
-            let result = lsp::query(&root, tool, serde_json::to_value(input)?)?;
+            let mut args = serde_json::to_value(input)?;
+            if tool == "diagnostics" {
+                args["baseline_keys"] = serde_json::json!([lsp::session_key()]);
+            }
+            let result = lsp::query(&root, tool, args)?;
             let failed = failed(&result);
             reply::<LspReport>(result, failed)
         })
@@ -218,7 +227,9 @@ impl Harness {
     /// Use after editing a script in Studio, or when a type error is reported, to see type
     /// errors and Luau lints for chosen scripts or the whole place. The place's luau-lsp server
     /// reads every script from the open Studio; requires resolve through the companion plugin's
-    /// tree. Returns located diagnostics by instance path, as a tool error when any is an error.
+    /// tree. Returns located diagnostics by instance path, each marked `new` against the session
+    /// baseline when one is held, as a tool error when any is an error (with new_only, any new
+    /// error).
     #[tool(
         annotations(
             read_only_hint = true,
@@ -230,7 +241,8 @@ impl Harness {
     )]
     async fn lsp_diagnostics(&self, Parameters(input): Parameters<Diagnostics>) -> CallToolResult {
         self.lsp_call("diagnostics", input, |r| {
-            r["errors"].as_u64().unwrap_or(0) > 0
+            let key = if r["new_only"] == true { "new_errors" } else { "errors" };
+            r[key].as_u64().unwrap_or(0) > 0
         })
         .await
     }

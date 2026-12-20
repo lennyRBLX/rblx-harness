@@ -1,31 +1,45 @@
 -- Publishes bytes under a Studio test driver for paged collection.
-local HttpService = game:GetService("HttpService")
-local RunService = game:GetService("RunService")
+const PUBLICATION_ATTRIBUTE = "Publication"
+const VERSION_ATTRIBUTE = "Version"
+const MAX_BYTES = 16 * 1024 * 1024
+const BYTES_ATTRIBUTE = "Bytes"
+const PAGE_BYTES = 32768
 
-local PAGE_BYTES = 32768
-local MAX_BYTES = 16 * 1024 * 1024
+const HttpService = game:GetService("HttpService")
+const RunService = game:GetService("RunService")
 
-local Artifact = {}
+const m = {}
+
+-- publics
 
 -- Publish an immutable run under the driver, which owns its lifetime.
-function Artifact.Write(driver: Instance, run: string, value: string): ()
+function m.Write(driver: Instance, run: string, value: string): ()
 	assert(RunService:IsStudio(), "Studio only")
 	assert(#run > 0 and #run <= 96 and string.match(run, "^[%w_.:%-]+$"), "invalid artifact run ID")
 	assert(#value <= MAX_BYTES, "artifact exceeds 16 MiB")
 
 	local artifacts = driver:FindFirstChild("Artifacts")
-	assert(not artifacts or artifacts:IsA("Folder"), "Artifacts must be a Folder")
-	assert(not artifacts or not artifacts:FindFirstChild(run), "artifact run already exists")
+	if artifacts then
+		assert(artifacts:IsA("Folder"), "Artifacts must be a Folder")
+		assert(not artifacts:FindFirstChild(run), "artifact run already exists")
+	end
 
-	local entry = Instance.new("Folder")
+	const entry = Instance.new("Folder")
 	entry.Name = run
-	entry:SetAttribute("Version", 1)
-	entry:SetAttribute("Bytes", #value)
-	entry:SetAttribute("Publication", HttpService:GenerateGUID(false))
+	const ok, err = pcall(function()
+		entry:SetAttribute(VERSION_ATTRIBUTE, 1)
+		entry:SetAttribute(BYTES_ATTRIBUTE, #value)
+		entry:SetAttribute(PUBLICATION_ATTRIBUTE, HttpService:GenerateGUID(false))
+	end)
+	if not ok then
+		error(err, 0)
+	end
+
 	for offset = 1, #value, PAGE_BYTES do
-		local page = Instance.new("StringValue")
+		const page = Instance.new("StringValue")
+		const bytes = string.sub(value, offset, offset + PAGE_BYTES - 1)
 		page.Name = tostring(math.ceil(offset / PAGE_BYTES))
-		page.Value = string.gsub(string.sub(value, offset, offset + PAGE_BYTES - 1), ".", function(byte)
+		page.Value = string.gsub(bytes, ".", function(byte)
 			return string.format("%02x", string.byte(byte))
 		end)
 		page.Parent = entry
@@ -41,4 +55,4 @@ function Artifact.Write(driver: Instance, run: string, value: string): ()
 	end
 end
 
-return Artifact
+return m

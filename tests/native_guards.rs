@@ -127,6 +127,20 @@ const COMMANDS: &[Case] = &[
         Accept::Codes(&[0]),
     ),
     (
+        "hook spill-guard (unranged script_read)",
+        |_| {
+            let event = json!({"hook_event_name": "PreToolUse",
+                "tool_name": "mcp__Roblox_Studio__script_read",
+                "tool_input": {"target_file": "game.ReplicatedStorage.Modules.Sentinel",
+                               "studio_id": "fake", "datamodel_type": "Edit"}});
+            Invocation::Cli(
+                vec!["hook".into(), "spill-guard".into()],
+                Some(event.to_string()),
+            )
+        },
+        Accept::Codes(&[0]),
+    ),
+    (
         "studio census",
         |_| cli(&["studio", "census", "--studio-id", "fake"]),
         Accept::Codes(&[0]),
@@ -352,6 +366,82 @@ const COMMANDS: &[Case] = &[
             )
         },
         Accept::Codes(&[0]),
+    ),
+    (
+        "studio attributes audit",
+        |_| {
+            cli(&[
+                "studio",
+                "attributes",
+                "audit",
+                "--path",
+                "ReplicatedStorage",
+                "--studio-id",
+                "fake",
+            ])
+        },
+        Accept::Codes(&[0]),
+    ),
+    (
+        "studio backup",
+        |_| {
+            cli(&[
+                "studio",
+                "backup",
+                "ReplicatedStorage/Modules",
+                "--label",
+                "sentinel",
+                "--studio-id",
+                "fake",
+            ])
+        },
+        Accept::Codes(&[0]),
+    ),
+    (
+        "studio checkpoint compare",
+        |_| {
+            cli(&[
+                "studio",
+                "checkpoint",
+                "compare",
+                "--label",
+                "sentinel",
+                "--studio-id",
+                "fake",
+            ])
+        },
+        Accept::Codes(&[0]),
+    ),
+    (
+        "studio checkpoint restore",
+        |_| {
+            cli(&[
+                "studio",
+                "checkpoint",
+                "restore",
+                "--label",
+                "sentinel",
+                "--studio-id",
+                "fake",
+            ])
+        },
+        Accept::Codes(&[0]),
+    ),
+    (
+        "studio models pull (holds scripts)",
+        |_| {
+            cli(&[
+                "studio",
+                "models",
+                "pull",
+                "ReplicatedStorage/Modules",
+                "--out",
+                ".harness/models/Modules.rbxm",
+                "--studio-id",
+                "fake",
+            ])
+        },
+        Accept::Codes(&[2]),
     ),
 ];
 

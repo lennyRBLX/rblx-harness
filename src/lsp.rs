@@ -199,13 +199,19 @@ pub fn changes(project: &Path, key: &str, place: Option<&str>) -> Result<Value> 
     request(project, json!({"op": "changes", "key": key, "place": place}))
 }
 
-/// Rule findings for `paths` in `place`, run inside the broker over its cached copy of the
-/// place. Only findings cross the socket.
-pub fn rules(project: &Path, place: &str, paths: &[String], families: &[String]) -> Result<Value> {
-    request(
-        project,
-        json!({"op": "rules", "place": place, "paths": paths, "families": families}),
-    )
+/// Rule findings run inside the broker over its cached copy of a place. `args` holds `place`,
+/// `paths` in any instance-path form, `families`, optional `baseline_keys` and `loose_dots`;
+/// the reply lists `resolved` and `missing`, and with a baseline held under one of the keys
+/// marks each finding `new`. Only findings cross the socket.
+pub fn rules(project: &Path, args: Value) -> Result<Value> {
+    let mut request = args;
+    request["op"] = json!("rules");
+    self::request(project, request)
+}
+
+/// Resolves instance-path specs against `place`'s scripts and their ancestors.
+pub fn resolve(project: &Path, place: &str, paths: &[String]) -> Result<Value> {
+    request(project, json!({"op": "resolve", "place": place, "paths": paths}))
 }
 
 /// Refuses before any broker starts when AGENTS.md maps no place.
@@ -329,7 +335,8 @@ fn layout_category(path: &str) -> Option<&'static str> {
 /// the open place, each with the top-level symbols the language server reports. Never fails;
 /// an unreachable place returns its status and the reason.
 pub fn studio_layout(project: &Path, place: &str) -> Value {
-    let args = json!({"place": place, "kind": "workspace", "query": "", "limit": 500});
+    let args = json!({"place": place, "kind": "workspace", "query": "", "limit": 500,
+                      "script_lines": true});
     let result = match query(project, "symbols", args) {
         Ok(result) => result,
         Err(error) => {
@@ -340,6 +347,16 @@ pub fn studio_layout(project: &Path, place: &str) -> Value {
     };
     let mut groups: std::collections::BTreeMap<&str, std::collections::BTreeMap<String, Vec<Value>>> =
         Default::default();
+    let mut lines = std::collections::BTreeMap::new();
+    for script in result["scripts"].as_array().into_iter().flatten() {
+        let Some(path) = script["path"].as_str() else {
+            continue;
+        };
+        lines.insert(path.to_string(), script["lines"].clone());
+        if let Some(category) = layout_category(path) {
+            groups.entry(category).or_default().entry(path.to_string()).or_default();
+        }
+    }
     for row in result["items"].as_array().into_iter().flatten() {
         let Some(path) = row["path"].as_str() else {
             continue;
@@ -364,7 +381,8 @@ pub fn studio_layout(project: &Path, place: &str) -> Value {
             .into_iter()
             .map(|(path, symbols)| {
                 let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                json!({"name": name, "path": path, "symbols": symbols})
+                let lines = lines.get(&path).cloned().unwrap_or(Value::Null);
+                json!({"name": name, "path": path, "lines": lines, "symbols": symbols})
             })
             .collect();
         out[category] = json!(rows);

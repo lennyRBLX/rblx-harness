@@ -6,7 +6,11 @@ use super::server::LspChild;
 use crate::studio_link::{BatchEntry, BatchResult, BatchStatus};
 use anyhow::{anyhow, bail, ensure, Result};
 use serde_json::{json, Map, Value};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+};
 
 pub struct Cx<'a> {
     pub server: &'a LspChild,
@@ -14,6 +18,9 @@ pub struct Cx<'a> {
     pub root: &'a Path,
     /// Writes a script batch to Studio in one commit.
     pub write: &'a mut dyn FnMut(&[BatchEntry]) -> Result<BatchResult>,
+    /// Each script's digest and text at the session baseline, when one is held. Diagnostics
+    /// mark each row `new` against the diagnostics of the baseline texts.
+    pub baseline: Option<&'a BTreeMap<String, (String, Arc<str>)>>,
 }
 
 const SYMBOL_KINDS: [&str; 26] = [
@@ -80,6 +87,8 @@ fn kind_name(table: &[&str], kind: &Value) -> Value {
 }
 
 pub fn run(tool: &str, args: &Value, cx: &mut Cx) -> Result<Value> {
+    let resolved = resolve_paths(args, cx.docs)?;
+    let args = &resolved;
     match tool {
         "diagnostics" => diagnostics(args, cx),
         "symbols" => symbols(args, cx),
@@ -88,6 +97,33 @@ pub fn run(tool: &str, args: &Value, cx: &mut Cx) -> Result<Value> {
         "edit" => edit(args, cx),
         other => bail!("unknown-tool: {other}"),
     }
+}
+
+/// Rewrites `path` and `paths` to the open documents' instance paths: a JSON array, a `/` path
+/// or an unambiguous dot path.
+fn resolve_paths(args: &Value, docs: &Docs) -> Result<Value> {
+    let mut out = args.clone();
+    let one = |text: &str| -> Result<String> {
+        match paths::parse_spec(text)? {
+            paths::PathSpec::Exact(path) => Ok(path),
+            spec => {
+                let known = docs.open.keys().chain(docs.ambiguous.iter()).map(String::as_str);
+                paths::resolve(&spec, known).map_err(|e| anyhow!("bad-path: {e:#}"))
+            }
+        }
+    };
+    if let Some(text) = args["path"].as_str() {
+        out["path"] = json!(one(text)?);
+    }
+    if let Some(list) = args["paths"].as_array() {
+        let mut resolved = Vec::new();
+        for item in list {
+            let text = item.as_str().ok_or_else(|| anyhow!("bad-request: paths holds strings"))?;
+            resolved.push(json!(one(text)?));
+        }
+        out["paths"] = json!(resolved);
+    }
+    Ok(out)
 }
 
 fn str_arg<'v>(args: &'v Value, key: &str) -> Option<&'v str> {
@@ -231,8 +267,70 @@ fn diagnostic_row(cx: &Cx, path: &str, item: &Value) -> Value {
     row
 }
 
+/// Match key of one diagnostic: script, code (or severity) and normalized line text.
+fn diagnostic_key(path: &str, text: &str, item: &Value) -> (String, String, String) {
+    let code = match &item["code"] {
+        Value::Null => item["severity"].to_string(),
+        code => code.to_string(),
+    };
+    let line = item["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+    (path.to_string(), code, paths::normalized_line(text, line))
+}
+
+/// Diagnostics of `paths` with every script changed since the baseline set back to its
+/// baseline text, as match keys with counts. The documents are restored before returning.
+fn baseline_keys(
+    cx: &mut Cx,
+    baseline: &BTreeMap<String, (String, Arc<str>)>,
+    paths: &[String],
+) -> Result<HashMap<(String, String, String), usize>> {
+    let changed: Vec<String> = cx
+        .docs
+        .open
+        .iter()
+        .filter(|(path, doc)| baseline.get(*path).is_some_and(|(digest, _)| *digest != doc.digest))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let swap = |cx: &mut Cx, path: &str, text: &str| -> Result<()> {
+        let doc = cx.docs.open.get_mut(path).expect("open document");
+        doc.version += 1;
+        cx.server.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": paths::script_uri(cx.root, path), "version": doc.version},
+                "contentChanges": [{"text": text}]
+            }),
+        )
+    };
+    let mut swapped = Vec::new();
+    let mut pulled = (|| -> Result<HashMap<(String, String, String), usize>> {
+        for path in &changed {
+            swap(cx, path, &baseline[path].1)?;
+            swapped.push(path.clone());
+        }
+        let mut keys = HashMap::new();
+        for path in paths {
+            let Some((_, text)) = baseline.get(path) else {
+                continue;
+            };
+            for item in pull(cx, path)? {
+                *keys.entry(diagnostic_key(path, text, &item)).or_insert(0) += 1;
+            }
+        }
+        Ok(keys)
+    })();
+    for path in &swapped {
+        let text = Arc::clone(&cx.docs.open[path].text);
+        if let Err(error) = swap(cx, path, &text) {
+            pulled = Err(error);
+        }
+    }
+    pulled
+}
+
 fn diagnostics(args: &Value, cx: &mut Cx) -> Result<Value> {
     let max = limit(args, 100, 500);
+    let new_only = args["new_only"] == true;
     let explicit: Option<Vec<String>> = args["paths"].as_array().map(|paths| {
         paths
             .iter()
@@ -249,30 +347,90 @@ fn diagnostics(args: &Value, cx: &mut Cx) -> Result<Value> {
         }
         None => cx.docs.open.keys().cloned().collect(),
     };
-    let (mut errors, mut warnings, mut total) = (0, 0, 0);
-    let mut items = Vec::new();
+    let mut current = Vec::new();
     for path in &paths {
         for item in pull(cx, path)? {
-            total += 1;
-            match item["severity"].as_u64() {
-                Some(1) => errors += 1,
-                Some(2) => warnings += 1,
-                _ => {}
-            }
-            if items.len() < max {
-                items.push(diagnostic_row(cx, path, &item));
-            }
+            current.push((path.clone(), item));
         }
     }
+    let unchanged = |baseline: &BTreeMap<String, (String, Arc<str>)>| {
+        cx.docs
+            .open
+            .iter()
+            .all(|(path, doc)| baseline.get(path).is_none_or(|(digest, _)| *digest == doc.digest))
+    };
+    let mut old = match cx.baseline {
+        // Nothing changed since the baseline: every current diagnostic is old.
+        Some(baseline) if unchanged(baseline) => {
+            let mut keys = HashMap::new();
+            for (path, item) in &current {
+                if baseline.contains_key(path) {
+                    let key = diagnostic_key(path, &cx.docs.open[path].text, item);
+                    *keys.entry(key).or_insert(0) += 1;
+                }
+            }
+            Some(keys)
+        }
+        Some(baseline) => Some(baseline_keys(cx, baseline, &paths)?),
+        None => None,
+    };
+    let (mut errors, mut warnings, mut total) = (0, 0, 0);
+    let (mut new_errors, mut old_errors, mut old_total) = (0, 0, 0);
+    let mut items = Vec::new();
+    for (path, item) in &current {
+        let is_error = item["severity"].as_u64() == Some(1);
+        total += 1;
+        match item["severity"].as_u64() {
+            Some(1) => errors += 1,
+            Some(2) => warnings += 1,
+            _ => {}
+        }
+        let new = match old.as_mut() {
+            Some(old) => {
+                let key = diagnostic_key(path, &cx.docs.open[path].text, item);
+                match old.get_mut(&key) {
+                    Some(count) if *count > 0 => {
+                        *count -= 1;
+                        false
+                    }
+                    _ => true,
+                }
+            }
+            None => true,
+        };
+        if new {
+            new_errors += usize::from(is_error);
+        } else {
+            old_errors += usize::from(is_error);
+            old_total += 1;
+        }
+        if items.len() < max && (new || !new_only) {
+            let mut row = diagnostic_row(cx, path, item);
+            if cx.baseline.is_some() {
+                row["new"] = json!(new);
+            }
+            items.push(row);
+        }
+    }
+    let shown = if new_only { total - old_total } else { total };
     let mut out = json!({
         "status": if total == 0 { "clean" } else { "diagnostics" },
         "checked": paths.len(),
         "errors": errors,
         "warnings": warnings,
         "total": total,
-        "truncated": total > items.len(),
+        "new_errors": new_errors,
+        "truncated": shown > items.len(),
         "items": items,
     });
+    out["baseline"] = if cx.baseline.is_some() {
+        json!({"status": "held", "errors": old_errors, "findings": old_total})
+    } else {
+        json!({"status": "none"})
+    };
+    if new_only {
+        out["new_only"] = json!(true);
+    }
     if explicit.is_none() && !cx.docs.ambiguous.is_empty() {
         out["ambiguous"] = json!(cx.docs.ambiguous);
     }
@@ -347,13 +505,18 @@ fn symbols(args: &Value, cx: &mut Cx) -> Result<Value> {
             let result = cx
                 .server
                 .request("workspace/symbol", json!({"query": query}))?;
-            result
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|item| symbol_row(cx, item, None, 0))
-                .filter(|row| row["path"].is_string())
-                .collect()
+            // The server indexes declarations, not script names: a module whose table is a
+            // local named otherwise is found only by its instance name.
+            let mut rows = script_rows(cx.docs, query);
+            rows.extend(
+                result
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|item| symbol_row(cx, item, None, 0))
+                    .filter(|row| row["path"].is_string()),
+            );
+            rows
         }
         "document" => {
             let path = path_arg(args)?;
@@ -395,12 +558,67 @@ fn symbols(args: &Value, cx: &mut Cx) -> Result<Value> {
         }
     };
     let total = rows.len();
-    Ok(json!({
+    let mut out = json!({
         "kind": kind,
         "total": total,
         "truncated": total > max,
         "items": rows.into_iter().take(max).collect::<Vec<_>>(),
-    }))
+    });
+    if kind == "workspace" && args["script_lines"] == true {
+        out["scripts"] = cx
+            .docs
+            .open
+            .iter()
+            .map(|(path, doc)| json!({"path": path, "lines": line_count(&doc.text)}))
+            .collect();
+    }
+    Ok(out)
+}
+
+/// A raw instance name from its `%XX`-escaped path segment.
+fn unescape(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = segment.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn line_count(text: &str) -> usize {
+    text.lines().count()
+}
+
+/// One row per open script whose name contains `query`, ignoring case, with its line count.
+/// An empty query matches no script.
+fn script_rows(docs: &Docs, query: &str) -> Vec<Value> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let needle = query.to_lowercase();
+    docs.open
+        .iter()
+        .filter_map(|(path, doc)| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let decoded = unescape(name);
+            decoded.to_lowercase().contains(&needle).then(|| {
+                let kind = if doc.class_name == "ModuleScript" { "module" } else { "file" };
+                json!({"path": path, "line": 1, "column": 1, "name": decoded, "kind": kind,
+                       "detail": doc.class_name, "lines": line_count(&doc.text)})
+            })
+        })
+        .collect()
 }
 
 // ---- navigate ----

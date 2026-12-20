@@ -32,14 +32,15 @@ project file and return its path. A failure is a tool error naming the cause and
 Groups, each with its job, when to use it, its tools in order, what it returns, and the \
 better tool nearby:
 - Find code: at the start of work and before adding a system. project_inspect lists places, \
-services and controllers, and with a place adds its Studio scripts and top-level symbols. To \
+services and controllers, and with a place adds its Studio scripts with line counts and \
+top-level symbols. To \
 find a helper or type use lsp_symbols; to read lines use the Studio MCP's script_read.
 - Create code: when a new service, controller, GUI, module or script is needed. \
 write_boilerplate returns the new script's path. For type and data edits use `harness types \
 write`.
-- Check code: after an edit, before review. lsp_diagnostics returns type errors and lints; \
-performance_audit returns static performance findings by rule ID for Studio scripts. For correctness, \
-replication and style use `harness check studio --only FAMILIES`.
+- Check code: after an edit, before review. performance_audit returns static performance \
+findings by rule ID for Studio scripts. For type errors and lints use lsp_diagnostics; for \
+correctness, replication and style use `harness check studio --only FAMILIES`.
 - Language server: for scripts in an open Studio place, by instance path and 1-based line \
 and column. lsp_diagnostics returns type errors and lints; lsp_symbols finds declarations and \
 outlines; lsp_navigate follows definitions, references, calls and requires; lsp_inspect reads \
@@ -58,7 +59,8 @@ microprofiler_snapshot saves a bounded capture as viewer-data and HTML and retur
 paths; studio_stats samples memory and counters for trends.
 - Studio connector calls, in these groups and through the Studio MCP: keep each under 40 \
 seconds and start longer work in a spawned thread. Read live state from Instances or the hot \
-reload bridge, never from a connector require, which returns a fresh module copy.
+reload bridge, never from a connector require, which returns a separate copy that may predate \
+your last edit.
 - Saved profiles: once a capture file exists. profile_frames finds spikes and marker windows, \
 profile_flamegraph or script_hotspots attribute time, profile_memory reads memory, \
 microprofiler_scopes explains engine labels. Each returns numbers with units and frame IDs.";
@@ -78,7 +80,8 @@ fn reply<T: DeserializeOwned>(value: Value, failed: bool) -> Result<CallToolResu
 #[serde(deny_unknown_fields)]
 struct ProjectInspect {
     /// Place name from the AGENTS.md places block. When set, the result adds that place's
-    /// services, controllers and modules from the open Studio with their top-level symbols.
+    /// services, controllers and modules from the open Studio with their line counts and
+    /// top-level symbols.
     #[schemars(length(min = 1, max = 128))]
     place: Option<String>,
 }
@@ -185,7 +188,7 @@ impl Harness {
 
     /// Use at the start of work in a project, or before adding a service or controller, to learn
     /// its places and existing systems. Name a place to add its services, controllers and
-    /// modules from the open Studio with their top-level symbols; for one symbol use
+    /// modules from the open Studio with their line counts and top-level symbols; for one symbol use
     /// lsp_symbols. Returns places, services and controllers with scope and path, and the
     /// services and controllers the harness can install.
     #[tool(
@@ -261,6 +264,10 @@ impl Harness {
             collector.feed(&fs::read_to_string(file)?);
             let records = collector
                 .finish()
+                .map_err(|e| match e.to_string().as_str() {
+                    "missing output" => anyhow::anyhow!("missing output{}", buffer::missing_hint(side)),
+                    _ => e,
+                })
                 .context("check the saved log, side, script and run")?;
             let passed = records.iter().all(|r| r.result.status == "pass");
             let recorded: Vec<(String, String)> = records
@@ -317,6 +324,19 @@ pub(crate) fn tools() -> Vec<(String, String)> {
         .collect();
     tools.sort();
     tools
+}
+
+/// `harness mcp --list`: the server instructions and each tool as clients see it.
+pub(crate) fn listing() -> Value {
+    let router = Harness::tool_router() + Harness::profiling_tools() + Harness::lsp_tools();
+    let mut tools: Vec<_> = router.list_all();
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    json!({
+        "server": {"name": "rblx-harness", "version": env!("CARGO_PKG_VERSION"),
+                   "build": crate::version()},
+        "instructions": INSTRUCTIONS,
+        "tools": tools,
+    })
 }
 
 pub(crate) fn serve(root: PathBuf) -> Result<i32> {

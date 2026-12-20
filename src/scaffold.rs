@@ -18,8 +18,10 @@ const MODULE_HELP: &str = r#"Usage:
 
 --test creates a disabled test driver in that Studio under ServerScriptService.Tests or
 StarterPlayer.StarterPlayerScripts.Tests in one batch commit, and pushes TestSupport beside it
-when absent. Modes are Fix, Diagnose, Measure and LIVE. The Studio's PlaceId must match the
-AGENTS.md `## places` entry for --place."#;
+when absent. Modes are Fix, Diagnose, Measure and LIVE. LIVE creates a server and client pair
+of the same name, one under each Tests folder, that pass `check studio`; omit --side. Each
+created script's digest is printed for `studio source persist`. The Studio's PlaceId must
+match the AGENTS.md `## places` entry for --place."#;
 const SERVER_ENTRY: &str = r#"const ServerScriptService = game:GetService("ServerScriptService")
 const ReplicatedStorage = game:GetService("ReplicatedStorage")
 const Players = game:GetService("Players")
@@ -106,7 +108,7 @@ if not ENABLED or not RunService:IsStudio() then
 end
 
 local Runner = require(script.Parent.TestSupport.Runner)
-Runner.run(script, {{
+Runner.RunAsync(script, {{
     id = "{id}", -- One question; new question needs a new ID.
     timeout = 30,
     setup = function(context)
@@ -120,6 +122,27 @@ Runner.run(script, {{
         context:check(false, "test question and stopping condition required")
     end,
 }})
+"#;
+const LIVE_FRAME: &str = r#"-- {spec} {half} half: state one question and its stopping condition.
+-- Set RunId on both halves in stopped Edit, enable the pair, then playtest.
+const RUN_ID_ATTRIBUTE = "RunId"
+
+const RunService = game:GetService("RunService")
+
+const Runner = require(script.Parent.TestSupport.Runner)
+
+if not RunService:IsStudio() or not script:GetAttribute(RUN_ID_ATTRIBUTE) then
+	return
+end
+
+Runner.RunAsync(script, {
+	id = "{spec}.{Half}",
+	timeout = 60,
+	workload = function(context)
+		-- Drive the scenario and stop on the acceptance condition.
+		context:check(false, "test question and stopping condition required")
+	end,
+})
 "#;
 const FIELDS: &[&str] = &[
     "gameplay",
@@ -544,7 +567,17 @@ fn emit(root: &Path) -> Result<i32> {
         bail!("rblx-harness submodule is absent; run harness dependency setup --yes")
     }
     ignore(&root)?;
-    let manifest = sorted(json!({"schema":1,"gameplay":state["gameplay"],"places":ps,"services":state["services"],"controllers":state["controllers"],"assets":a,"harness":harness}));
+    // Emit rebuilds the interview fields and keeps every other top-level field, such as
+    // `out_of_scope` or recorded `packages`.
+    let mut manifest = json!({"schema":1,"gameplay":state["gameplay"],"places":ps,"services":state["services"],"controllers":state["controllers"],"assets":a,"harness":harness});
+    if let Value::Object(fields) = &state {
+        for (key, value) in fields {
+            if manifest.get(key).is_none() {
+                manifest[key] = value.clone();
+            }
+        }
+    }
+    let manifest = sorted(manifest);
     json_put(&root.join("manifest.json"), &manifest)?;
     if harness {
         let args = [
@@ -751,23 +784,20 @@ fn refused_name(n: &str) -> i32 {
     2
 }
 fn test_text(spec: &str) -> String {
-    let live = spec.starts_with("LIVE.");
-    let mut text = frame(BOILER, "TEST_FRAME");
-    if live {
-        text = text
-            .replace(
-                "local RunService = game:GetService(\"RunService\")",
-                "local STAGING_PLACE_ID = 0",
-            )
-            .replace(
-                "not RunService:IsStudio()",
-                "game.PlaceId ~= STAGING_PLACE_ID or STAGING_PLACE_ID == 0",
-            );
-    }
-    text.replace("{what}","state one question and its stopping condition").replace("{how}",if live{"Set the staging PlaceId, RunId and confirmed Ready before an authorized staging run."}else{"In stopped Edit set RunId and confirmed Ready, enable, then MCP Play; collect with studio output."}).replace("{id}",spec).replace("{{","{").replace("}}","}")
+    frame(BOILER, "TEST_FRAME").replace("{what}","state one question and its stopping condition").replace("{how}","In stopped Edit set RunId and confirmed Ready, enable, then MCP Play; collect with studio output.").replace("{id}",spec).replace("{{","{").replace("}}","}")
 }
-/// `module --test` against Studio: one batch creates the Tests folder when absent and the
-/// driver script; TestSupport is pushed beside it when absent. Nothing is written to disk.
+/// One half of a LIVE pair. Both halves pass `check studio`; they run only in a Studio
+/// playtest after an agent sets `RunId` on them.
+fn live_text(spec: &str, half: &str) -> String {
+    LIVE_FRAME
+        .replace("{spec}", spec)
+        .replace("{half}", &half.to_lowercase())
+        .replace("{Half}", half)
+}
+/// `module --test` against Studio: one batch creates the Tests folders when absent and the
+/// driver scripts; TestSupport is pushed beside each when absent. A LIVE test is a pair: a
+/// Script under ServerScriptService.Tests and a LocalScript under the client Tests folder, both
+/// named after the test. Prints each script's digest. Nothing is written to disk.
 fn test_module_studio(
     root: &Path,
     spec: &str,
@@ -790,39 +820,61 @@ fn test_module_studio(
     if !safe(place) || !matches!(side, None | Some("server") | Some("client")) {
         return Ok(refused_name(place));
     }
-    let side = side.unwrap_or("server");
-    let (tests, class_name, parent): (&str, &str, &[&str]) = if side == "server" {
-        (organize::SERVER_TESTS, "Script", &["ServerScriptService", "Tests"])
+    let live = spec.starts_with("LIVE.");
+    if live && side.is_some() {
+        println!("create_boilerplate: REFUSED\n\n{spec}|DEBUG2|LIVE creates a server and client pair|omit --side");
+        return Ok(2);
+    }
+    const SERVER: (&str, &str, &[&str]) =
+        (organize::SERVER_TESTS, "Script", &["ServerScriptService", "Tests"]);
+    const CLIENT: (&str, &str, &[&str]) = (
+        organize::CLIENT_TESTS,
+        "LocalScript",
+        &["StarterPlayer", "StarterPlayerScripts", "Tests"],
+    );
+    // (Tests folder, class, parent names, source) per script to create.
+    let halves: Vec<(&str, &str, &[&str], String)> = if live {
+        vec![
+            (SERVER.0, SERVER.1, SERVER.2, live_text(spec, "Server")),
+            (CLIENT.0, CLIENT.1, CLIENT.2, live_text(spec, "Client")),
+        ]
+    } else if side == Some("client") {
+        vec![(CLIENT.0, CLIENT.1, CLIENT.2, test_text(spec))]
     } else {
-        (
-            organize::CLIENT_TESTS,
-            "LocalScript",
-            &["StarterPlayer", "StarterPlayerScripts", "Tests"],
-        )
+        vec![(SERVER.0, SERVER.1, SERVER.2, test_text(spec))]
     };
     let expected = organize::mapped_place_id(root, place)?;
     let mut rpc = StudioRpc::new(mcp_cmd, 120)?;
     let studio = organize::select_studio(&mut rpc, expected, Some(studio_id))?;
     rpc.set_target(&studio);
     rpc.set_datamodel("Edit");
-    let path = format!("{tests}/{}", crate::studio_write::escape_segment(spec));
-    let support = format!("{tests}/TestSupport");
-    let probes = organize::probe(
-        &mut rpc,
-        &[tests.to_string(), path.clone(), support.clone()],
-        expected,
-    )?;
+    let script_path = |tests: &str| format!("{tests}/{}", crate::studio_write::escape_segment(spec));
+    let mut paths = Vec::new();
+    for (tests, ..) in &halves {
+        paths.extend([tests.to_string(), script_path(tests), format!("{tests}/TestSupport")]);
+    }
+    let probes = organize::probe(&mut rpc, &paths, expected)?;
     let present = |p: &str| probes.get(p).is_some_and(|e| e.status != "missing");
-    if present(&path) {
-        println!("create_boilerplate: REFUSED|test exists; preserve source and edit explicitly");
+    if let Some((tests, ..)) = halves.iter().find(|(tests, ..)| present(&script_path(tests))) {
+        println!(
+            "create_boilerplate: REFUSED|test exists at {}; preserve source and edit explicitly",
+            script_path(tests)
+        );
         return Ok(2);
     }
     let mut batch = Vec::new();
     let mut attributes = Vec::new();
-    if !present(tests) {
+    for (tests, ..) in &halves {
+        if present(tests) {
+            if probes[*tests].class_name.as_deref() != Some("Folder") {
+                println!("create_boilerplate: REFUSED|{tests} is not a Folder");
+                return Ok(2);
+            }
+            continue;
+        }
         let (grand, _) = tests.rsplit_once('/').unwrap();
         batch.push(BatchEntry {
-            instance_path: tests.into(),
+            instance_path: tests.to_string(),
             expected_digest: None,
             new_text: String::new(),
             create: Some(Create {
@@ -831,44 +883,51 @@ fn test_module_studio(
             }),
         });
         attributes.push(SetAttribute {
-            instance_path: tests.into(),
+            instance_path: tests.to_string(),
             name: organize::MANAGED.into(),
             value: AttributeValue::Bool(true),
         });
         attributes.push(SetAttribute {
-            instance_path: tests.into(),
+            instance_path: tests.to_string(),
             name: organize::PLACE.into(),
             value: AttributeValue::String(place.into()),
         });
-    } else if probes[tests].class_name.as_deref() != Some("Folder") {
-        println!("create_boilerplate: REFUSED|{tests} is not a Folder");
-        return Ok(2);
     }
-    batch.push(BatchEntry {
-        instance_path: path.clone(),
-        expected_digest: None,
-        new_text: test_text(spec),
-        create: Some(Create {
-            class_name: class_name.into(),
-            parent: tests.into(),
-        }),
-    });
+    for (tests, class_name, _, text) in &halves {
+        batch.push(BatchEntry {
+            instance_path: script_path(tests),
+            expected_digest: None,
+            new_text: text.clone(),
+            create: Some(Create {
+                class_name: class_name.to_string(),
+                parent: tests.to_string(),
+            }),
+        });
+    }
     organize::commit(&mut rpc, &batch, &attributes)?;
-    let mut pushed = "present".to_string();
-    if !present(&support) {
-        let harness = crate::gates::harness_root();
-        let packages = crate::transfer::discover(&harness)?;
-        let package = crate::transfer::resolve(&packages, "TestSupport")?.clone();
-        let parent: Vec<String> = parent.iter().map(|s| s.to_string()).collect();
-        let revision = crate::transfer::revision(&harness);
-        let mut transport = organize::RpcTransport {
-            rpc: &mut rpc,
-            studio_id: studio.clone(),
-        };
-        organize::push_package(&mut transport, &package, &parent, &revision)?;
-        pushed = "pushed".into();
+    let mut lines = Vec::new();
+    for (tests, class_name, parent, text) in &halves {
+        let mut pushed = "present".to_string();
+        if !present(&format!("{tests}/TestSupport")) {
+            let harness = crate::gates::harness_root();
+            let packages = crate::transfer::discover(&harness)?;
+            let package = crate::transfer::resolve(&packages, "TestSupport")?.clone();
+            let parent: Vec<String> = parent.iter().map(|s| s.to_string()).collect();
+            let revision = crate::transfer::revision(&harness);
+            let mut transport = organize::RpcTransport {
+                rpc: &mut rpc,
+                studio_id: studio.clone(),
+            };
+            organize::push_package(&mut transport, &package, &parent, &revision)?;
+            pushed = "pushed".into();
+        }
+        lines.push(format!(
+            "{}|{class_name}|place={place}|TestSupport={pushed}|digest={}",
+            script_path(tests),
+            crate::source_digest::digest(text.as_bytes())
+        ));
     }
-    println!("create_boilerplate: EMITTED\n\n{path}|{class_name}|place={place}|TestSupport={pushed}");
+    println!("create_boilerplate: EMITTED\n\n{}", lines.join("\n"));
     Ok(0)
 }
 fn module(root: &Path, args: &[String]) -> Result<i32> {

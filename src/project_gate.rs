@@ -27,6 +27,33 @@ pub fn validate(root: &Path) -> Vec<String> {
     validate_report(root, &StudioOptions::default()).0
 }
 
+/// The last Edit-mode tree check of each place, used while a place plays. It holds findings
+/// only, never script text.
+fn tree_cache(home: &Path, root: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let key = hex::encode(Sha256::digest(root.to_string_lossy().as_bytes()));
+    home.join(".cache/harness/project-check")
+        .join(format!("{}.json", &key[..12]))
+}
+
+fn read_tree_cache(home: &Path, root: &Path) -> Value {
+    json_file(&tree_cache(home, root)).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+fn write_tree_cache(home: &Path, root: &Path, place: &str, entry: Value) {
+    let path = tree_cache(home, root);
+    let mut cache = read_tree_cache(home, root);
+    if !cache.is_object() {
+        cache = serde_json::json!({});
+    }
+    cache[place] = entry;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, cache.to_string());
+}
+
 /// File guard, session-start record and Studio tree checks.
 fn studio_checks(
     root: &Path,
@@ -104,6 +131,35 @@ fn studio_checks(
             notes.push(format!("studio:{place}|SKIPPED|place {id} is not open in Studio"));
             continue;
         };
+        let home = options.home.clone().or_else(dirs::home_dir);
+        // A playing place answers from its last Edit check, labelled stale.
+        if open.iter().any(|s| s["mode"] == "Play") {
+            checked += 1;
+            let cached = home
+                .as_deref()
+                .map(|home| read_tree_cache(home, root)[place.as_str()].clone())
+                .unwrap_or(Value::Null);
+            if cached.is_object() {
+                notes.push(format!(
+                    "studio:{place}|PLAY-MODE-STALE|the place is playing; results are from the last Edit check"
+                ));
+                let list = |key: &str| -> Vec<String> {
+                    cached[key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(|v| format!("play-mode-stale: {v}")))
+                        .collect()
+                };
+                errors.extend(list("errors"));
+                notes.extend(list("notes"));
+            } else {
+                notes.push(format!(
+                    "studio:{place}|PLAY-MODE-STALE|the place is playing and no Edit check is recorded; stop the playtest and rerun"
+                ));
+            }
+            continue;
+        }
         let studio = entry["id"].as_str().unwrap_or_default().to_string();
         let result = (|| -> anyhow::Result<(Vec<String>, Vec<String>, Vec<String>)> {
             if entry["file"].as_str().is_some_and(|f| !f.is_empty()) {
@@ -124,6 +180,15 @@ fn studio_checks(
         checked += 1;
         match result {
             Ok((findings, package_errors, package_notes)) => {
+                if let Some(home) = home.as_deref() {
+                    let errors: Vec<&String> = findings.iter().chain(&package_errors).collect();
+                    write_tree_cache(
+                        home,
+                        root,
+                        place,
+                        serde_json::json!({"errors": errors, "notes": package_notes}),
+                    );
+                }
                 if findings.is_empty() {
                     notes.push(format!("studio:{place}|READY|studio={studio}"));
                 }
@@ -308,6 +373,7 @@ pub fn validate_report(root: &Path, options: &StudioOptions) -> (Vec<String>, Ve
         }
     }
     errors.extend(crate::docs::check_tools(&root));
+    errors.extend(crate::doc_links::check(&root));
     studio_checks(&root, &manifest, options, &mut errors, &mut notes);
     (errors, notes)
 }

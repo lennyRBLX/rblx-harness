@@ -184,6 +184,10 @@ pub(crate) fn lint_findings(v: &Value, rules: &Path) -> Result<Vec<Finding>> {
     }
     Ok(findings)
 }
+/// Whether a finding with this rule ID is advisory and leaves the exit status at 0.
+pub(crate) fn advisory(id: &str) -> bool {
+    disposition(id) == 2
+}
 pub(crate) fn performance_error(id: &str) -> bool {
     matches!(id, "OPT24" | "OPT25")
 }

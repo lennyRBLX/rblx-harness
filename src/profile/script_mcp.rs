@@ -101,7 +101,10 @@ fn clip(text: &str, chars: usize) -> String {
 
 impl Profile {
     fn parse(text: &[u8]) -> Result<Self> {
-        let data: Export = serde_json::from_slice(text)
+        // Syntax first: a truncated file reports invalid JSON, not the first missing field.
+        let value: serde_json::Value =
+            serde_json::from_slice(text).context("invalid profile JSON")?;
+        let data: Export = serde_json::from_value(value)
             .context("expected a Roblox Script Profiler v2 JSON export")?;
         ensure!(
             data.version == 2,

@@ -115,6 +115,14 @@ pub struct SetAttribute {
     pub value: AttributeValue,
 }
 
+/// Removes attribute `names` from `root` and its descendants. Applied after entries and
+/// attribute sets, inside the same commit and rollback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveAttributes {
+    pub root: String,
+    pub names: Vec<String>,
+}
+
 /// One probed instance: `status` is `present`, `missing` or `ambiguous`; `attributes` holds the
 /// probed harness attributes that are set.
 #[derive(Clone, Debug, PartialEq)]
@@ -690,7 +698,36 @@ impl StudioRpc {
         batch: &[BatchEntry],
         attributes: &[SetAttribute],
     ) -> Result<BatchResult> {
-        if attributes.is_empty() || !batch.is_empty() {
+        self.apply_commit(batch, attributes, &[])
+    }
+
+    /// Removes attribute names under roots in one commit, restoring every removed value on any
+    /// failure. Subtrees whose root has `HarnessBackup=true` are left alone.
+    pub fn remove_attributes(&mut self, removals: &[RemoveAttributes]) -> Result<BatchResult> {
+        ensure!(!removals.is_empty(), "batch-invalid: no attribute removals");
+        for removal in removals {
+            ensure!(
+                !removal.root.is_empty() && removal.root.split('/').all(|s| !s.is_empty()),
+                "batch-invalid: bad removal root {:?}",
+                removal.root
+            );
+            ensure!(
+                !removal.names.is_empty()
+                    && removal.names.iter().all(|n| !n.is_empty() && n.len() <= 100),
+                "batch-invalid: removal under {} names no attributes",
+                removal.root
+            );
+        }
+        self.apply_commit(&[], &[], removals)
+    }
+
+    fn apply_commit(
+        &mut self,
+        batch: &[BatchEntry],
+        attributes: &[SetAttribute],
+        removals: &[RemoveAttributes],
+    ) -> Result<BatchResult> {
+        if (attributes.is_empty() && removals.is_empty()) || !batch.is_empty() {
             validate_batch(batch)?;
         }
         validate_attributes(attributes)?;
@@ -702,6 +739,12 @@ impl StudioRpc {
             let mut request = json!({"op": "commit", "id": id, "entries": entries});
             if !sets.is_empty() {
                 request["attributes"] = json!(sets);
+            }
+            if !removals.is_empty() {
+                request["removals"] = json!(removals
+                    .iter()
+                    .map(|r| json!({"path": r.root, "names": r.names}))
+                    .collect::<Vec<_>>());
             }
             request
         };

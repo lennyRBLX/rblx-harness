@@ -13,6 +13,8 @@ See the [shared tool rules](shared/CORE.md#tools).
 | `…` | Repeat the command prefix |
 | `<value>` / `[value]` | Required / optional |
 
+- Commands and `lsp_*` tools take an instance path as a JSON array of names, a `/` path with `%XX` escapes, or a dot path. A dot path names a script only when exactly one script matches and no matched name holds a dot. Container paths (`--parent`, `--driver`) split a dot path at every dot.
+
 ## cargo-clean
 
 `tools/cargo-clean.sh` · R / N · Run Cargo and clean build artifacts.
@@ -40,7 +42,7 @@ See the [shared tool rules](shared/CORE.md#tools).
 | `harness inspect --help` | Show changed files or Studio scripts, compare worktrees and audit session usage. |
 | `harness coord --help` | Reserve, renew and release file and Studio write scopes across agents and worktrees. |
 | `harness profile --help` | Print Script Profiler capture Luau and read historical test results. |
-| `harness studio --help` | Generate Studio source, hot reload and output commands, and boot, map or organize places. |
+| `harness studio --help` | Generate Studio source, hot reload and output commands, run test sessions, and boot, map, organize or back up places. |
 | `harness packages --help` | Push harness packages into Studio, and record and check the game's Roblox Packages. |
 | `harness scaffold --help` | Record new-game answers, install the harness dependency and create test drivers. |
 | `harness setup --help` | Install harness rules, indexes and MCP registration into a project or this checkout. |
@@ -94,6 +96,7 @@ See the [shared tool rules](shared/CORE.md#tools).
 | `harness api --emit-globals` | Write the API globals cache for style checks |
 
 - Follow the [engine evidence rules](shared/skills/rblx-writer/references/engine.md).
+- Access records note that a `NotReplicated` tag is not proof of replication, and carry `house` facts from `tools/api_dump/house_overlay.txt`. Inventory rows carry the `unit` the Creator Docs state, such as `kilobytes per second`.
 
 ## Types
 
@@ -205,16 +208,19 @@ See the [shared tool rules](shared/CORE.md#tools).
 | `microprofiler_scopes` (MCP) | Find exact scope names in the [vendored scope reference](tools/frame_census/reference/ALL-SCOPES.md) |
 
 - Pass project-relative paths. Supply `baseline_path` to `profile_memory` to compare matched captures.
+- A file that is not complete JSON reports `invalid profile JSON` with the line and column before any schema error.
 - Follow the [capture rules](shared/skills/rblx-test/references/captures.md) for workload windows and the [measurement guide](shared/skills/rblx-optimize/references/measurement.md) for attribution.
 
 ## hot_reload
 
-`tools/hot_reload/` · R / S · Supply the runtime bridge for playtest source patches.
+`tools/hot_reload/` · R / S · Supply the runtime bridge for playtest source patches and live calls.
 
 | Cmd | Effect |
 |---|---|
 | `harness studio reload <action> --side <side> --session <id>` | Print Luau for bootstrap, patch, undo, status, or poll |
 | `… patch --mode singleton --pairs <json\|-> --expected-digest <digest> --revision <n> --audited` | Rebind a singleton's functions from find-and-replace pairs |
+| `… invoke --path <json> --method\|--function <name> [--args <json\|->] [--wait <seconds>]` | Call a function on the live module and return its values |
+| `… result --request <id> [--wait <seconds>]` | Collect a call that was still running |
 
 - Select a running Studio `Server` or `Client`. Follow the [hot reload procedure](shared/skills/rblx-test/references/hot-reload.md).
 - Singleton mode takes `--pairs`, a JSON array of 1–64 `{"find", "replace"}` objects, applied in order to the live source the bridge holds. A pair that matches zero or several times refuses the patch before a candidate exists. The bridge rebinds changed functions onto the live table and keeps state fields; undo restores the previous functions and source. A target stays in the mode of its first patch.
@@ -223,6 +229,7 @@ See the [shared tool rules](shared/CORE.md#tools).
 - Each bridge accepts one mutation request at a time. The 8-second request watchdog faults the bridge if work is still pending when it fires.
 - Each bridge retains up to 24 candidates, including failed evaluations.
 - Undo restores one patch per target and advances that target's revision.
+- Invoke reaches the live module, which a connector `require` does not. `--method` calls `module:name(...)` and `--function` calls `module.name(...)` with the `--args` JSON array, in its own thread. It waits up to `--wait` seconds (0–30, default 5) and returns `RequestId`, `Status` (`Running`, `Returned` or `Failed`), `Count` and `Values` keyed `"1"`, `"2"`… Instances return their full name and class; tables stop at depth 4 and 64 entries. The bridge keeps the last 24 calls and refuses calls while a patch is pending or after a fault.
 - Target operations take `--path <json>`, a JSON array of instance names. Flat patch adds `--source <text|-> --expected-digest <digest> --revision <n> --audited`. The stored source must have `--expected-digest` and the editor source must equal it. Undo adds `--revision <n>`.
 - Text inputs are inline values or `-` for stdin; one input per command may read stdin. Generated Luau goes to stdout for `execute_luau`. No script source is read from or written to disk.
 
@@ -239,6 +246,7 @@ See the [shared tool rules](shared/CORE.md#tools).
 - luau-lsp is the [Studio build](#luau-lsp-studio-build) tracked in `tools/luau-lsp/` with `SHA256SUMS`; nothing downloads it. Only macOS arm64 is supplied.
 - Both setup modes keep the user-level Serena MCP server off in the project: `deniedMcpServers` in `.claude/settings.json` and `enabled = false` under `[mcp_servers.serena]` in `.codex/config.toml`. Each run restores both.
 - Both setup modes print `harness-binary|STALE|…` with the install command when the `harness` on `PATH` is older than the checkout's `src/`, `shared/`, `tools/` or Cargo files.
+- `harness --version` prints the version, the commit the binary was built from (`+dirty` when its sources differed) and the build time.
 - Lute takes only relative and alias requires, cannot climb past the filesystem root, cannot read stdin and runs interpreted. Harness rules receive script text from the harness over loopback; never give Lute a script file.
 
 ## luau-lsp Studio build
@@ -272,8 +280,11 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 - One server runs per AGENTS.md `## places` entry, on port `20000 + PlaceId % 12768`. Sessions share the broker through a socket under `~/.cache/harness/lsp/` that carries no text. It exits 600 seconds after its last client unless `--idle-seconds` says otherwise.
 - The workspace is an empty temp directory. The broker opens every script at a virtual path from text read into memory, and before each request one `execute_luau` call returns the scripts that changed in Studio since the last sync. Human edits and `multi_edit` calls both show up.
-- `place-not-connected` names the port when no open Studio has the place; `ambiguous-studio` when several do. Sibling scripts with one name are `ambiguous` and stay closed.
+- `place-not-connected` names the port when no open Studio has the place; `ambiguous-studio` when several do. Sibling scripts with one name are `ambiguous` and stay closed. Scripts under an instance with `HarnessBackup=true` stay closed.
+- While any Studio with the place is in Play, the broker and `check project` answer from the last Edit snapshot and label the result `play-mode-stale`. A place never synced in Edit answers `play-mode`, and `lsp_edit` apply is refused until the playtest stops.
+- With a baseline held under the session key, `lsp_diagnostics` marks each row `new` and counts `new_errors` and `baseline`; `new_only` returns new rows and fails only on new errors.
 - `lsp_edit` with `apply` and the type writer commit through the batch writer.
+- Workspace symbols list the scripts whose name contains the query, with line counts, before the server's declarations.
 
 ## MicroProfiler
 
@@ -296,7 +307,8 @@ See the [shared tool rules](shared/CORE.md#tools).
 | `harness docs tools` | Write the harness entries of `TOOLS.md` from command help and the MCP tool list |
 | `… tools --check` | Exit 2 when the file differs from what generation writes |
 
-- Setup runs it. The generator replaces the managed harness tools block or an existing `## harness` entry. MCP rows follow the server's `TOOL_GROUPS`.
+- Setup runs it. The generator replaces the managed harness tools block or an existing `## harness` entry. MCP rows follow the server's `TOOL_GROUPS`, and each MCP instruction group names its `TOOL_GROUPS` tools in order.
+- `harness mcp --list` prints the server's instructions and every tool with its input and output schemas as JSON.
 - No module index is generated: `lsp_symbols` finds shared modules and `lsp_inspect` hover reads their header comments.
 - `packages/vendored.json` maps a module path under `packages/`, such as `ReplicatedStorage/Packages/Signal`, to a one-sentence summary. A folder key covers the folder. Listed modules keep their source unchanged and skip header and type checks.
 
@@ -308,20 +320,27 @@ See the [shared tool rules](shared/CORE.md#tools).
 |---|---|
 | `harness check project` | Validate scaffolding, index drift, and harness-owned module headers and public types |
 | `harness check studio --studio-id <id> --path <instance path>` | Check Studio scripts: language-server diagnostics plus rule findings |
+| `… --new-only` / `… --summary` | Show only findings the session added / per-script counts |
 | `harness check studio --changed` | Check the script a `multi_edit` hook event names |
+| `harness check studio --studio-id <id> --invariants <json\|->` | Check run mode, `Enabled` values, descendant counts and absent leftovers without reading scripts |
 | `harness check harness --case <match>` | Run matching regression cases |
 | `harness check harness --case style` | Check isolated passing and failing style fixtures and idempotent repairs |
 
-- `check project` reports a stale `TOOLS.md` entry, and each linked harness module outside `packages/vendored.json` that lacks a leading header comment (WRIT66) or has a public function without typed parameters and return (WRIT67). The `modules` family in `tools/module_audit/` checks both over a `SourceSet`.
+- `check project` reports a stale `TOOLS.md` entry, relative Markdown links whose file or heading is absent (outside dot folders and the harness checkout), and each linked harness module outside `packages/vendored.json` that lacks a leading header comment (WRIT66) or has a public function without typed parameters and return (WRIT67). WRIT68 notes `any` in a public function's types and is advisory. The `modules` family in `tools/module_audit/` checks these over a `SourceSet`.
 - `check project` and the git pre-commit hook that setup installs (`harness hook pre-commit`; an existing hook moves to `pre-commit.local` and runs first) reject `*.lua`, `*.luau`, `*.rbxm(x)`, `*.rbxl(x)` and JSON instance maps outside `rblx-harness` and dot folders.
-- Studio writes (script batches, organize, package pushes, persist, `lsp_edit` apply) refuse a Studio whose list entry has `file` set or is not saved to Roblox: `local-place`, `unsaved-place`, or `unknown-studio` when the target is not listed.
-- `check studio` runs its rules inside the language-server broker, which reads the place through its digest cache and fetches only scripts whose text changed; only findings return. An unmapped place or an unreachable broker falls back to a full read. It asks its language server for the named scripts' diagnostics (the broker syncs them first), and runs correctness, replication and style (with WRIT20 over the whole place) on them, plus WRIT66 and WRIT67 on harness-owned modules. Setup installs a Claude Code `PostToolUse` hook on `mcp__Roblox_Studio__multi_edit` that runs `--changed`; it always exits 0, returns findings as context, and blocks on errors. It also blocks when a `replace_all` edit's `old_string` is still in the script's stored source or editor draft, naming the script, the string and both counts.
+- Studio writes (script batches, organize, package and model pushes, persist, backups, session flags, `lsp_edit` apply) refuse a Studio whose list entry has `file` set or is not saved to Roblox: `local-place`, `unsaved-place`, or `unknown-studio` when the target is not listed.
+- `check studio` runs its rules inside the language-server broker, which reads the place through its digest cache and fetches only scripts whose text changed; only findings return. An unmapped place or an unreachable broker falls back to a full read. It asks its language server for the named scripts' diagnostics (the broker syncs them first), and runs correctness, replication and style (with WRIT20 over the whole place) on them, plus WRIT66 and WRIT67 on harness-owned modules. Setup installs a Claude Code `PostToolUse` hook on `mcp__Roblox_Studio__multi_edit` that runs `--changed`; it always exits 0, returns new findings as context within 40 lines and 6,000 characters, and blocks on new errors. It also blocks when a `replace_all` edit's `old_string` is still in the script's stored source or editor draft, naming the script, the string and both counts.
+- `check studio` also runs its rules and diagnostics on the session baseline's text (key: the hook event's `session_id`, then `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`). A finding is `new: false` when the same rule or diagnostic code fired on the same whitespace-normalized line of the same script at the baseline. Only new errors set `blocked`; `baseline` counts the old errors and findings. Without a held baseline every finding is new.
+- Status `missing` (a named script was not found, is ambiguous or sits under a `HarnessBackup=true` subtree) and `unrun` (the language server did not answer, or the place is unmapped) exit 2, as does `blocked`.
+- `--invariants` takes a JSON object with any of `mode` (the Studio list mode), `enabled` (path to expected boolean), `counts` (`path`, optional `class`, and `equals`, `min` or `max` over descendants) and `absent` (paths). It prints one row per invariant with `pass` and exits 2 when any fails.
+- Claude Code hooks run `harness --root "${CLAUDE_PROJECT_DIR}" …`. Without `--root` the harness uses the nearest folder above the working directory that holds both AGENTS.md and manifest.json. The `--changed` hook blocks when that AGENTS.md has no `## places` block.
+- Setup installs the spill guard, `harness hook spill-guard`. Before an unranged Studio MCP `script_read` of a script over 300 lines it refuses the read. After `script_read`, `execute_luau` and `script_grep` it deletes the spill files those tools saved and asks for ranged reads. It reads only a line count from Studio.
 - `check studio` defaults to correctness, replication and style. Select families with a comma-separated `--only` list of `correctness`, `replication`, `style`, `performance` and `modules`.
 - Exit 0 means no blocker. Exit 2 means a failed check or request. Exit 3 means an unavailable environment where supported.
 - Correctness checks OPT15 and OPT20 for direct parallel and profile flow, and DATA38 for literal codec widths and ranges. Follow the [runtime limits](shared/skills/rblx-writer/references/runtime.md) for flow review and the [codec rules](shared/skills/rblx-writer/references/network.md) for remote and codec contracts. WRIT8 covers reliable and unreliable remotes.
 - Performance flags advisory scope labels, possible parallel writes, OPT21 candidates, and profiler misuse under [perf_audit](#perf_audit). Apply the [performance evidence rules](shared/skills/rblx-optimize/references/measurement.md) to each result.
 - Style WRIT34–WRIT51 and WRIT58 block on errors. WRIT48 keeps its unused-binding half: Luau's `LocalUnused`, `FunctionUnused` and `ImportUnused` lints do not report unused parameters or loop variables. WRIT52–WRIT57 and WRIT59–WRIT63 are advisory and leave the exit status at 0 when they are the only findings. See the [style rule IDs](#style_assess).
-- Style WRIT20 compares exact function signatures/bodies across same-side scripts and server/package or client/package scripts in the place; reports selected copies with owner locations. Trivia and function names are ignored; renamed bindings, partial copies, state equivalence and API ownership need review.
+- Style WRIT20 compares exact function signatures/bodies across same-side scripts and server/package or client/package scripts in the place, outside `HarnessBackup=true` subtrees; reports selected copies with owner locations. Trivia and function names are ignored; renamed bindings, partial copies, state equivalence and API ownership need review.
 - `checks::check_source_set` runs the same families over an in-memory Studio `SourceSet`: `tools/rule_host.luau` fetches the texts from a 127.0.0.1 loopback host under a per-run token and posts findings back, keyed by instance path. Rule scope needles are instance-path fragments; `ClassName=Script` matches a Script whose RunContext is not Client.
 
 ## Evidence
@@ -332,6 +351,7 @@ See the [shared tool rules](shared/CORE.md#tools).
 |---|---|
 | `harness inspect diff --path <path> [--path <path>]` | Show staged, unstaged, deleted, and untracked files |
 | `… --overlap` | Compare local worktrees |
+| `harness inspect diff --left <x> --right <y> [--tokens]` | Compare two project files or Git blobs (`<rev>:<path>`) by lines or Luau tokens |
 | `harness inspect diff --studio [--place <name>] [--key <owner>]` | Compare a place's scripts with the baseline taken at session start or `coord begin` |
 | `harness inspect session --project <project> --output <stem>` | Write a local session audit |
 | `harness coord begin --owner <id> --path <path> [--parent <id>]` | Reserve scopes and return a lease token |
@@ -339,11 +359,14 @@ See the [shared tool rules](shared/CORE.md#tools).
 | `harness coord check --owner <id> --lease <n> [--path <path>]` | Validate and renew a lease |
 | `harness coord check [--path <path>] [--overlap]` | List owners and optionally compare worktrees |
 | `harness coord end --owner <id> --lease <n>` | Release a lease |
+| `harness coord begin --owner <id> --drive [--parent <id>]` | Reserve the Studio drive lease `studio:#drive` |
 
+- A pair diff returns hunks with line numbers, or with `--tokens` the changed tokens and their `line:column` on each side; layout, whitespace and comments do not count, so `equal` shows a format-only change. It prints to stdout and caches nothing.
 - Diffs need a base commit (default `HEAD`). Paths are literal and project-contained. Inspect binaries separately. Default previews contain at most 12,000 source characters plus metadata; `preview_complete=false` requires narrower reads or the saved artifact before claiming full review. Read-only roles use `--no-cache`. Use `--since PACK` only for evidence already in this agent's context.
 - Overlap includes reverted staged edits. States: `clear`, shared-file `overlap`, textual `conflict`, missing-coverage `unknown`. Conflict/unknown exits 2. Scans stop at 20 seconds or 20 peers; skipped coverage stays unknown. Indexes stay intact; isolated objects are removed on exit or recovered after process death. No network or claims occur. Clean merges do not prove compatible behavior.
 - Repeat `--path` to reserve more scopes. Identical requests reuse the token. Changed scopes replace it. Root IDs default to `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`. Subagents receive explicit owner and parent IDs. Git's common directory stores leases. Expiry stays unknown. Use `--pid <pid>` for cleanup after a known owner process dies. Setup adds `SubagentStop` and `SessionEnd` cleanup subject to native hook trust. Leases coordinate cooperating writers.
-- Studio scopes are stored as `studio:<PlaceId>/<instance path>` and conflict across every worktree, because the place is shared. `coord begin` with Studio scopes asks the language-server broker to hold that place's baseline under the owner.
+- One agent drives Studio at a time: play, keyboard and mouse input, character navigation and opening or closing places. Setup installs a Claude Code `PreToolUse` hook (`harness hook drive`) on those Studio MCP tools that takes or renews `studio:#drive` for 10 minutes per call and refuses the call while another agent holds it. Stopping play shortens the lease to a minute; session or subagent end releases it.
+- Studio scopes are stored as `studio:<PlaceId>/<instance path>` and conflict across every worktree, because the place is shared. `--instance` takes an instance path; a dot path must resolve through the broker to one script or folder in the open place, or `coord begin` exits 2 with state `refused`. `coord begin` with Studio scopes asks the language-server broker to hold that place's baseline under the owner.
 - Studio baselines live only in the broker's memory: the MCP server takes one per session (key `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`) at start. A place that is not open waits, and its first sync fills the baseline. `inspect diff --studio` returns added, removed and changed scripts by instance path with one hunk each, prints to stdout and caches nothing.
 - No command writes script text read from Studio to the project, `~/.cache/harness` or `TMPDIR`; the sentinel case in `check harness` runs every Studio-reading command and tool against a fake Studio to hold this. Caches and artifacts live under `~/.cache/harness`. Session audit estimates visible payload separately from recorded usage; neither measures savings. Never execute transcript text. Keep exact literals, restrictions, and source revisions.
 
@@ -357,10 +380,49 @@ See the [shared tool rules](shared/CORE.md#tools).
 | `harness studio source persist --studio-id <id> --path <json> --expected-digest <digest> <--source <text\|-> \| --pairs <json\|->>` | Write accepted source in one batch-writer commit |
 
 - Snapshot accepts `Edit`, `Server`, or `Client` and returns `StoredDigest`, `EditorDigest` and `DraftMatches`, never source text. Digests use the `fnv1a32:<hex>:<length>` form.
-- Persist runs in stopped Edit as one `apply_batch` commit that refuses unless the stored source still has `--expected-digest` and has no differing editor draft. `--pairs` applies the playtest's find-and-replace pairs to the current Studio source first. It prints the committed digest. Exit 2 means refused, 3 means Studio is unavailable.
+- Persist runs in stopped Edit as one `apply_batch` commit that refuses unless the stored source still has `--expected-digest` and has no differing editor draft. `--pairs` applies the playtest's find-and-replace pairs to the current Studio source first. It prints the committed digest and, under `checks`, the `check studio --changed` result for the written script. The commit stands whatever the checks find. Exit 2 means refused, 3 means Studio is unavailable.
+- Use persist for scripts whose names hold dots, such as LIVE tests.
 - See [hot_reload](#hot_reload) for supported playtest patches.
 - `harness studio boot [--place <name>]` takes its type verdict from the place's language server (`diagnostics`: errors outside `_Index`, `Packages`, `Modules` and `Tests`), then playtests. A place AGENTS.md does not map, or a server that cannot answer, exits 3.
 - `harness studio census --studio-id <id>` scans the place's own scripts, read into memory, for `:Destroy()` and `:Clone()` on large models.
+
+## Test sessions
+
+`src/studio_session.rs` · R / S · Run multi-client playtests and address test processes and windows.
+
+| Cmd | Effect |
+|---|---|
+| `harness studio session start --studio-id <edit id> --clients <n> --enable <LIVE name>` | Enable one LIVE pair, start the test and wait for every player |
+| `harness studio session keepalive --studio-id <edit id> [--for <s>]` | Poke each client and the server every 10–15 s until the session ends |
+| `harness studio session end --studio-id <edit id>` | End the test and restore the recorded Enabled flags |
+| `harness studio wait --studio-id <id> --path <path> --attribute <name> --timeout <s>` | Wait until the attribute is set |
+| `harness studio sessions [--end <editpid>]` | List Studio processes by pid and role; stop one Edit's test processes |
+| `harness studio window --pid <pid> --expect-title <title> --size <W>x<H>` | Resize a Studio window whose title matches (macOS) |
+
+- A LIVE pair is one server Script and at most one client script that share the name `LIVE.<Name>`. `start` enables that pair, disables every other enabled LIVE script, and records the flags in `.harness/sessions/<studio id>.json`. A second pair or a running session is refused.
+- The test starts with `ExecuteMultiplayerTestAsync` in a spawned thread, with `SkipReview=true` added to `--args`. A start with no full player count after `--timeout` (90 s) or a busy launch is hung: the harness ends that Edit's test processes, waits `--settle` (20 s) and relaunches once. `--edit-pid` names Edit when the process list cannot.
+- `end` calls `EndTest` in a spawned thread on the test server. `wait` reads the test server when the id has a running session; `--side` picks `Server`, `Client` or `Edit`. It reports `done`, `unrun` on timeout, or `missing` when the path never resolved; both failures exit 2.
+- `sessions --end` refuses a pid that is not an Edit process and never stops Edit. `window` refuses a pid that is not Studio and a title that does not match exactly; two clients share a title, so address them by pid.
+- Commands that take `--studio-id` also take `--place <Name>`: the one open Edit Studio holding that AGENTS.md place supplies the id.
+
+## Studio copies, models and attributes
+
+`src/studio_tree.rs` · R / S · Back up and restore instances in place, carry models and prune attributes.
+
+| Cmd | Effect |
+|---|---|
+| `harness studio backup <path>... --label <text> --studio-id <id>` | Clone instances into `ServerStorage/HarnessBackups/<label>` |
+| `harness studio checkpoint save --label <text> --path <path> --studio-id <id>` | Save a checkpoint; the same storage as `backup` |
+| `harness studio checkpoint compare\|restore --label <text> --studio-id <id>` | Compare live scripts with a checkpoint by digest, or write its scripts back in one batch |
+| `harness studio models pull <path> --out <file.rbxm> --studio-id <id>` | Save a script-free instance as `.rbxm` in a dot folder |
+| `harness studio models push <file.rbxm> --parent <path> [--replace] --studio-id <id>` | Insert a script-free `.rbxm` in stopped Edit |
+| `harness studio attributes audit --path <path>... --studio-id <id>` | Count attribute names under roots and say which ones scripts mention |
+| `harness studio attributes remove --unread --path <path>... [--keep <name>] --studio-id <id>` | Remove names no script mentions through the batch writer |
+
+- The label folder carries `HarnessBackup=true` and each copy `HarnessSource=<path>`. Labels are 1–64 letters, digits, `-`, `_` or `.`; an existing label is refused. Backups stay in the place until you delete them.
+- `restore` writes changed scripts and recreates deleted ones in one batch-writer commit; scripts added since the checkpoint stay and are listed. Script text stays in memory.
+- Models move as base64 pages under 100,000 characters and through the package transfer. A model holding any script is refused in both directions. Model files live in a dot folder such as `.harness/models/`.
+- An attribute counts as read when a script quotes its name. `Harness*` and `RBX*` names are kept. `remove` refuses while a script calls `GetAttributes()` unless `--allow-dynamic`; `--dry-run` prints the plan. Backup subtrees are skipped.
 
 ## Package transfer
 
@@ -370,13 +432,15 @@ See the [shared tool rules](shared/CORE.md#tools).
 |---|---|
 | `harness packages list` | Print each package name, source path and default parent |
 | `harness packages push <name\|--all> --studio-id <id> [--parent <path>] [--replace]` | Build an in-memory `.rbxm`, send it, check digests and parent it |
+| `… [<name>] --git <rev>:<dir> --parent <path>` | Push a folder or script as committed at `<rev>` in the project's Git repository |
 
 - Units are the children of `packages/<Service>/<Container>/`, files directly under a service, and `TestSupport` from `shared/test_support` (default parent `ReplicatedStorage`). Pass a bare name or a path such as `ReplicatedStorage/Packages/MicroProfiler` when names repeat.
 - A folder becomes a `Folder`, or a script when it holds `init.luau`, `init.server.luau` or `init.client.luau`. `X.luau` is a `ModuleScript`, `X.server.luau` a `Script` and `X.client.luau` a `LocalScript`. A vendored package's tree descriptor may only point `tree.$path` at a subfolder. `*.model.json` carries `className`, `name` and `children` only. Other files are skipped.
 - The root carries `HarnessPackage` and `HarnessRevision` (harness commit, `+dirty` when package sources differ); each script carries `HarnessDigest`.
 - Base64 chunks of at most 4 MiB go into `shared.__HarnessTransfer[<id>]`. The commit call decodes, deserializes, refuses any digest mismatch, missing or extra script, creates missing parent Folders below the service, parents the package and clears the slot. An existing target needs `--replace`, which swaps it inside the same call as one undoable change.
-- `--parent` takes a dot-joined path or a JSON array and is refused with `--all`. Output is `packages-push|PUSHED|…` or `packages-push|FAILED|…` per package; any failure exits 2. A commit whose reply is lost has an unknown outcome: inspect the target before retrying.
-- Nothing is written to disk, nothing is read back except counts and paths, and nothing is uploaded.
+- `--parent` takes an instance path and is refused with `--all`. Output is `packages-push|PUSHED|…` or `packages-push|FAILED|…` per package; any failure exits 2. A commit whose reply is lost has an unknown outcome: inspect the target before retrying.
+- `--git` names the path from the repository root, as `git show` does, and needs `--parent`. The name defaults to the last path component. Regular files are extracted to a temporary folder that is removed after the push; `HarnessRevision` is `git:<commit>`.
+- Nothing else is written to disk, nothing is read back except counts and paths, and nothing is uploaded.
 
 ## Studio organize
 
@@ -424,6 +488,22 @@ See the [shared tool rules](shared/CORE.md#tools).
 - Each run records the source digests of every `*.spec` module under the roots, each spec's same-named sibling, and any `subjects` modules, at most 128. `test_decode` reports the run `stale` when one differs from the scripts in the Studio named by `studio_id`. A `harness studio output` decode checks against its `--studio-id` Studio.
 - Both patterns are optional Jest regular expressions. Use a unique `runId` for each invocation. Decode the saved log with `test_decode`, using script `JestDriver`, the emitted side, and that run ID. A filter that runs zero tests reports `unrun`. See [testing practice](shared/skills/rblx-test/references/practice.md) and the [buffer protocol](shared/skills/rblx-test/references/buffer.md).
 
+## TestSupport helpers
+
+`shared/test_support/` · S · Drive and measure tests in Studio.
+
+| Cmd | Effect |
+|---|---|
+| `harness scaffold module --test LIVE.<Name> --place <Place> --studio-id <id>` | Create a LIVE server Script and client LocalScript of that name, one under each Tests folder, and print their digests |
+| `Runner.RunAsync(driver, spec)` | Run one spec; `spec.subjects` lists modules whose digests the run records |
+| `PeerTiming.new()` · `Stamp` · `Observe` · `Summary` | Time events between server and clients on the server clock; `Publish` and `Watch` carry stamps in attributes |
+| `RemoteCensus.new([limit])` · `Record` · `Report` | Count sends, peak, mean and p95 bytes per remote; flag unreliable sends over `limit` (default 900 B) |
+
+- The LIVE halves pass `check studio` and run only in a Studio playtest after `RunId` is set on them.
+- A Runner run records the driver's and each subject's source digest. `test_decode` reports the run `stale` when one differs from Studio. A copy whose source reads empty is not recorded.
+- `Runner.run` remains an alias of `RunAsync`.
+- PeerTiming and RemoteCensus `Check(…, context, …)` turn their results into Runner checks.
+
 ## Test results and captures
 
 `src/buffer.rs` · R · Collect test output and decode saved buffers.
@@ -435,8 +515,9 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 - Read the [test procedure](shared/skills/rblx-test/references/procedure.md) and [buffer protocol](shared/skills/rblx-test/references/buffer.md) when authoring tests or collecting output.
 - Collect output without Play or Luau execution. Use `--since <snapshot>` to retain transport across rotation, including the full new log. `--contains <marker>` filters display only. Errors stay visible and in the artifact. Use `--input <log>` for saved console deltas. Reuse baselines only for the same Studio and run.
+- Stopped Edit is not a server, so the Jest driver prints CLIENT records there. A side mismatch or missing output names the side to collect.
 - Use `test_decode` for a saved buffer run and `test_compare` for its paired timings. Both take the log path, side, script and run ID. Read old TEST JSON with `harness profile results <log> --historical`.
-- Artifacts use dot-joined or JSON-array driver paths and unique run IDs. The collector defaults to Edit or the running Server. Pass `--side Client` for client artifacts. It collects up to 16 MiB in 32 KiB pages.
+- Artifacts take an instance path for `--driver` and unique run IDs. The collector defaults to Edit or the running Server. Pass `--side Client` for client artifacts. It collects up to 16 MiB in 32 KiB pages.
 - Timing comparison validates group, count, and threshold alignment and reports timing deltas and a conditional setup/script/teardown estimate. Apply the [performance evidence rules](shared/skills/rblx-optimize/references/measurement.md) before drawing conclusions.
 - Follow the [capture procedure](shared/skills/rblx-test/references/captures.md) to collect runner profiling windows.
 

@@ -1,8 +1,10 @@
 # Luau source style
 
+<a name="findings"></a>Clear a finding only by meeting its rule. Leave code that a false finding flags, and report the rule ID with the reason.
+
 ### Layout
 
-- <a name="file-order"></a>Order a script: constants, services, requires, type requires, cyclic dependency `nil` locals, local types, `m`, `-- privates`, `-- publics`, `return m`. Put the longest line first in each group. Every constant lives there, in `LOUD_SNAKE_CASE`.
+- <a name="file-order"></a>Order a script: constants, services, requires, type requires, cyclic dependency `nil` locals, local types, `m`, `-- privates`, `-- publics`, `return m`. Put the longest line first in each group; a declaration that reads an earlier header binding goes after that binding and keeps its place. Every constant lives there, in `LOUD_SNAKE_CASE`.
 - <a name="services-and-requires"></a>In the header, get services with `GetService`, Workspace included, and require modules statically by absolute path, each bound to its own name. Climb at most one `Parent`.
 - <a name="module-table"></a>Name module tables `m` (WRIT1), laid out across lines: `__` private fields, public fields, then signals.
 - <a name="section-comments"></a>Put local functions and lowerCamelCase methods under `-- privates`, PascalCase methods under `-- publics`. Use no other section comments.
@@ -26,7 +28,7 @@
 - <a name="function-use-and-calls"></a>Create a function only for reuse, a public API, an owner operation or a callback; inline the rest, with their single-use argument tables. Keep non-member functions local. Use `:` for methods and `.` for constructors and plain functions.
 - <a name="parameters-and-returns"></a>Keep parameters few, with optional ones last. Return the same number of values from every branch.
 - <a name="types-and-untrusted-input"></a>Type public functions fully, and type locals only to add a contract. Type maps that miss keys as `{[K]: V?}`. Type untrusted input `unknown`, narrow it with `t`, and assert `typeof` nowhere else.
-- <a name="failures-and-assertions"></a>Return `ok, result` for expected failures. Throw only for caller contract failures, with `error(message, 2)`. Give `assert` a constant message, and format other messages with `if` and `error`.
+- <a name="failures-and-assertions"></a>Return `ok, result` for expected failures. Throw only for caller contract failures, with `error(message, 2)`. Rethrow an error caught by `pcall` unchanged with `error(err, 0)`. Give `assert` a constant message, and format other messages with `if` and `error`.
 
 ### State and data
 

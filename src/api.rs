@@ -407,6 +407,16 @@ impl Corpus {
             .map(|b| format!("harness api behavior {}", text(&b["id"])))
             .collect();
         let mut out = json!({"record":"access","requested_class":requested,"declaring_class":declaring,"member":name,"kind":kind,"operations":ops,"tags":get(m,"Tags"),"thread_safety":get(m,"ThreadSafety"),"serialization":get(m,"Serialization"),"simulation_access":get(m,"SimulationAccess"),"runtime":runtime,"behavior_routes":routes});
+        if contains(&m["Tags"], "NotReplicated") {
+            out["notes"] = json!([NOT_REPLICATED_NOTE]);
+        }
+        if let Some(house) = self
+            .overlay
+            .get(&format!("{declaring}:{name}"))
+            .or_else(|| self.overlay.get(&key))
+        {
+            out["house"] = json!(house);
+        }
         if detailed {
             let docs = self.description(
                 declaring,
@@ -482,7 +492,21 @@ impl Corpus {
             ];
         }
         let chain = self.chain(requested);
-        let contexts:Vec<Value>=chain.iter().filter_map(|n| self.class(n).map(|c| json!({"name":n,"tags":get(c,"Tags"),"security":get(c,"Security"),"capabilities":get(c,"Capabilities"),"documentation":self.description(n,&self.y("classes",n))}))).collect();
+        let contexts: Vec<Value> = chain
+            .iter()
+            .filter_map(|n| {
+                self.class(n).map(|c| {
+                    let mut context = json!({"name":n,"tags":get(c,"Tags"),"security":get(c,"Security"),"capabilities":get(c,"Capabilities"),"documentation":self.description(n,&self.y("classes",n))});
+                    if contains(&c["Tags"], "NotReplicated") {
+                        context["notes"] = json!([NOT_REPLICATED_NOTE]);
+                    }
+                    if let Some(house) = self.overlay.get(n) {
+                        context["house"] = json!(house);
+                    }
+                    context
+                })
+            })
+            .collect();
         let mut result = vec![
             json!({"record":"class-context","requested_class":requested,"classes":contexts,"sources":p,"assessment_scope":"game contexts mean ordinary game code without elevated identity; unknown requires caller capabilities, class restrictions, execution phase and behavior evidence"}),
         ];
@@ -492,13 +516,22 @@ impl Corpus {
         let mut seen = HashSet::new();
         for n in chain {
             if let Some(c) = self.class(&n) {
+                let documented = if inventory {
+                    Self::members(&self.y("classes", &n))
+                } else {
+                    HashMap::new()
+                };
                 for m in arr(&c["Members"]) {
                     let name = text(&m["Name"]);
                     if !seen.insert(name.to_owned()) {
                         continue;
                     }
                     if (inventory && m["MemberType"] == "Property") || wanted == Some(name) {
-                        result.push(self.access_member(requested, &n, m, p, !inventory));
+                        let mut record = self.access_member(requested, &n, m, p, !inventory);
+                        if let Some(unit) = documented.get(name).and_then(unit_of) {
+                            record["unit"] = json!(unit);
+                        }
+                        result.push(record);
                         if !inventory {
                             return result;
                         }
@@ -511,6 +544,26 @@ impl Corpus {
         }
         result
     }
+}
+
+/// Attached to members and classes the API dump tags NotReplicated.
+const NOT_REPLICATED_NOTE: &str = "NotReplicated is an API dump tag, not proof: some tagged members \
+still replicate by another route, and some untagged ones do not. Check house notes and behavior \
+routes, or probe across server and client.";
+
+/// The unit a member's Creator Docs summary or description states, such as `kilobytes per
+/// second` or `studs`. Member names can mislead; the docs decide.
+fn unit_of(entry: &Value) -> Option<String> {
+    let text = format!(
+        "{} {}",
+        entry["summary"].as_str().unwrap_or(""),
+        entry["description"].as_str().unwrap_or("")
+    );
+    let re = Regex::new(
+        r"(?i)\b(?:in|as|measured in|expressed in)\s+(?:units of\s+)?(kilobytes per second|kilobits per second|megabytes per second|bytes per second|megabytes|kilobytes|kilobits|bytes|milliseconds|microseconds|seconds|minutes|studs per second squared|studs per second|studs|degrees per second|degrees|radians per second|radians|pixels|hertz|frames per second|percent)\b",
+    )
+    .unwrap();
+    re.captures(&text).map(|c| c[1].to_lowercase())
 }
 
 fn evidence_record(mut v: Value) -> Value {

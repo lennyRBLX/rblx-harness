@@ -47,6 +47,52 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Differences between the server instructions' group lines and `TOOL_GROUPS`. Each group has
+/// one `- Group:` line that names its own tools first, in `TOOL_GROUPS` order; tools of other
+/// groups may follow as nearby alternatives. A line that is not a group names no tool.
+pub fn instruction_drift() -> Vec<String> {
+    let names = mcp_tool_names();
+    let mut drift = Vec::new();
+    let mut seen = Vec::new();
+    for line in crate::mcp::INSTRUCTIONS.split("\n- ").skip(1) {
+        let Some((label, body)) = line.split_once(':') else {
+            continue;
+        };
+        let mut named: Vec<&str> = Vec::new();
+        for word in body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if names.iter().any(|n| n == word) && !named.contains(&word) {
+                named.push(word);
+            }
+        }
+        match TOOL_GROUPS.iter().find(|(group, _)| *group == label) {
+            Some((group, tools)) => {
+                seen.push(*group);
+                let lead: Vec<&str> = named.iter().take(tools.len()).copied().collect();
+                if lead != *tools {
+                    drift.push(format!(
+                        "{group}: the instructions name {} first; TOOL_GROUPS has {}",
+                        lead.join(", "),
+                        tools.join(", ")
+                    ));
+                }
+            }
+            None if !named.is_empty() => drift.push(format!(
+                "{label}: not a tool group but names {}",
+                named.join(", ")
+            )),
+            None => {}
+        }
+    }
+    for (group, _) in TOOL_GROUPS {
+        match seen.iter().filter(|g| *g == group).count() {
+            1 => {}
+            0 => drift.push(format!("{group}: no line in the server instructions")),
+            n => drift.push(format!("{group}: {n} lines in the server instructions")),
+        }
+    }
+    drift
+}
+
 /// Names of the tools the MCP server serves, sorted.
 pub fn mcp_tool_names() -> Vec<String> {
     crate::mcp::tools().into_iter().map(|(name, _)| name).collect()
@@ -239,7 +285,7 @@ pub fn owned_studio_modules(set: &SourceSet, vendored: &BTreeMap<String, String>
 }
 
 /// WRIT66 and WRIT67 findings for the `selected` instance paths of `set`, as `check project`
-/// lines. `show` maps an instance path to the path a line names.
+/// lines. Advisory findings are left out. `show` maps an instance path to the path a line names.
 pub fn module_errors(
     set: &SourceSet,
     selected: Vec<String>,
@@ -264,6 +310,9 @@ pub fn module_errors(
             errors.push(format!("modules: {}", detail.trim()));
         }
         for f in family.findings {
+            if crate::checks::advisory(&f.id) {
+                continue;
+            }
             let path = show(&f.instance_path);
             errors.push(match f.id.as_str() {
                 "WRIT66" => format!("module header is absent: {path} ({})", f.remedy),

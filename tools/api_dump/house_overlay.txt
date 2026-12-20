@@ -11,5 +11,17 @@ Actor|In a plugin, worker Scripts start only when pre-authored and enabled; one 
 TriangleMeshPart:CollisionFidelity|Writes in stopped Edit are ignored; set it through CreateMeshPartAsync options.
 BasePart:BindToCollisionSummaries|Not enabled; use Touched.
 WorldRoot:GetPartsInPart|Works in stopped Edit; touching parts count only with a tolerance above zero.
-ModuleScript|A Studio MCP require in a running session returns a fresh copy, not the live module.
+ModuleScript|A Studio MCP require returns a separate copy that may predate your last edit, not the live module.
 TorsionSpringConstraint:MaxTorque|Defaults to inf in Studio.
+Humanoid:Health|Replicates to every client even though the API dump tags it NotReplicated.
+Player:Team|Replicates to every client even though the API dump tags it NotReplicated.
+Lighting|Server changes reach every client. A client's changes stay on that client.
+Camera|Each client has its own camera, and Workspace.CurrentCamera is local. An instance the server puts under a Camera does not replicate.
+PlayerGui|An instance the server puts under a player's PlayerGui reaches only that player. Changes that player makes stay with them.
+Workspace|Parts simulate physically only in Workspace; joints and assemblies act only inside Workspace or another WorldModel. Under streaming, a client simulates only streamed-in areas.
+Motor6D:Transform|An anchored Part1 does not follow it; anchor only the assembly root. Writes in about the first 3 seconds of a client's life can miss the drawn pose while reads show them; write a different value again later to redraw. A same-value write can be ignored.
+Animator|An Animator a client adds under its own Humanoid unparents the engine's Animator on that client within about 11 ms, and tracks loaded on the old one stop posing. An AnimationController with an Animator beside the Humanoid stops all posing. The server and other clients keep the engine's Animator.
+Instance:SetAttribute|A client's write stays on that client; the server and other clients do not see it.
+IKControl|Solves toward where its target was one drawn frame earlier, or one physics step when an Animator track moves the target. One a client makes stays on that client.
+Humanoid:HipHeight|A change moves the root over several physics steps, about 0.32 s. Move the root by the same amount in the same call to keep the feet in place.
+ChangeHistoryService:TryBeginRecording|Returns nil inside a Studio MCP execute_luau call, which already holds a recording. Start the work from task.delay inside the call, store its result in shared and read it in a later call.

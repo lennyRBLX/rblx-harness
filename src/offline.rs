@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod pair;
+
 const LIMIT: u64 = 8 * 1024 * 1024;
 const DEFAULT_MAX_CHARS: usize = 12_000;
 #[derive(Parser)]
@@ -30,7 +32,7 @@ struct Args {
 #[derive(Subcommand)]
 enum Mode {
     Diff {
-        #[arg(long = "path", required_unless_present = "studio")]
+        #[arg(long = "path", required_unless_present_any = ["studio", "left"])]
         paths: Vec<String>,
         #[arg(long, default_value = "HEAD")]
         base: String,
@@ -45,6 +47,15 @@ enum Mode {
         /// Baseline key: a `coord begin` owner, or the session (default).
         #[arg(long, requires = "studio")]
         key: Option<String>,
+        /// Left side of a pair diff: a project file or a Git blob `<rev>:<path>`.
+        #[arg(long, requires = "right", conflicts_with_all = ["paths", "studio", "overlap"])]
+        left: Option<String>,
+        /// Right side of a pair diff.
+        #[arg(long, requires = "left")]
+        right: Option<String>,
+        /// Compare Luau tokens: layout, whitespace and comments do not count.
+        #[arg(long, requires = "left")]
+        tokens: bool,
     },
 }
 fn sha(bytes: &[u8]) -> String {
@@ -663,7 +674,13 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
         studio,
         place,
         key,
+        left,
+        right,
+        tokens,
     } = &args.mode;
+    if let (Some(left), Some(right)) = (left, right) {
+        return Ok((pair::compare(&root, left, right, *tokens, args.max_chars)?, 0));
+    }
     if *studio {
         // Script text stays in memory: the result goes to stdout and no pack is cached.
         let key = key.clone().unwrap_or_else(crate::lsp::session_key);

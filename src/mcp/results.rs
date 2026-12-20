@@ -53,8 +53,8 @@ pub(super) struct ProjectLayout {
     /// Service and controller names the harness can install.
     pub harness_assets: Value,
     /// Present when a place was named: its services, controllers and modules read from the
-    /// open Studio's tree, each with an instance path and the top-level symbols `lsp_symbols`
-    /// returns, or `status` `place-not-connected` with the reason.
+    /// open Studio's tree, each with an instance path, its line count and the top-level symbols
+    /// `lsp_symbols` returns, or `status` `place-not-connected` with the reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub studio: Option<Value>,
 }

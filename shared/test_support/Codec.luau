@@ -1,18 +1,29 @@
 -- Encodes HTB2 results and frames them for Studio output.
-local Codec = {}
-local CHUNK_BYTES = 8192
+const CHUNK_BYTES = 8192
+
+const m = {}
+
+-- privates
 
 local function token(value)
-	assert(type(value) == "string" and #value > 0 and #value <= 96 and string.match(value, "^[%w_%.:/%-]+$"), "invalid identity")
+	const valid = type(value) == "string"
+		and #value > 0
+		and #value <= 96
+		and string.match(value, "^[%w_%.:/%-]+$")
+	assert(valid, "invalid identity")
 	return value
 end
 
 local function integer(value)
-	assert(type(value) == "number" and value >= 0 and value <= 9007199254740991 and value % 1 == 0, "invalid integer")
+	const valid = type(value) == "number"
+		and value >= 0
+		and value <= 9007199254740991
+		and value % 1 == 0
+	assert(valid, "invalid integer")
 	return string.format("%.0f", value)
 end
 
-function Codec.reason(value)
+function m.reason(value)
 	local text = string.match(tostring(value), "^[^\r\n]*")
 	text = string.gsub(text, "^[%a_][^:]*:%d+: ", "", 1)
 	text = string.gsub(text, "%c", " "):gsub("|", "/")
@@ -21,14 +32,16 @@ function Codec.reason(value)
 	else
 		text = string.gsub(text, "\194[\128-\159]", " ")
 	end
-	local cut = if #text > 160 then utf8.offset(text, 0, 161) - 1 else #text
+
+	const cut = if #text > 160 then utf8.offset(text, 0, 161) - 1 else #text
 	return string.sub(text, 1, cut)
 end
 
--- FNV-1a 32 over the source with each CRLF read as LF; src/source_digest.rs computes the same.
-function Codec.digest(source)
+-- FNV-1a 32 over the source with each CRLF read as LF;
+-- src/source_digest.rs computes the same.
+function m.digest(source)
 	assert(type(source) == "string", "source must be a string")
-	local text = (string.gsub(source, "\r\n", "\n"))
+	const text = (string.gsub(source, "\r\n", "\n"))
 	local hash = 2166136261
 	for start = 1, #text, 1024 do
 		for _, byte in { string.byte(text, start, math.min(start + 1023, #text)) } do
@@ -40,15 +53,18 @@ function Codec.digest(source)
 end
 
 -- Escaped `/`-joined instance path from the service down.
-function Codec.instancePath(instance)
-	local segments = {}
+function m.instancePath(instance)
+	const segments = {}
 	local current = instance
 	while current and current ~= game do
-		local escaped = string.gsub(current.Name, ".", function(character)
-			local byte = string.byte(character)
-			if byte < 32 or byte > 126 or character == "%" or character == "/" or character == "|" then
+		const escaped = string.gsub(current.Name, ".", function(character)
+			const byte = string.byte(character)
+			if byte < 32 or byte > 126 or character == "%" or character == "/"
+				or character == "|"
+			then
 				return string.format("%%%02X", byte)
 			end
+
 			return nil
 		end)
 		table.insert(segments, 1, escaped)
@@ -57,57 +73,101 @@ function Codec.instancePath(instance)
 	return table.concat(segments, "/")
 end
 
-function Codec.encode(result)
-	local rows = { "HTB2", table.concat({ "R", token(result.id), result.status, integer(result.passed), integer(result.failed), integer(result.skipped), result.reason or "-" }, "\t") }
+function m.encode(result)
+	const rows = {
+		"HTB2",
+		table.concat({
+			"R",
+			token(result.id),
+			result.status,
+			integer(result.passed),
+			integer(result.failed),
+			integer(result.skipped),
+			result.reason or "-",
+		}, "\t"),
+	}
 	if result.status ~= "pass" and result.failures then
 		for index = 1, math.min(#result.failures, 16) do
-			local failure = result.failures[index]
+			const failure = result.failures[index]
 			table.insert(rows, table.concat({ "F", token(failure.id), failure.reason }, "\t"))
 		end
 	end
+
 	for _, metric in result.metrics do
-		table.insert(rows, table.concat({ "M", token(metric.method), token(metric.workload), metric.kind,
-			integer(metric.count), integer(metric.total), integer(metric.maximum), integer(metric.threshold),
-			integer(metric.spikeCount), integer(metric.overflow), integer(metric.window) }, "\t"))
+		table.insert(rows, table.concat({
+			"M",
+			token(metric.method),
+			token(metric.workload),
+			metric.kind,
+			integer(metric.count),
+			integer(metric.total),
+			integer(metric.maximum),
+			integer(metric.threshold),
+			integer(metric.spikeCount),
+			integer(metric.overflow),
+			integer(metric.window),
+		}, "\t"))
 		for _, spike in metric.spikes do
-			table.insert(rows, table.concat({ "P", metric.method, metric.workload, metric.kind, integer(spike[1]), integer(spike[2]) }, "\t"))
+			table.insert(rows, table.concat({
+				"P",
+				metric.method,
+				metric.workload,
+				metric.kind,
+				integer(spike[1]),
+				integer(spike[2]),
+			}, "\t"))
 		end
 	end
-	local sources = table.clone(result.sources or {})
-	table.sort(sources, function(a, b) return a.instance < b.instance end)
+
+	const sources = table.clone(result.sources or {})
+	table.sort(sources, function(a, b)
+		return a.instance < b.instance
+	end)
 	local previous = ""
 	for _, source in sources do
-		assert(#source.instance > 0 and #source.instance <= 400 and not string.find(source.instance, "[^ -{}~]"), "invalid source path")
+		const valid = #source.instance > 0
+			and #source.instance <= 400
+			and not string.find(source.instance, "[^ -{}~]")
+		assert(valid, "invalid source path")
 		assert(source.instance > previous, "duplicate source path")
-		local digest = string.match(source.digest, "^fnv1a32:([%da-f]+:%d+)$")
+		const digest = string.match(source.digest, "^fnv1a32:([%da-f]+:%d+)$")
 		assert(digest, "invalid source digest")
 		local prefix = 0
-		while prefix < #previous and string.byte(previous, prefix + 1) == string.byte(source.instance, prefix + 1) do
+		while prefix < #previous
+			and string.byte(previous, prefix + 1) == string.byte(source.instance, prefix + 1)
+		do
 			prefix += 1
 		end
-		table.insert(rows, table.concat({ "S", integer(prefix), string.sub(source.instance, prefix + 1), digest }, "\t"))
+		table.insert(rows, table.concat({
+			"S",
+			integer(prefix),
+			string.sub(source.instance, prefix + 1),
+			digest,
+		}, "\t"))
 		previous = source.instance
 	end
-	local text = table.concat(rows, "\n") .. "\n"
+
+	const text = table.concat(rows, "\n") .. "\n"
 	assert(#text <= 65536, "payload limit")
 	return buffer.fromstring(text)
 end
 
-function Codec.records(side, name, run, payload)
+function m.records(side, name, run, payload)
 	assert(side == "SERVER" or side == "CLIENT", "invalid side")
 	token(name)
 	token(run)
-	local text = buffer.tostring(payload)
+	const text = buffer.tostring(payload)
 	assert(#text > 0 and #text <= 65536, "payload limit")
-	local checked = side .. "|" .. name .. "|" .. run .. "\0" .. text
+	const checked = side .. "|" .. name .. "|" .. run .. "\0" .. text
 	local a, b = 1, 0
 	for i = 1, #checked do
 		a = (a + string.byte(checked, i)) % 65521
 		b = (b + a) % 65521
 	end
-	local checksum = string.format("%08x", b * 65536 + a)
-	local plain = string.gsub(text, "\n", "|")
-	local chunks = {}
+
+	const checksum = string.format("%08x", b * 65536 + a)
+	const plain = string.gsub(text, "\n", "|")
+	const chunks = {}
 	local start = 1
 	while start <= #plain do
 		local nextStart = math.min(start + CHUNK_BYTES, #plain + 1)
@@ -117,13 +177,24 @@ function Codec.records(side, name, run, payload)
 		table.insert(chunks, string.sub(plain, start, nextStart - 1))
 		start = nextStart
 	end
-	local records = {}
+
+	const records = {}
 	for index, chunk in chunks do
 		table.insert(records, table.concat({
-			side, name, "BUF", "2", run, tostring(index), tostring(#chunks), tostring(#text), checksum, chunk, "END",
+			side,
+			name,
+			"BUF",
+			"2",
+			run,
+			tostring(index),
+			tostring(#chunks),
+			tostring(#text),
+			checksum,
+			chunk,
+			"END",
 		}, "|"))
 	end
 	return records
 end
 
-return Codec
+return m

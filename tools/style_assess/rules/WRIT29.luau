@@ -188,7 +188,7 @@ local function lint(ast, sourcepath, context)
 
 	local function wrapped(location)
 		for _, span in pcallSpans do
-			if syntax.span.subsumes(location, span) then
+			if syntax.span.subsumes(span, location) then
 				return true
 			end
 		end

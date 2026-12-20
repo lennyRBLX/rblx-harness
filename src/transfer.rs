@@ -1,6 +1,7 @@
 //! `harness packages`: carry a harness package from `packages/` or `shared/test_support/` into a
 //! running Studio as a transient in-memory `.rbxm`. Nothing is written to disk, nothing is read
-//! back from Studio except counts and instance paths, and no asset is uploaded.
+//! back from Studio except counts and instance paths, and no asset is uploaded. `push --git`
+//! extracts one folder of a project commit to a temporary directory removed after the push.
 use crate::source_digest::{digest, escape_segment};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
@@ -617,8 +618,8 @@ for Path in Spec.digests do
 	end
 end
 if #Mismatched > 0 or #Missing > 0 or #Extra > 0
-	or Root:GetAttribute("HarnessPackage") ~= Spec.name
-	or Root:GetAttribute("HarnessRevision") ~= Spec.revision then
+	or (Spec.revision ~= "" and (Root:GetAttribute("HarnessPackage") ~= Spec.name
+		or Root:GetAttribute("HarnessRevision") ~= Spec.revision)) then
 	Root:Destroy()
 	table.sort(Mismatched)
 	table.sort(Missing)
@@ -761,7 +762,8 @@ fn clear_code(id: &str) -> String {
     )
 }
 
-/// What to push and where.
+/// What to push and where. An empty `revision` marks a model: its root carries no harness
+/// package attributes and it must hold no scripts.
 pub struct PushRequest<'a> {
     pub id: &'a str,
     pub name: &'a str,
@@ -909,7 +911,7 @@ struct PushArgs {
     all: bool,
     #[arg(long)]
     studio_id: String,
-    /// Dot-joined instance path or JSON array of names from the DataModel.
+    /// Instance path from the DataModel: a JSON array of names, a `/` path or a dot path.
     #[arg(long)]
     parent: Option<String>,
     /// Swap an existing instance of the same name.
@@ -917,24 +919,108 @@ struct PushArgs {
     replace: bool,
     #[arg(long)]
     mcp_cmd: Option<String>,
+    /// Push `<dir>` (or one script file) as committed at `<rev>` in the project's Git
+    /// repository, as `git show <rev>:<dir>` names it. Needs --parent.
+    #[arg(long, conflicts_with = "all", requires = "parent")]
+    git: Option<String>,
 }
 
-fn parse_parent(text: &str) -> Result<Vec<String>> {
-    let items: Vec<String> = if text.trim_start().starts_with('[') {
-        serde_json::from_str(text)
-            .map_err(|_| anyhow!("--parent JSON must be an array of names"))?
-    } else {
-        text.strip_prefix("game.")
-            .unwrap_or(text)
-            .split('.')
-            .map(str::to_string)
-            .collect()
-    };
+fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .context("cannot run git")?;
     ensure!(
-        !items.is_empty() && items.iter().all(|s| !s.is_empty()),
-        "--parent needs nonempty instance names"
+        out.status.success(),
+        "git {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
     );
-    Ok(items)
+    Ok(out.stdout)
+}
+
+/// A package read from `<rev>:<dir>` of the Git repository holding `root`, extracted under
+/// `scratch`. Returns the package and the resolved commit. The name defaults to the last
+/// path component, without the script suffix for a file.
+pub fn git_package(
+    root: &Path,
+    spec: &str,
+    name: Option<&str>,
+    scratch: &Path,
+) -> Result<(Package, String)> {
+    let (rev, dir) = spec
+        .split_once(':')
+        .filter(|(rev, dir)| !rev.is_empty() && !dir.is_empty())
+        .ok_or_else(|| anyhow!("--git takes <rev>:<dir>, such as HEAD:plugins/Tool/src"))?;
+    let dir = dir.trim_matches('/');
+    ensure!(
+        Path::new(dir)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_))),
+        "--git path must be repository-relative without '..'"
+    );
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).trim().to_string();
+    let repo = PathBuf::from(text(git_bytes(root, &["rev-parse", "--show-toplevel"])?));
+    let commit = text(git_bytes(
+        &repo,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )?);
+    let object = format!("{commit}:{dir}");
+    let kind = text(git_bytes(&repo, &["cat-file", "-t", &object])?);
+    let listing = match kind.as_str() {
+        "tree" => git_bytes(&repo, &["ls-tree", "-r", "-z", &commit, "--", dir])?,
+        "blob" => git_bytes(&repo, &["ls-tree", "-z", &commit, "--", dir])?,
+        other => bail!("{spec} is a Git {other}, not a folder or file"),
+    };
+    let mut bytes = 0usize;
+    for row in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let row = std::str::from_utf8(row).context("non-UTF-8 path in Git tree")?;
+        let (meta, path) = row
+            .split_once('\t')
+            .ok_or_else(|| anyhow!("unexpected git ls-tree row"))?;
+        // Regular files only: symlinks and submodules stay out.
+        if !matches!(meta.split(' ').next(), Some("100644" | "100755")) {
+            continue;
+        }
+        ensure!(
+            Path::new(path)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_))),
+            "unexpected Git path {path}"
+        );
+        let data = git_bytes(&repo, &["cat-file", "blob", &format!("{commit}:{path}")])?;
+        bytes += data.len();
+        ensure!(bytes as u64 <= SOURCE_LIMIT, "package source exceeds 64 MiB");
+        let target = scratch.join(path);
+        fs::create_dir_all(target.parent().unwrap())?;
+        fs::write(&target, data)?;
+    }
+    let source = scratch.join(dir);
+    ensure!(source.exists(), "{spec} holds no regular files");
+    let last = file_name(&source)?;
+    let derived = if kind == "blob" {
+        script_kind(&last)
+            .map(|(stem, _)| stem.to_string())
+            .ok_or_else(|| anyhow!("{spec} is not a script file"))?
+    } else {
+        last
+    };
+    let package = Package {
+        name: name.map_or(derived, str::to_string),
+        rel: spec.to_string(),
+        source,
+        parent: Vec::new(),
+    };
+    Ok((package, commit))
+}
+
+/// `--parent` in the shared instance-path grammar: a JSON array of names, a `/` path, or a dot
+/// path split at every dot.
+fn parse_parent(text: &str) -> Result<Vec<String>> {
+    crate::lsp::paths::container_names(text).map_err(|e| anyhow!("--parent: {e:#}"))
 }
 
 pub fn run(args: &[OsString]) -> Result<i32> {
@@ -978,19 +1064,29 @@ fn run_push(args: &[OsString]) -> Result<i32> {
             return Ok(if e.use_stderr() { 2 } else { 0 });
         }
     };
-    ensure!(a.all != a.name.is_some(), "pass one package name or --all");
+    ensure!(
+        a.all != (a.name.is_some() || a.git.is_some()),
+        "pass one package name, --git or --all"
+    );
     ensure!(
         !(a.all && a.parent.is_some()),
         "--parent applies to one package; omit it with --all"
     );
     let harness = crate::gates::harness_root();
-    let packages = discover(&harness)?;
-    let selected: Vec<&Package> = match &a.name {
-        Some(name) => vec![resolve(&packages, name)?],
-        None => packages.iter().collect(),
+    let scratch = tempfile::tempdir()?;
+    let (packages, revision) = match &a.git {
+        Some(spec) => {
+            let root = std::env::current_dir()?;
+            let (package, commit) = git_package(&root, spec, a.name.as_deref(), scratch.path())?;
+            (vec![package], format!("git:{commit}"))
+        }
+        None => (discover(&harness)?, revision(&harness)),
+    };
+    let selected: Vec<&Package> = match (&a.name, &a.git) {
+        (Some(name), None) => vec![resolve(&packages, name)?],
+        _ => packages.iter().collect(),
     };
     let parent = a.parent.as_deref().map(parse_parent).transpose()?;
-    let revision = revision(&harness);
     let mut transport = studio_transport(a.mcp_cmd.as_deref(), &a.studio_id)?;
     let mut failed = 0;
     for package in selected {

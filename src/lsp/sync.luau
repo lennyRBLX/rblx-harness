@@ -1,6 +1,7 @@
 -- Language-server freshness: compares each script's Source with the copy the broker last
 -- acknowledged, kept in `shared.__HarnessLsp[key]`, and returns added, changed and removed paths.
 -- The copies are references to Studio's own strings, so nothing is duplicated or written out.
+-- Subtrees whose root has the attribute `HarnessBackup = true` are skipped and listed.
 local PLACE_SERVICES = {
 	"Workspace", "Lighting", "MaterialService", "ReplicatedFirst", "ReplicatedStorage",
 	"ServerScriptService", "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer",
@@ -11,10 +12,34 @@ local STATE_SECONDS = 3600
 local states = shared.__HarnessLsp or {}
 shared.__HarnessLsp = states
 
-local function current(): ({ [string]: string }, { string })
-	local sources, counts = {}, {}
+local function isBackup(instance: Instance): boolean
+	local ok, value = pcall(instance.GetAttribute, instance, "HarnessBackup")
+	return ok and value == true
+end
+
+local function current(): ({ [string]: string }, { string }, { string })
+	local sources, counts, backups = {}, {}, {}
+	local backupRoots = {}
+	local function insideBackup(instance: Instance): boolean
+		local node = instance.Parent
+		while node and node ~= game do
+			if backupRoots[node] then
+				return true
+			end
+			node = node.Parent
+		end
+		return false
+	end
 	local function add(instance: Instance)
+		if isBackup(instance) then
+			backupRoots[instance] = true
+			table.insert(backups, instancePath(instance))
+			return
+		end
 		if not SCRIPT_CLASSES[instance.ClassName] then
+			return
+		end
+		if next(backupRoots) ~= nil and insideBackup(instance) then
 			return
 		end
 		local ok, source = pcall(function()
@@ -46,7 +71,8 @@ local function current(): ({ [string]: string }, { string })
 		end
 	end
 	table.sort(ambiguous)
-	return sources, ambiguous
+	table.sort(backups)
+	return sources, ambiguous, backups
 end
 
 local function list(paths: { string }): string
@@ -76,10 +102,16 @@ if Request.op == "diff" then
 	if state.Pending and Request.ack == state.Pending.Gen then
 		state.Known = state.Pending.Map
 	end
-	local sources, ambiguous = current()
+	local sources, ambiguous, backups = current()
 	state.Gen += 1
 	state.Pending = { Gen = state.Gen, Map = sources }
-	local head = string.format('{"gen":%d,"place_id":%d,"ambiguous":%s', state.Gen, game.PlaceId, list(ambiguous))
+	local head = string.format(
+		'{"gen":%d,"place_id":%d,"ambiguous":%s,"backups":%s',
+		state.Gen,
+		game.PlaceId,
+		list(ambiguous),
+		list(backups)
+	)
 	if Request.reset then
 		state.Known = {}
 		return reply(head .. ',"reset":true}')
@@ -106,6 +138,9 @@ if Request.op == "diff" then
 		return reply(head .. ',"overflow":true}')
 	end
 	return reply(body)
+elseif Request.op == "backups" then
+	local _, _, backups = current()
+	return reply('{"backups":' .. list(backups) .. "}")
 elseif Request.op == "drop" then
 	states[Request.key] = nil
 	return reply('{"dropped":true}')

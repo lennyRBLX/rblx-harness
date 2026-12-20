@@ -9,6 +9,7 @@
 - Read live state from Instances or the bridge, never from a connector `require`.
 - Audit both versions, cloned children and callers. The candidate runs top-level code again, including connections, Instance creation, registrations and name or tag lookups. The target must be Archivable and the clone must contain no `BaseScript` descendants. Check for omitted non-Archivable descendants. When required, cloned child modules load fresh and unchanged sibling modules keep their cached state. Patch changed dependencies before their owners.
 - The 8-second watchdog covers the whole patch or undo request, including any target and candidate requires. If the watchdog fires while the request is pending, it faults the bridge for the rest of the playtest. A non-yielding module can block the watchdog.
+- `harness studio reload invoke` calls a function on a live module through the bridge and returns its values. `reload result` collects a call that is still running.
 
 ## Loop
 

@@ -4,7 +4,7 @@ use super::docs::{Docs, SyncCounts};
 use super::features;
 use super::server::{Launch, LspChild};
 use super::{port as port_for, probe_info, BrokerFiles};
-use crate::source::{Scope, SourceCache};
+use crate::source::{Scope, SourceCache, SourceSet};
 use crate::studio_link::{
     decode_reply, is_transport_error, luau_request, BatchEntry, BatchResult, StudioRpc,
 };
@@ -66,6 +66,13 @@ struct Place {
     synced: bool,
     ack: Option<u64>,
     crashes: VecDeque<Instant>,
+    /// Instance paths of `HarnessBackup` subtrees from the last diff; their scripts stay closed.
+    backups: Vec<String>,
+    /// Set when the last sync found the place playing: answers come from the open documents,
+    /// the last Edit snapshot.
+    play_stale: bool,
+    /// The last full read of the place, which rule runs reuse while it plays.
+    last_set: Option<SourceSet>,
 }
 
 impl Place {
@@ -79,6 +86,57 @@ impl Place {
         self.synced = false;
         self.ack = None;
         self.studio_id = None;
+        self.play_stale = false;
+        self.last_set = None;
+    }
+}
+
+/// `set` without scripts inside `backups` subtrees.
+fn without_backups(mut set: SourceSet, backups: &[String]) -> SourceSet {
+    if !backups.is_empty() {
+        set.entries.retain(|e| !backups.iter().any(|b| under(&e.instance_path, b)));
+    }
+    set
+}
+
+fn under(path: &str, root: &str) -> bool {
+    path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The open documents as a source set, for rule runs while the place plays.
+fn docs_set(place_id: u64, docs: &Docs) -> SourceSet {
+    SourceSet {
+        place_id,
+        entries: docs
+            .open
+            .iter()
+            .map(|(path, doc)| crate::source::SourceEntry {
+                instance_path: path.clone(),
+                class_name: doc.class_name.clone(),
+                run_context: None,
+                digest: doc.digest.clone(),
+                text: Arc::clone(&doc.text),
+            })
+            .collect(),
+    }
+}
+
+/// `set` as it was at `baseline`: changed scripts carry their baseline text and scripts added
+/// since are left out.
+fn baseline_set(set: &SourceSet, baseline: &Baseline) -> SourceSet {
+    SourceSet {
+        place_id: set.place_id,
+        entries: set
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let (digest, text) = baseline.get(&entry.instance_path)?;
+                let mut entry = entry.clone();
+                entry.digest = digest.clone();
+                entry.text = Arc::clone(text);
+                Some(entry)
+            })
+            .collect(),
     }
 }
 
@@ -332,7 +390,7 @@ impl Broker {
     /// changed; changed scripts are read in pages.
     fn sync(&self, rpc: &mut StudioRpc, place: &mut Place) -> Result<SyncCounts> {
         let studios = rpc.list_studios()?;
-        let matching: Vec<String> = studios
+        let entries: Vec<&Value> = studios
             .iter()
             .filter(|s| {
                 s["place_id"]
@@ -340,6 +398,21 @@ impl Broker {
                     .or_else(|| s["place_id"].as_str()?.parse().ok())
                     == Some(place.place_id)
             })
+            .collect();
+        // A playtest's windows share the PlaceId and its Edit data model is not current; answer
+        // from the last Edit snapshot.
+        if entries.iter().any(|s| s["mode"] == "Play") {
+            ensure!(
+                place.synced,
+                "play-mode: {} is playing and no Edit snapshot is held yet; stop the playtest, then retry",
+                place.name
+            );
+            place.play_stale = true;
+            return Ok(SyncCounts::default());
+        }
+        place.play_stale = false;
+        let matching: Vec<String> = entries
+            .iter()
             .filter_map(|s| s["id"].as_str().map(str::to_string))
             .collect();
         let studio_id = match matching.as_slice() {
@@ -376,6 +449,12 @@ impl Broker {
         let gen = reply["gen"]
             .as_u64()
             .ok_or_else(|| anyhow!("lsp-sync-unparseable: diff returned no generation"))?;
+        place.backups = reply["backups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect();
         let server = place
             .child
             .as_ref()
@@ -384,6 +463,7 @@ impl Broker {
         let full = reply["reset"] == true || reply["overflow"] == true;
         let counts = if full {
             let set = rpc.read_sources(&Scope::Place, &mut place.cache)?;
+            let set = without_backups(set, &place.backups);
             let counts = place.docs.reconcile_full(server, &root, &set)?;
             place.synced = true;
             counts
@@ -427,6 +507,7 @@ impl Broker {
                     Some(set) => place.docs.reconcile_paths(server, &root, &set, &wanted)?,
                     None => {
                         let set = rpc.read_sources(&Scope::Place, &mut place.cache)?;
+                        let set = without_backups(set, &place.backups);
                         place.docs.reconcile_full(server, &root, &set)?
                     }
                 };
@@ -545,6 +626,17 @@ impl Broker {
                   "ambiguous": place.docs.ambiguous}))
     }
 
+    /// The first baseline of `place` held under one of `request.baseline_keys`.
+    fn baseline_for(&self, request: &Value, place: &str) -> Option<Baseline> {
+        let snapshots = self.snapshots.lock().unwrap();
+        request["baseline_keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(|key| snapshots.get(key)?.get(place)?.clone())
+    }
+
     fn query(&self, request: &Value) -> Result<Value> {
         let tool = request["tool"]
             .as_str()
@@ -561,6 +653,14 @@ impl Broker {
             Some(_) => "waiting",
             None => "unreachable",
         };
+        ensure!(
+            !(place.play_stale && tool == "edit" && args["apply"] == true),
+            "play-mode: {} is playing; stop the playtest before applying edits",
+            place.name
+        );
+        let baseline = (tool == "diagnostics")
+            .then(|| self.baseline_for(args, &place.name))
+            .flatten();
         let root = self.launch.root.clone();
         let server = place.child.as_ref().unwrap();
         let mut write = |batch: &[BatchEntry]| self.with_studio(|rpc| write_batch(rpc, batch));
@@ -570,6 +670,7 @@ impl Broker {
             docs: &mut place.docs,
             root: &root,
             write: &mut write,
+            baseline: baseline.as_ref(),
         };
         let mut result = features::run(tool, args, &mut cx)?;
         if let Some(object) = result.as_object_mut() {
@@ -581,6 +682,9 @@ impl Broker {
                        "closed": counts.closed, "documents": place.docs.open.len(),
                        "ms": sync_ms}),
             );
+            if place.play_stale {
+                object.insert("stale".into(), json!("play-mode-stale"));
+            }
             if plugin != "connected" {
                 object.insert(
                     "warning".into(),
@@ -595,7 +699,8 @@ impl Broker {
     }
 
     /// `rules`: syncs the place, reads it through the place's digest cache (only scripts whose
-    /// text is not held are fetched) and runs the rule families on `paths`.
+    /// text is not held are fetched), resolves the requested paths and runs the rule families
+    /// on them. With a held baseline under `baseline_keys`, each finding is marked new or old.
     fn rules(&self, request: &Value) -> Result<Value> {
         let strings = |key: &str| -> Vec<String> {
             request[key]
@@ -605,22 +710,112 @@ impl Broker {
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect()
         };
-        let paths = strings("paths");
-        ensure!(!paths.is_empty(), "bad-request: paths is required");
+        let specs = strings("paths");
+        ensure!(!specs.is_empty(), "bad-request: paths is required");
         let families = strings("families");
         let place = self.place(request["place"].as_str())?;
         let mut place = place.lock().unwrap();
         let place = &mut *place;
         let started = Instant::now();
         self.ready(place)?;
-        let set = self.with_studio(|rpc| rpc.read_sources(&Scope::Place, &mut place.cache))?;
+        let set = if place.play_stale {
+            place
+                .last_set
+                .clone()
+                .unwrap_or_else(|| docs_set(place.place_id, &place.docs))
+        } else {
+            let set = self.with_studio(|rpc| rpc.read_sources(&Scope::Place, &mut place.cache))?;
+            let set = without_backups(set, &place.backups);
+            place.last_set = Some(set.clone());
+            set
+        };
         let read_ms = started.elapsed().as_millis() as u64;
+        let (paths, missing) = crate::checks::studio::resolve_specs(
+            &set,
+            &specs,
+            &place.backups,
+            request["loose_dots"] != true,
+        );
         let mut report = crate::checks::studio::rule_report(&self.project, &set, &paths, &families)?;
+        let baseline = self.baseline_for(request, &place.name);
+        let old = match &baseline {
+            Some(baseline) => {
+                let before = baseline_set(&set, baseline);
+                let unchanged = before.entries.len() == set.entries.len()
+                    && before.entries.iter().zip(&set.entries).all(|(a, b)| a.digest == b.digest);
+                if unchanged {
+                    Some((report.clone(), before))
+                } else {
+                    let kept: Vec<String> =
+                        paths.iter().filter(|p| before.get(p).is_some()).cloned().collect();
+                    let old = crate::checks::studio::rule_report(
+                        &self.project,
+                        &before,
+                        &kept,
+                        &families,
+                    )?;
+                    Some((old, before))
+                }
+            }
+            None => None,
+        };
+        report["baseline"] = crate::checks::studio::mark_findings(
+            &mut report,
+            &set,
+            old.as_ref().map(|(r, s)| (r, s)),
+        );
+        report["resolved"] = json!(paths);
+        report["missing"] = json!(missing);
         report["source"] = json!({"read": "broker", "scripts": set.entries.len(), "ms": read_ms});
+        if place.play_stale {
+            report["stale"] = json!("play-mode-stale");
+        }
         // Keep every text of the place so the next run fetches only changed scripts.
         let keep: BTreeSet<String> = set.entries.iter().map(|e| e.digest.clone()).collect();
         place.cache.retain(|d| keep.contains(d));
         Ok(report)
+    }
+
+    /// `resolve`: syncs the place and resolves `paths` against its scripts and their
+    /// ancestors. Exact paths pass through with `exists`; dot paths must match one path.
+    fn resolve(&self, request: &Value) -> Result<Value> {
+        let place = self.place(request["place"].as_str())?;
+        let mut place = place.lock().unwrap();
+        let place = &mut *place;
+        self.ready(place)?;
+        let known = super::paths::with_ancestors(
+            place
+                .docs
+                .open
+                .keys()
+                .chain(place.docs.ambiguous.iter())
+                .chain(place.backups.iter())
+                .map(String::as_str),
+        );
+        let rows: Vec<Value> = request["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|spec| {
+                let parsed = super::paths::parse_spec(spec);
+                match parsed {
+                    Ok(super::paths::PathSpec::Exact(path)) => {
+                        json!({"spec": spec, "path": path, "exists": known.contains(&path)})
+                    }
+                    Ok(dotted) => match super::paths::resolve(&dotted, known.iter().map(String::as_str)) {
+                        Ok(path) => json!({"spec": spec, "path": path, "exists": true}),
+                        Err(error) => json!({"spec": spec, "error": format!("{error:#}")}),
+                    },
+                    Err(error) => json!({"spec": spec, "error": format!("{error:#}")}),
+                }
+            })
+            .collect();
+        let mut out = json!({"place": place.name, "paths": rows});
+        if place.play_stale {
+            out["stale"] = json!("play-mode-stale");
+        }
+        Ok(out)
     }
 
     fn handle(&self, line: &str, stream: &mut UnixStream) -> Result<bool> {
@@ -633,6 +828,7 @@ impl Broker {
             Some("snapshot") => self.snapshot(&request),
             Some("changes") => self.changes(&request),
             Some("rules") => self.rules(&request),
+            Some("resolve") => self.resolve(&request),
             Some("stop") => {
                 self.stop.store(true, Ordering::SeqCst);
                 Ok(json!({"stopping": true}))
@@ -757,6 +953,9 @@ pub fn serve(options: Options) -> Result<i32> {
                     synced: false,
                     ack: None,
                     crashes: VecDeque::new(),
+                    backups: Vec::new(),
+                    play_stale: false,
+                    last_set: None,
                 }))
             })
             .collect(),

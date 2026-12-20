@@ -7,66 +7,66 @@ export type Gifts = {
 		From: number,
 		Id: string,
 		Kind: string,
-		Uid: string
-	} }
+		Uid: string,
+	} },
 }
 export type Loadout = {
 	Specialization: string,
 	Utilities: { string },
-	Weapon: string
+	Weapon: string,
 }
 export type Match = {
 	Kills: number,
 	Matches: number,
 	Playtime: number,
-	Wins: number
+	Wins: number,
 }
 export type Matchmaking = {
-	Elo: number
+	Elo: number,
 }
 export type Payments = {
 	Owns: { [string]: boolean },
 	Pending: { {
 		At: number,
 		ProductId: string,
-		To: number
+		To: number,
 	} },
-	Purchases: { string }
+	Purchases: { string },
 }
 export type Data = {
 	Gifts: Gifts,
 	Loadout: Loadout,
 	Match: Match,
 	Matchmaking: Matchmaking,
-	Payments: Payments
+	Payments: Payments,
 }
 
 return {
 	Gifts = {
 		Claimed = {},
-		Inbox = {}
+		Inbox = {},
 	},
 	Loadout = {
 		Specialization = "",
 		Utilities = {
 			"",
 			"",
-			""
+			"",
 		},
-		Weapon = ""
+		Weapon = "",
 	},
 	Match = {
 		Kills = 0,
 		Matches = 0,
 		Playtime = 0,
-		Wins = 0
+		Wins = 0,
 	},
 	Matchmaking = {
-		Elo = 1000
+		Elo = 1000,
 	},
 	Payments = {
 		Owns = {},
 		Pending = {},
-		Purchases = {}
-	}
+		Purchases = {},
+	},
 }

@@ -12,7 +12,10 @@ Load before relying on engine access, timing, replication, startup or cleanup.
 - Record RunContext/location; ModuleScripts inherit caller privileges. Attributes use `GetAttribute`, not property access. MCP, Command Bar, plugins and game scripts are distinct callers; untested MCP access stays unknown.
 - Read a property default in Studio before relying on the documented value.
 - Assignment/readback proves neither effect, persistence nor replication. Decline known inaccessible operations; no retry loops or identity elevation.
-- Resolve metadata/version conflicts at the decisive source, not by permissiveness. Researchers report stale caches to the primary for `api --sync`.
+- Resolve metadata/version conflicts at the decisive source, not by permissiveness. Researchers report stale caches to the primary, which runs `harness api --sync` and rechecks the affected facts, or labels them as from a stale dump.
+- Before reusing rules for a package said to match another's API, read its public functions and types and list the differences.
+- When a probe contradicts a requested rule, keep the behavior that meets the rule's purpose, test that purpose, and report the deviation with the measurement.
+- A Studio connector action that needs a permission waits for the user to grant it on the experience's own permission set. List the Studios again before retrying.
 - Keep human `house_overlay.txt` entries separate from sourced records; propose exact additions with evidence. Batch `$ref` resolves through `shared`, then sibling fields; retain referenced evidence.
 
 Author Script/LocalScript/ModuleScript source in stopped Edit. Distinguish authoring, cloning prepared code, object creation and activation. For unresolved behavior, use [probes.md](../../rblx-debug/references/probes.md).

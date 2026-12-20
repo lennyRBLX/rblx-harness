@@ -17,12 +17,13 @@ Before writing a helper, search with `lsp_symbols` (kind `workspace`) by the nam
 | Luau lookup, templates and type diagnostics | [Project tools](references/luau.md#project-tools) |
 | Types, collections, text | [Language behavior](references/luau.md#language-behavior) |
 | Codecs, remotes, HTTP | [Network](references/network.md) |
+| What replicates between server and clients | [Replication](references/replication.md) |
 | Module layout, startup, players, cleanup, replicated values | [Module patterns](references/runtime.md#module-patterns) |
 | Lifecycle, tasks, Signals, PlayerData, Actors, profiling, assets | [Runtime](references/runtime.md) |
 | Logs and diagnostics | [Logging](references/logging.md) |
 | GUI behavior | [GUI](../rblx-gui/SKILL.md) |
-| Test selection or source | [Testing](../rblx-test/SKILL.md) |
+| Test selection, specs or drivers; load before writing a driver | [Testing](../rblx-test/SKILL.md) |
 | Subagent assignments | [Delegation](../rblx-plan/references/delegation.md) |
 | Independent review | [Review](../rblx-review/SKILL.md) |
 
-Check authority, lifecycle and affected performance before handing off. Use `lsp_diagnostics` on changed scripts and on callers that `lsp_navigate` references find for a signature change. Run `harness check studio` ([checks](../../../TOOLS.md#checks)) on changed scripts.
+Before the first edit, take `lsp_diagnostics` on the target scripts and their direct callers. Check authority, lifecycle and affected performance before handing off. Use `lsp_diagnostics` on changed scripts and on callers that `lsp_navigate` references find for a signature change, and compare with the first reading. Run `harness check studio` ([checks](../../../TOOLS.md#checks)) on changed scripts. It marks each finding new or old against the session baseline and blocks only on new errors; `--new-only` hides old ones. Report old findings as a count.

@@ -420,6 +420,26 @@ fn transport_chunk(
     Ok(plain.replace('|', "\n").into_bytes())
 }
 
+/// The error for records of the expected script and run that carry the other side. Stopped
+/// Edit is not a server, so the Jest driver prints CLIENT records there.
+fn side_hint(found: &str) -> String {
+    let jest = if found == "CLIENT" {
+        "; Jest in stopped Edit emits CLIENT"
+    } else {
+        ""
+    };
+    format!("incorrect runtime prefix: this script and run printed {found} records{jest}; collect with side {found}")
+}
+
+/// Appended to `missing output` when a SERVER collection may be waiting on CLIENT records.
+pub fn missing_hint(side: &str) -> &'static str {
+    if side == "SERVER" {
+        "; Jest in stopped Edit emits CLIENT, so collect a JestDriver run with side CLIENT"
+    } else {
+        ""
+    }
+}
+
 pub struct Collector {
     expected: Option<(String, String, String)>,
     groups: Vec<Group>,
@@ -451,7 +471,7 @@ impl Collector {
                             return Ok(());
                         }
                         if side != expected_side {
-                            bail!("incorrect runtime prefix")
+                            bail!("{}", side_hint(side))
                         }
                     }
                     if !matches!(version, "1" | "2") {

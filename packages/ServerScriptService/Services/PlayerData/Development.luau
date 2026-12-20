@@ -2,7 +2,7 @@
 return {
 	Gifts = {
 		Claimed = {
-			"gift-0000"
+			"gift-0000",
 		},
 		Inbox = {
 			{
@@ -11,41 +11,41 @@ return {
 				From = 55555555,
 				Id = "12345",
 				Kind = "entitlement",
-				Uid = "gift-0002"
-			}
-		}
+				Uid = "gift-0002",
+			},
+		},
 	},
 	Loadout = {
 		Specialization = "",
 		Utilities = {
 			"",
 			"",
-			""
+			"",
 		},
-		Weapon = ""
+		Weapon = "",
 	},
 	Match = {
 		Kills = 137,
 		Matches = 84,
 		Playtime = 19340,
-		Wins = 9
+		Wins = 9,
 	},
 	Matchmaking = {
-		Elo = 1180
+		Elo = 1180,
 	},
 	Payments = {
 		Owns = {
-			["12345"] = true
+			["12345"] = true,
 		},
 		Pending = {
 			{
 				At = 1754600000,
 				ProductId = "998877",
-				To = 987654321
-			}
+				To = 987654321,
+			},
 		},
 		Purchases = {
-			"example-purchase-id"
-		}
-	}
+			"example-purchase-id",
+		},
+	},
 }

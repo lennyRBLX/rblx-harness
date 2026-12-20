@@ -1,5 +1,6 @@
 """Fake StudioMCP for the language-server broker: the studio_link fake's place, reads and
-commits, plus `list_roblox_studios` and the broker's `shared.__HarnessLsp` diff program."""
+commits, plus `list_roblox_studios` and the broker's `shared.__HarnessLsp` diff program. An
+instance with the attribute `HarnessBackup` true hides the scripts below it from the diff."""
 import json, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -8,6 +9,9 @@ exec(_source[:_source.index("\nfor line in sys.stdin:")])  # load, digest, read,
 
 
 def sync(state, req):
+    roots = backup_roots(state)
+    if req.get("op") == "backups":
+        return reply({"backups": roots})
     states = state.setdefault("lsp", {})
     st = states.get(req["key"])
     if st is None:
@@ -19,6 +23,8 @@ def sync(state, req):
         st["known"] = st["pending"]["map"]
     counts, sources = {}, {}
     for s in state["scripts"]:
+        if any(s["path"] == r or s["path"].startswith(r + "/") for r in roots):
+            continue
         counts[s["path"]] = counts.get(s["path"], 0) + 1
         sources[s["path"]] = s["source"]
     ambiguous = sorted(p for p, n in counts.items() if n > 1)
@@ -28,7 +34,7 @@ def sync(state, req):
     st["pending"] = {"gen": st["gen"], "map": sources}
     state.setdefault("diff_calls", 0)
     state["diff_calls"] += 1
-    head = {"gen": st["gen"], "place_id": state["place_id"], "ambiguous": ambiguous}
+    head = {"gen": st["gen"], "place_id": state["place_id"], "ambiguous": ambiguous, "backups": roots}
     if req.get("reset"):
         st["known"] = {}
         return reply(dict(head, reset=True))
@@ -40,6 +46,11 @@ def sync(state, req):
     if enc(body) > req["budget"]:
         return reply(dict(head, overflow=True))
     return reply(body)
+
+
+def backup_roots(state):
+    return sorted(i["path"] for i in state.get("instances", [])
+                  if i.get("attributes", {}).get("HarnessBackup") is True)
 
 
 for line in sys.stdin:

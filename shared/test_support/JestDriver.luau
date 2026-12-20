@@ -74,7 +74,7 @@ local function checkRequest(roots: { Instance }, options: Options)
 end
 
 local function failureLine(message: string): string
-	local plain = string.gsub(message, "\027%[[%d;]*m", "")
+	const plain = string.gsub(message, "\027%[[%d;]*m", "")
 	return Codec.reason(string.match(plain, "^%s*(.*)") or plain)
 end
 
@@ -83,8 +83,9 @@ local function failureReason(summary): string
 	for _, suite in summary.testResults do
 		for _, test in suite.testResults do
 			if test.status == "failed" then
-				local detail = test.failureMessages and test.failureMessages[1]
-				return Codec.reason(test.fullName .. ": " .. (if detail then failureLine(detail) else "assertion failed"))
+				const detail = test.failureMessages and test.failureMessages[1]
+				const line = if detail then failureLine(detail) else "assertion failed"
+				return Codec.reason(test.fullName .. ": " .. line)
 			end
 		end
 		if not suiteFailure and suite.testExecError then

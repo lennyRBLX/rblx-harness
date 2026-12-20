@@ -1,193 +1,344 @@
-local RunService = game:GetService("RunService")
+-- Hot reload bridge: patches, undoes and calls live modules in a playtest.
+const OWNER_ATTRIBUTE = "HarnessHotReloadSession"
+const REQUEST_ATTRIBUTE = "RequestId"
+const REVISION_ATTRIBUTE = "Revision"
+const SESSION_ATTRIBUTE = "Session"
+const MESSAGE_ATTRIBUTE = "Message"
+const STATUS_ATTRIBUTE = "Status"
+const SIDE_ATTRIBUTE = "Side"
+const GENERATION_LIMIT = 24
+const WATCHDOG_SECONDS = 8
+const DESCRIBE_DEPTH = 4
+const ENTRY_LIMIT = 64
+const CALL_LIMIT = 24
 
-assert(RunService:IsStudio() and RunService:IsRunning(), "Hot reload is for Studio playtests only")
+const RunService = game:GetService("RunService")
 
-local Root = script.Parent
-local PatchCore = require(Root.PatchCore)
-local Command = Root.Command
-local Records = {}
-local Retained = {}
-local Busy = false
-local Faulted = false
-local GenerationLimit = 24
+const PatchCore = require(script.Parent.PatchCore)
 
-local function Report(RequestId, Status, Message)
-	Root:SetAttribute("RequestId", RequestId)
-	Root:SetAttribute("Message", Message)
-	Root:SetAttribute("Status", Status)
+const root = script.Parent
+const command = root.Command
+const records = {}
+const retained = {}
+const calls = {}
+const callOrder = {}
+local busy = false
+local faulted = false
+
+if not RunService:IsStudio() or not RunService:IsRunning() then
+	error("Hot reload is for Studio playtests only", 2)
 end
 
-local function Patch(Request)
-	local Target = Request.Target
-	local Candidate = Request.Candidate
-	assert(typeof(Target) == "Instance" and Target:IsA("ModuleScript"), "Target must be a ModuleScript")
-	assert(
-		typeof(Candidate) == "Instance" and Candidate:IsA("ModuleScript"),
-		"Candidate must be a ModuleScript"
-	)
-	assert(Target ~= Candidate and Target:IsDescendantOf(game), "Target must be a live module")
-	assert(Candidate.Parent == Target.Parent, "Candidate must preserve the target's parent")
-	assert(
-		Candidate:GetAttribute("HarnessHotReloadSession") == Root:GetAttribute("Session"),
-		"Unowned candidate"
-	)
+-- privates
+local function setAttribute(name, value)
+	const ok, err = pcall(root.SetAttribute, root, name, value)
+	if not ok then
+		error(err, 0)
+	end
+end
 
-	for _, Descendant in Candidate:GetDescendants() do
-		assert(not Descendant:IsA("BaseScript"), "Candidates cannot contain executable scripts")
+local function report(requestId, status, message)
+	setAttribute(REQUEST_ATTRIBUTE, requestId)
+	setAttribute(MESSAGE_ATTRIBUTE, message)
+	setAttribute(STATUS_ATTRIBUTE, status)
+end
+
+local function side()
+	return if RunService:IsServer() then "Server" else "Client"
+end
+
+local function patchSingleton(request, target, record, revision)
+	const current = require(target)
+	if record then
+		assert(current == record.Export, "Module export identity changed")
+		assert(
+			PatchCore.Bound(current, record.Changes),
+			"Functions changed outside the reloader"
+		)
 	end
 
-	local Record = Records[Target]
-	local Revision = Record and Record.Revision or 0
-	assert(Request.ExpectedRevision == Revision, "Stale reload revision")
-	local Mode = Request.Mode or "Flat"
-	assert(Mode == "Flat" or Mode == "Singleton", "Unknown patch mode")
-	assert(not Record or Record.Mode == Mode, "Target was patched in another mode")
-	local Current = require(Target)
-
-	if Mode == "Singleton" then
-		if Record then
-			assert(Current == Record.Export, "Module export identity changed")
-			assert(PatchCore.Bound(Current, Record.Changes), "Functions changed outside the reloader")
-		end
-
-		local Base = Record and Record.Source or Request.BaseSource
-		local Text = PatchCore.ApplyPairs(Base, Request.Pairs)
-		assert(Text == Request.PatchedSource, "Candidate source differs from the pair result")
-		local Fresh = require(Candidate)
-		assert(Fresh ~= Current, "Candidate returned the original module; no reload performed")
-		local Changes = PatchCore.Rebind(Current, Fresh)
-		local NextRevision = Revision + 1
-		Records[Target] = {
-			Mode = Mode,
-			Export = Current,
-			Changes = Changes,
-			Source = Text,
-			PreviousSource = Base,
-			Revision = NextRevision,
-			CanUndo = true,
-		}
-		Root:SetAttribute("Revision", NextRevision)
-		return "Rebound " .. #Changes .. " functions on " .. Target:GetFullName() .. " at revision " .. NextRevision
-	end
-
-	local Expected = PatchCore.Snapshot(Current)
-
-	if Record then
-		assert(Current == Record.Export, "Module export identity changed")
-		assert(PatchCore.Matches(Current, Record.After), "Exports changed outside the reloader")
-	end
-
-	local Fresh = require(Candidate)
-	assert(Fresh ~= Current, "Candidate returned the original module; no reload performed")
-	local Before, After = PatchCore.Replace(Current, Fresh, Record and Record.After or Expected)
-	local NextRevision = Revision + 1
-	Records[Target] = {
-		Mode = Mode,
-		Export = Current,
-		Before = Before,
-		After = After,
-		Revision = NextRevision,
+	const base = if record then record.Source else request.BaseSource
+	const text = PatchCore.ApplyPairs(base, request.Pairs)
+	assert(text == request.PatchedSource, "Candidate source differs from the pair result")
+	const fresh = require(request.Candidate)
+	assert(fresh ~= current, "Candidate returned the original module; no reload performed")
+	const changes = PatchCore.Rebind(current, fresh)
+	const nextRevision = revision + 1
+	records[target] = {
+		Mode = "Singleton",
+		Export = current,
+		Changes = changes,
+		Source = text,
+		PreviousSource = base,
+		Revision = nextRevision,
 		CanUndo = true,
 	}
-	Root:SetAttribute("Revision", NextRevision)
-	return "Updated " .. Target:GetFullName() .. " to revision " .. NextRevision
+	setAttribute(REVISION_ATTRIBUTE, nextRevision)
+	return `Rebound {#changes} functions on {target:GetFullName()} at revision {nextRevision}`
 end
 
-local function Undo(Request)
-	local Record = Records[Request.Target]
-	assert(Record and Record.CanUndo, "No undo available for this module")
-	assert(Request.ExpectedRevision == Record.Revision, "Stale undo revision")
-
-	if Record.Mode == "Singleton" then
-		PatchCore.Restore(Record.Export, Record.Changes)
-		Record.Changes = {}
-		Record.Source = Record.PreviousSource
-		Record.CanUndo = false
-		Record.Revision += 1
-		Root:SetAttribute("Revision", Record.Revision)
-		return "Restored previous functions; state fields kept"
-	end
-
-	PatchCore.Replace(Record.Export, Record.Before, Record.After)
-	Record.After = table.clone(Record.Before)
-	Record.Before = nil
-	Record.CanUndo = false
-	Record.Revision += 1
-	Root:SetAttribute("Revision", Record.Revision)
-	return "Restored exports; runtime source text is unchanged"
-end
-
-Command.OnInvoke = function(Request)
-	assert(type(Request) == "table", "Request must be a table")
-	assert(Request.Session == Root:GetAttribute("Session"), "Wrong session")
-
-	if Request.Action == "Status" then
-		local Record = Records[Request.Target]
-		return {
-			Status = Root:GetAttribute("Status"),
-			Message = Root:GetAttribute("Message"),
-			RequestId = Root:GetAttribute("RequestId"),
-			Revision = Record and Record.Revision or 0,
-			CanUndo = Record and Record.CanUndo or false,
-			Mode = Record and Record.Mode or nil,
-			Source = Record and Record.Source or nil,
-			RetainedCandidates = #Retained,
-			CandidateLimit = GenerationLimit,
-			Side = RunService:IsServer() and "Server" or "Client",
-		}
-	end
-
-	assert(not Faulted, "A request timed out; this bridge requires a new playtest")
-	assert(not Busy, "A reload is already in progress")
-	assert(Request.Action == "Patch" or Request.Action == "Undo", "Unknown action")
-	assert(type(Request.RequestId) == "string", "RequestId is required")
-
-	if Request.Action == "Patch" then
-		assert(#Retained < GenerationLimit, "Session generation limit reached")
-		assert(typeof(Request.Candidate) == "Instance", "Candidate is required")
+local function patchFlat(request, target, record, revision)
+	const current = require(target)
+	const expected = PatchCore.Snapshot(current)
+	if record then
+		assert(current == record.Export, "Module export identity changed")
 		assert(
-			Request.Candidate:GetAttribute("HarnessHotReloadSession") == Request.Session,
+			PatchCore.Matches(current, record.After),
+			"Exports changed outside the reloader"
+		)
+	end
+
+	const fresh = require(request.Candidate)
+	assert(fresh ~= current, "Candidate returned the original module; no reload performed")
+	const previous = if record then record.After else expected
+	const before, after = PatchCore.Replace(current, fresh, previous)
+	const nextRevision = revision + 1
+	records[target] = {
+		Mode = "Flat",
+		Export = current,
+		Before = before,
+		After = after,
+		Revision = nextRevision,
+		CanUndo = true,
+	}
+	setAttribute(REVISION_ATTRIBUTE, nextRevision)
+	return `Updated {target:GetFullName()} to revision {nextRevision}`
+end
+
+local function patch(request)
+	const target = request.Target
+	const candidate = request.Candidate
+	assert(
+		typeof(target) == "Instance" and target:IsA("ModuleScript"),
+		"Target must be a ModuleScript"
+	)
+	assert(
+		typeof(candidate) == "Instance" and candidate:IsA("ModuleScript"),
+		"Candidate must be a ModuleScript"
+	)
+	assert(target ~= candidate and target:IsDescendantOf(game), "Target must be a live module")
+	assert(candidate.Parent == target.Parent, "Candidate must preserve the target's parent")
+	assert(
+		candidate:GetAttribute(OWNER_ATTRIBUTE) == root:GetAttribute(SESSION_ATTRIBUTE),
+		"Unowned candidate"
+	)
+	for _, descendant in candidate:GetDescendants() do
+		assert(not descendant:IsA("BaseScript"), "Candidates cannot contain executable scripts")
+	end
+
+	const record = records[target]
+	const revision = if record then record.Revision else 0
+	const mode = request.Mode or "Flat"
+	assert(request.ExpectedRevision == revision, "Stale reload revision")
+	assert(mode == "Flat" or mode == "Singleton", "Unknown patch mode")
+	assert(not record or record.Mode == mode, "Target was patched in another mode")
+	if mode == "Singleton" then
+		return patchSingleton(request, target, record, revision)
+	end
+
+	return patchFlat(request, target, record, revision)
+end
+
+local function undo(request)
+	const record = records[request.Target]
+	assert(record and record.CanUndo, "No undo available for this module")
+	assert(request.ExpectedRevision == record.Revision, "Stale undo revision")
+	local message = "Restored exports; runtime source text is unchanged"
+	if record.Mode == "Singleton" then
+		PatchCore.Restore(record.Export, record.Changes)
+		record.Changes = {}
+		record.Source = record.PreviousSource
+		message = "Restored previous functions; state fields kept"
+	else
+		PatchCore.Replace(record.Export, record.Before, record.After)
+		record.After = table.clone(record.Before)
+		record.Before = nil
+	end
+
+	record.CanUndo = false
+	record.Revision += 1
+	setAttribute(REVISION_ATTRIBUTE, record.Revision)
+	return message
+end
+
+-- A copy of a call result that crosses a BindableFunction: Instances become
+-- their full names, other engine values their text, and tables stop at a depth
+-- and size.
+local function describe(value, depth)
+	const kind = typeof(value)
+	if kind == "nil" or kind == "boolean" or kind == "string" then
+		return value
+	elseif kind == "number" then
+		return if value == value and math.abs(value) ~= math.huge then value else tostring(value)
+	elseif kind == "Instance" then
+		return { Instance = value:GetFullName(), ClassName = value.ClassName }
+	elseif kind ~= "table" then
+		return `{kind} {tostring(value)}`
+	elseif depth <= 0 then
+		return "table"
+	end
+
+	const out = {}
+	local count = 0
+	for key, item in value do
+		count += 1
+		if count > ENTRY_LIMIT then
+			out.__truncated = true
+			break
+		end
+
+		out[tostring(key)] = describe(item, depth - 1)
+	end
+
+	return out
+end
+
+local function forget()
+	while #callOrder > CALL_LIMIT do
+		const oldest = callOrder[1]
+		if calls[oldest].Status == "Running" then
+			break
+		end
+
+		table.remove(callOrder, 1)
+		calls[oldest] = nil
+	end
+end
+
+local function finish(call, results)
+	if not results[1] then
+		call.Status = "Failed"
+		call.Message = tostring(results[2])
+		return
+	end
+
+	call.Count = results.n - 1
+	for index = 2, results.n do
+		call.Values[tostring(index - 1)] = describe(results[index], DESCRIBE_DEPTH)
+	end
+
+	call.Status = "Returned"
+end
+
+local function invoke(request)
+	const target = request.Target
+	assert(
+		typeof(target) == "Instance" and target:IsA("ModuleScript"),
+		"Target must be a ModuleScript"
+	)
+	assert(target:IsDescendantOf(game), "Target must be a live module")
+	assert(type(request.Member) == "string" and request.Member ~= "", "Member is required")
+	assert(calls[request.RequestId] == nil, "RequestId is already in use")
+	assert(
+		type(request.Args) == "table" and type(request.ArgCount) == "number",
+		"Args are required"
+	)
+	const args = table.create(request.ArgCount)
+	for index = 1, request.ArgCount do
+		args[index] = request.Args[tostring(index)]
+	end
+
+	const call = { RequestId = request.RequestId, Status = "Running", Count = 0, Values = {} }
+	calls[request.RequestId] = call
+	table.insert(callOrder, request.RequestId)
+	forget()
+	task.spawn(function()
+		finish(call, table.pack(pcall(function()
+			const live = require(target)
+			const member = if type(live) == "table" then live[request.Member] else nil
+			if type(member) ~= "function" then
+				error(`{request.Member} is not a function of {target:GetFullName()}`, 2)
+			elseif request.Method then
+				return member(live, table.unpack(args, 1, request.ArgCount))
+			end
+
+			return member(table.unpack(args, 1, request.ArgCount))
+		end)))
+	end)
+	return table.clone(call)
+end
+
+local function result(request)
+	const call = calls[request.RequestId]
+	assert(call, "Unknown call RequestId")
+	return table.clone(call)
+end
+
+local function status(request)
+	const record = records[request.Target]
+	return {
+		Status = root:GetAttribute(STATUS_ATTRIBUTE),
+		Message = root:GetAttribute(MESSAGE_ATTRIBUTE),
+		RequestId = root:GetAttribute(REQUEST_ATTRIBUTE),
+		Revision = if record then record.Revision else 0,
+		CanUndo = if record then record.CanUndo else false,
+		Mode = if record then record.Mode else nil,
+		Source = if record then record.Source else nil,
+		RetainedCandidates = #retained,
+		CandidateLimit = GENERATION_LIMIT,
+		Side = side(),
+	}
+end
+
+local function mutate(request)
+	if request.Action == "Patch" then
+		assert(#retained < GENERATION_LIMIT, "Session generation limit reached")
+		assert(typeof(request.Candidate) == "Instance", "Candidate is required")
+		assert(
+			request.Candidate:GetAttribute(OWNER_ATTRIBUTE) == request.Session,
 			"Unowned candidate"
 		)
 	end
-	Busy = true
-	Report(Request.RequestId, "Pending", Request.Action)
 
-	local Finished = false
-	local Worker
-	Worker = task.defer(function()
-		if Request.Action == "Patch" and typeof(Request.Candidate) == "Instance" then
-			table.insert(Retained, Request.Candidate)
+	busy = true
+	report(request.RequestId, "Pending", request.Action)
+	local finished = false
+	const worker = task.defer(function()
+		if request.Action == "Patch" and typeof(request.Candidate) == "Instance" then
+			table.insert(retained, request.Candidate)
 		end
 
-		local Success, Message = pcall(function()
-			if Request.Action == "Patch" then
-				return Patch(Request)
-			end
-
-			return Undo(Request)
-		end)
-		Finished = true
-		Busy = false
-		Report(Request.RequestId, Success and "Applied" or "Failed", tostring(Message))
+		const success, message = pcall(if request.Action == "Patch" then patch else undo, request)
+		finished = true
+		busy = false
+		report(request.RequestId, if success then "Applied" else "Failed", tostring(message))
 	end)
-
-	task.delay(8, function()
-		if Finished then
+	task.delay(WATCHDOG_SECONDS, function()
+		if finished then
 			return
 		end
 
-		Faulted = true
-		Busy = false
-		pcall(task.cancel, Worker)
-		Report(Request.RequestId, "TimedOut", "Module yielded too long; no further reloads in this session")
+		faulted = true
+		busy = false
+		pcall(task.cancel, worker)
+		report(
+			request.RequestId,
+			"TimedOut",
+			"Module yielded too long; no further reloads in this session"
+		)
 	end)
-
-	return {
-		Accepted = true,
-		RequestId = Request.RequestId,
-	}
+	return { Accepted = true, RequestId = request.RequestId }
 end
 
-Root:SetAttribute("Side", RunService:IsServer() and "Server" or "Client")
-Root:SetAttribute("Status", "Ready")
+command.OnInvoke = function(request)
+	assert(type(request) == "table", "Request must be a table")
+	assert(request.Session == root:GetAttribute(SESSION_ATTRIBUTE), "Wrong session")
+	if request.Action == "Status" then
+		return status(request)
+	elseif request.Action == "Result" then
+		return result(request)
+	end
+
+	assert(not faulted, "A request timed out; this bridge requires a new playtest")
+	assert(not busy, "A reload is already in progress")
+	assert(type(request.RequestId) == "string", "RequestId is required")
+	if request.Action == "Invoke" then
+		return invoke(request)
+	end
+
+	assert(request.Action == "Patch" or request.Action == "Undo", "Unknown action")
+	return mutate(request)
+end
+
+setAttribute(SIDE_ATTRIBUTE, side())
+setAttribute(STATUS_ATTRIBUTE, "Ready")

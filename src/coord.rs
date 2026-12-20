@@ -30,6 +30,10 @@ struct Args {
     /// scopes conflict across every worktree, because the place is shared.
     #[arg(long = "instance", requires = "place_id")]
     instances: Vec<String>,
+    /// Reserve the right to drive Studio: play, input and opening or closing places. One owner
+    /// holds it across every worktree; an expired holder yields it.
+    #[arg(long)]
+    drive: bool,
     #[arg(long)]
     lease: Option<i64>,
     #[arg(long)]
@@ -98,6 +102,59 @@ fn identity(s: &str) -> Result<()> {
     Ok(())
 }
 const STUDIO: &str = "studio:";
+/// The Studio drive scope: one agent at a time plays, sends input or opens and closes places.
+pub const DRIVE: &str = "studio:#drive";
+/// How long a drive lease lasts after each driving call, and after a stop of play.
+const DRIVE_TTL: i64 = 600;
+const DRIVE_STOP_TTL: f64 = 60.0;
+
+/// Drops expired leases that hold only the drive scope, so the scope passes on.
+fn purge_expired_drive(tx: &Connection, rows: &mut Vec<Lease>, now: f64) -> Result<()> {
+    for lease in rows.iter() {
+        if lease.paths == [DRIVE] && lease.expires <= now {
+            tx.execute("DELETE FROM leases WHERE lease=?", [lease.id])?;
+        }
+    }
+    rows.retain(|lease| !(lease.paths == [DRIVE] && lease.expires <= now));
+    Ok(())
+}
+
+/// Each `--instance` as an escaped `/` path. JSON arrays and `/` paths are taken as written;
+/// a dot path must resolve to one script or folder in the open place through the language
+/// server broker, or the request is refused.
+fn resolve_instances(root: &Path, place_id: Option<u64>, instances: &[String]) -> Result<Vec<String>> {
+    use crate::lsp::paths::{parse_spec, PathSpec};
+    let mut out = Vec::new();
+    for spec in instances {
+        // A malformed path is an invalid request; only an unresolved dot path is `refused`.
+        match parse_spec(spec).map_err(|_| anyhow!("invalid instance path"))? {
+            PathSpec::Exact(path) => out.push(path),
+            PathSpec::Dotted(_) => {
+                let places =
+                    crate::studio::read_places_block(&root.join("AGENTS.md")).unwrap_or_default();
+                let name = places
+                    .iter()
+                    .find(|(_, id)| Some(**id) == place_id)
+                    .map(|(name, _)| name.clone());
+                let resolved = name
+                    .ok_or_else(|| anyhow!("the PlaceId is not in the AGENTS.md places block"))
+                    .and_then(|name| crate::lsp::resolve(root, &name, std::slice::from_ref(spec)));
+                let row = match resolved {
+                    Ok(reply) => reply["paths"][0].clone(),
+                    Err(error) => json!({"error": format!("{error:#}")}),
+                };
+                match row["path"].as_str() {
+                    Some(path) => out.push(path.to_string()),
+                    None => bail!(
+                        "bad-path: {spec} could not be resolved ({}); pass it with `/`, such as ServerScriptService/Services/Shop, or as a JSON array of names",
+                        row["error"].as_str().unwrap_or("no match")
+                    ),
+                }
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// Studio scopes as stored: `studio:<PlaceId>/<instance path>`.
 fn studio_scopes(place_id: Option<u64>, instances: &[String]) -> Result<Vec<String>> {
@@ -318,14 +375,18 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
                 .ok()
                 .filter(|x| !x.is_empty())
         });
-    let wants = !args.paths.is_empty() || !args.instances.is_empty();
+    let wants = !args.paths.is_empty() || !args.instances.is_empty() || args.drive;
     let selected = if args.action == "begin" || (args.action == "check" && wants) {
-        let mut all = if args.paths.is_empty() && !args.instances.is_empty() {
+        let mut all = if args.paths.is_empty() && (!args.instances.is_empty() || args.drive) {
             Vec::new()
         } else {
             scopes(root, &args.paths)?
         };
-        all.extend(studio_scopes(args.place_id, &args.instances)?);
+        let instances = resolve_instances(root, args.place_id, &args.instances)?;
+        all.extend(studio_scopes(args.place_id, &instances)?);
+        if args.drive {
+            all.push(DRIVE.to_string());
+        }
         all.sort();
         all.dedup();
         if all.is_empty() || all.len() > 100 {
@@ -365,9 +426,10 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
         });
     };
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let rows = load(&tx)?;
+    let mut rows = load(&tx)?;
     let root = root.to_string_lossy();
     let now = now();
+    purge_expired_drive(&tx, &mut rows, now)?;
     let result = match args.action.as_str() {
         "begin" => {
             let owner = owner.as_deref().unwrap();
@@ -482,6 +544,108 @@ fn hook() -> Result<()> {
     }
     Ok(())
 }
+/// Studio MCP tools that drive Studio: play, input, character movement and opening or closing
+/// places. Reads and edits do not drive.
+pub const DRIVING_TOOLS: &[&str] = &[
+    "start_stop_play",
+    "user_keyboard_input",
+    "user_mouse_input",
+    "character_navigation",
+    "open_place",
+    "close_place",
+];
+
+/// The drive decision for one PreToolUse event: `None` allows, `Some(reason)` refuses.
+fn drive(root: &Path, event: &Value) -> Result<Option<String>> {
+    let tool = event["tool_name"].as_str().unwrap_or("");
+    let Some(name) = tool.rsplit("__").next().filter(|_| tool.starts_with("mcp__")) else {
+        return Ok(None);
+    };
+    if !DRIVING_TOOLS.contains(&name) {
+        return Ok(None);
+    }
+    let agent = ["agent_id", "session_id"]
+        .iter()
+        .find_map(|key| event[*key].as_str().filter(|v| !v.is_empty()))
+        .context("missing owner")?;
+    identity(agent)?;
+    let owner = format!("{agent}:drive");
+    let top = resolve(Path::new(&git(root, &["rev-parse", "--show-toplevel"])?))?;
+    let Some(mut db) = open(&top, true)? else {
+        return Ok(None);
+    };
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut rows = load(&tx)?;
+    let now = now();
+    purge_expired_drive(&tx, &mut rows, now)?;
+    let drive = [DRIVE.to_string()];
+    if let Some(holder) = rows
+        .iter()
+        .find(|r| r.owner != owner && r.paths.iter().any(|p| p == DRIVE))
+    {
+        let left = (holder.expires - now).max(0.0).ceil() as i64;
+        let holder = holder.owner.trim_end_matches(":drive").to_string();
+        tx.commit()?;
+        return Ok(Some(format!(
+            "Another agent ({holder}) is driving Studio: play, input and opening or closing places. \
+Its lease ends within {left} s, or when it stops. Do other work and retry later; do not stop its playtest."
+        )));
+    }
+    let stopping = name == "start_stop_play" && event["tool_input"]["is_start"] == false;
+    let expires = if stopping {
+        now + DRIVE_STOP_TTL
+    } else {
+        now + DRIVE_TTL as f64
+    };
+    match rows.iter().find(|r| r.owner == owner) {
+        Some(r) => {
+            tx.execute(
+                "UPDATE leases SET expires=? WHERE lease=?",
+                params![expires, r.id],
+            )?;
+        }
+        None => {
+            if rows.len() >= 1000 {
+                bail!("owner limit")
+            }
+            tx.execute(
+                "INSERT INTO leases (owner,parent,worktree,paths,pid,expires) VALUES (?,?,?,?,?,?)",
+                params![
+                    owner,
+                    agent,
+                    top.to_string_lossy().as_ref(),
+                    serde_json::to_string(&drive)?,
+                    Option::<i64>::None,
+                    expires
+                ],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(None)
+}
+
+/// `harness hook drive`: a Claude Code PreToolUse hook on the Studio driving tools. It takes or
+/// renews the `studio:#drive` lease for the calling agent and refuses the call while another
+/// agent holds it. A stop of play shortens the lease to a minute. Always exits 0.
+pub fn drive_hook(root: &Path) -> Result<i32> {
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut input)?;
+    let event: Value = serde_json::from_slice(&input).unwrap_or(Value::Null);
+    match drive(root, &event) {
+        Ok(None) => println!("{{}}"),
+        Ok(Some(reason)) => println!(
+            "{}",
+            json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                "permissionDecision": "deny", "permissionDecisionReason": reason}})
+        ),
+        Err(_) => println!("{{\"systemMessage\": \"Studio drive lease unavailable\"}}"),
+    }
+    Ok(0)
+}
+
 /// Asks the broker to hold the leased place's baseline under the lease owner, for
 /// `inspect diff --studio --key <owner>`. Best effort: the lease stands without it.
 fn studio_snapshot(root: &Path, args: &Args) -> Value {
@@ -539,6 +703,10 @@ pub fn run(args: &[OsString]) -> Result<i32> {
                     Some("unknown" | "conflict")
                 );
             Ok(if ok { 0 } else { 2 })
+        }
+        Err(error) if error.to_string().starts_with("bad-path:") => {
+            println!("{}", json!({"state": "refused", "error": error.to_string()}));
+            Ok(2)
         }
         Err(_) => {
             println!(

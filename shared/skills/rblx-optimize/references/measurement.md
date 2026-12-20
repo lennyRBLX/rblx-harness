@@ -26,6 +26,8 @@ Use the project's `rblx_harness` MCP tools. Pass project-relative paths for save
 
 - Reduce work or frequency first, then batch engine calls or use a cheaper equivalent API. Tune Luau last. Use the [engine cost](engine-costs.md) and [Luau cost](luau-costs.md) references to choose a change.
 - Re-measure and count gains that exceed [baseline variation](#benchmarks). Recheck peak frames and retention. Stop when the workload meets its budget.
+- Gate each change on the measure its cause moves; report other causes without gating on them. Save a restore point after each kept change, so a failed later change reverts alone.
+- Put a candidate the user may remove behind one switch the test sets. Keep a list of every edit site to delete or make unconditional.
 - Report before and after values with units, regular and absolute frame IDs, window and side. Label estimates.
 
 ## Cost comparisons
@@ -34,16 +36,24 @@ Use the project's `rblx_harness` MCP tools. Pass project-relative paths for save
 - Assign build/load/runtime/save/transfer phase, frequency and reuse. Charge hashing, key creation, extraction and codecs only where performed. Never charge runtime decompression for data not decoded there.
 - Compare lifetime cost (setup + frequency × operation cost) and amortization against separate CPU, latency, retained/peak memory and byte budgets. Extra CPU can be acceptable for material memory/transfer/storage savings within latency.
 - For frame hot spots, estimate operations per frame from update cadence and fanout, including bursts. Label extrapolated costs and use them to choose what to measure against the shared `1,000 / target FPS` millisecond frame budget.
-- Match production representations, access, seeds, distributions, updates, semantics, precision and environment. Change one mechanism per pair. Measure affected construction, update, lookup, extraction and sorting. Include conversion in lifetime costs.
+- Match production representations, access, seeds, distributions, updates, semantics, precision and environment. Measure affected construction, update, lookup, extraction and sorting. Include conversion in lifetime costs.
 - Require equivalent results or verified error bounds. Measure affected throughput, latency, allocations/GC, retained/peak memory and encoded/transmitted bytes. Include original strings, dictionaries, indexes, metadata, copies, decoded tables and scratch. Report buffer length as bytes of data. Measure heap use separately.
 - For OPT21 source findings, check aliases, helper effects, cardinality, frequency and phase before attributing a cost.
 
 ## Benchmarks
 
+- Make one change per test, then choose the next; skip candidate matrices. A new probe or sampler is a change: run it on unchanged code first, then add the change with the probe still on. One candidate against an interleaved control is one test.
 - Use target-workload measurements to resolve uncertain tradeoffs or quantify a gain. Treat timings from another device, scene, or execution mode as evidence for choosing what to test.
 - Warm each case and keep an observable result from the timed work. Match the scene, app focus, frame cap and compiler settings other than the setting under test. Record device, frame phase, optimization level, observed frame rate and workload alongside the runner's standard run metadata. Use the [deployment execution tier](luau-costs.md) for target claims. Keep Edit-mode results scoped to that environment and measure rendered work on a representative playtest client.
 - For setter-only tests, precompute poses and vary values across frames to exercise real changes. Also measure the full workload, including downstream rendering, physics or replication costs.
 - Repeat matched trials. For frame comparisons, interleave no-op, baseline and candidate windows with matched starting state, and vary case order when it could bias the result. Set every pass mark from a no-change control's own spread and treat deltas inside it as inconclusive; `test_compare` reports that spread. Treat a measure whose behavior shifts mid-run as telemetry. Confirm a result that varies between runs with several from-source runs. Recheck decision-critical results when runtime, hardware, scene or workload changes.
+
+## Network
+
+- Measure latency in-band: stamp the server time when state is captured into the packet, compute the delay when the client applies it, and report mean, p95 and peak per loss setting. Apply the [timing rules](../../rblx-test/references/practice.md#timing).
+- Stamp motion timing with simulated time: the sum of PostSimulation step times. Client marks sampled in PostSimulation are physics steps, not drawn frames; record the observed render rate.
+- Report payload bytes (`buffer.len`) apart from wire bytes. Take wire bytes from `Stats.DataSendKbps` or MicroProfiler network data, per recipient, over the same window.
+- Measure each message at its worst case. When a test sends it too rarely to show its size range, sample the encoder over the run or scale the fixture.
 
 ## Collect and report
 

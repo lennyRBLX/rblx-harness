@@ -21,6 +21,8 @@ Use [engine evidence](engine.md) for streaming, signals, replication, persistenc
 
 - Follow the [module patterns](#module-patterns) for players. Connect other lifecycle and tag signals before enumeration. Handle removal during setup and subscribe readiness waiters without missing prior completion or immediate delivery.
 - Make repeatable attachment setup idempotent. For services and controllers started once by their startup owner, rely on that lifecycle contract. Add startup guards only when repeated startup is supported or can occur.
+- Register with a dependent subsystem before parenting. Release in reverse order before destroying, on success, retirement and every failure.
+- A system tuned at a reference physical value owns that value as a constant and offsets each assembly it owns, not the global setting.
 - Register owned cleanup helpers with `EntityCleanup:Add`. Leave automatic lifecycle dispatch to the `Server` and `Client` entry scripts; do not call `EntityCleanup:Remove` or duplicate dispatch in services, controllers, or their children. Never wrap an `EntityCleanup` API call in `pcall` or `xpcall`, including through closures or method references.
 - Define owner operations at module scope, including operations called only during startup. Keep short signal adapters inline in `Start()` and call owner methods through the captured `self`.
 - Call `task.spawn` directly when no task handle is needed. When passing a colon method, pass its receiver explicitly.

@@ -42,6 +42,21 @@ struct Generate {
     /// to read it from stdin.
     #[arg(long)]
     pairs: Option<String>,
+    /// Invoke: the function to call on the live module as `module:name(...)`.
+    #[arg(long, conflicts_with = "function")]
+    method: Option<String>,
+    /// Invoke: the function to call on the live module as `module.name(...)`.
+    #[arg(long)]
+    function: Option<String>,
+    /// Invoke: call arguments as a JSON array, or `-` to read it from stdin.
+    #[arg(long)]
+    args: Option<String>,
+    /// Invoke and result: seconds to wait for a running call, 0-30.
+    #[arg(long)]
+    wait: Option<f64>,
+    /// Result: the RequestId an invoke returned.
+    #[arg(long)]
+    request: Option<String>,
 }
 
 /// `studio source persist`: one batch-writer commit in stopped Edit, guarded by the digest.
@@ -178,6 +193,50 @@ const DIGEST_LUAU: &str = "local function Digest(Source)\n    local Text = (stri
 fn check(expected: &str) -> String {
     format!("local Editor = game:GetService(\"ScriptEditorService\")\n{DIGEST_LUAU}local ExpectedDigest = {}\nassert(Digest(Target.Source) == ExpectedDigest, \"Stored source changed; inspect before retrying\")\n", literal(expected))
 }
+const ARGS_USAGE: &str = "--args must be a JSON array of call arguments";
+/// A JSON value as a Luau literal; `null` becomes `nil`.
+fn luau_value(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match value {
+        Value::Null => "nil".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => literal(s),
+        Value::Array(items) => format!(
+            "{{{}}}",
+            items.iter().map(luau_value).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, v)| format!("[{}] = {}", literal(k), luau_value(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+/// Call arguments keyed by position, so `nil` arguments survive the BindableFunction.
+fn args_code(text: Option<&str>) -> Result<String> {
+    let items: Vec<serde_json::Value> = match text {
+        None => Vec::new(),
+        Some(text) => serde_json::from_str(text).map_err(|_| anyhow!("{ARGS_USAGE}"))?,
+    };
+    let keyed = items
+        .iter()
+        .enumerate()
+        .map(|(i, v)| format!("[\"{}\"] = {}", i + 1, luau_value(v)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!("Args = {{{keyed}}}, ArgCount = {}", items.len()))
+}
+fn wait_code(wait: Option<f64>) -> Result<String> {
+    let wait = wait.unwrap_or(5.0);
+    ensure!(
+        (0.0..=30.0).contains(&wait),
+        "--wait must be 0-30 seconds so the connector call stays short"
+    );
+    Ok(format!("local Deadline = os.clock() + {wait}\nwhile Call.Status == \"Running\" and os.clock() < Deadline do\n    task.wait(0.05)\n    Call = Root.Command:Invoke({{Action = \"Result\", Session = Session, RequestId = Call.RequestId}})\nend\nreturn Call\n"))
+}
 fn asset(s: &str) -> String {
     if s.contains('\r') {
         return literal(s);
@@ -193,6 +252,27 @@ fn generate(a: Generate, reload: bool) -> Result<i32> {
     let path_text = inputs.take("--path", a.path.as_deref())?;
     let source_text = inputs.take("--source", a.source.as_deref())?;
     let pairs_text = inputs.take("--pairs", a.pairs.as_deref())?;
+    let args_text = inputs.take("--args", a.args.as_deref())?;
+    let calling = a.action == "invoke" || a.action == "result";
+    if !calling
+        && (a.method.is_some()
+            || a.function.is_some()
+            || a.args.is_some()
+            || a.wait.is_some()
+            || a.request.is_some())
+    {
+        bail!("--method, --function, --args, --wait and --request belong to reload invoke and result")
+    }
+    if calling
+        && (a.source.is_some()
+            || a.pairs.is_some()
+            || a.expected_digest.is_some()
+            || a.revision.is_some()
+            || a.audited
+            || a.mode != "flat")
+    {
+        bail!("invoke takes --path, --method or --function, --args and --wait; result takes --request and --wait")
+    }
     let mut out = side_guard(&a.side)?;
     if !reload {
         if a.action != "snapshot" {
@@ -239,6 +319,19 @@ fn generate(a: Generate, reload: bool) -> Result<i32> {
             out.push_str("assert(Root and Root:GetAttribute(\"Session\") == Session, \"Bootstrap this side first\")\n");
             if a.action == "poll" {
                 out.push_str("return Root:GetAttributes()\n");
+            } else if a.action == "result" {
+                ensure!(a.path.is_none(), "result takes --request, not --path");
+                let request = a.request.as_deref().unwrap_or("");
+                ensure!(
+                    !request.is_empty()
+                        && request.len() <= 64
+                        && request
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
+                    "--request must be the RequestId an invoke returned"
+                );
+                out.push_str(&format!("local Call = Root.Command:Invoke({{Action = \"Result\", Session = Session, RequestId = {}}})\n", literal(request)));
+                out.push_str(&wait_code(a.wait)?);
             } else {
                 out.push_str("assert(Root:GetAttribute(\"Status\") ~= \"Booting\", \"Bridge is not ready\")\n");
                 out.push_str(&target_code(path_text.as_deref())?);
@@ -247,6 +340,20 @@ fn generate(a: Generate, reload: bool) -> Result<i32> {
                 );
                 if a.action == "status" {
                     out.push_str("return Root.Command:Invoke({Action = \"Status\", Target = Target, Session = Session})\n");
+                } else if a.action == "invoke" {
+                    ensure!(a.request.is_none(), "invoke makes its own RequestId; --request is for result");
+                    let (member, method) = match (&a.method, &a.function) {
+                        (Some(name), None) => (name, true),
+                        (None, Some(name)) => (name, false),
+                        _ => bail!("invoke requires one of --method or --function"),
+                    };
+                    ensure!(
+                        !member.is_empty() && member.len() <= 200,
+                        "--method or --function must name a module function"
+                    );
+                    let id = uuid::Uuid::new_v4().simple().to_string();
+                    out.push_str(&format!("local Request = {{\n    Action = \"Invoke\", Session = Session, Target = Target, RequestId = {},\n    Member = {}, Method = {method}, {},\n}}\nlocal Call = Root.Command:Invoke(Request)\n", literal(&id), literal(member), args_code(args_text.as_deref())?));
+                    out.push_str(&wait_code(a.wait)?);
                 } else {
                     if a.action != "patch" && a.action != "undo" {
                         bail!("Unknown reload action")
@@ -376,9 +483,28 @@ fn persist(target: Option<StudioTarget>, a: Persist) -> Result<i32> {
     let written = digest(batch[0].new_text.as_bytes());
     match commit(&mut rpc, &batch) {
         Ok(_) => {
+            drop(rpc);
+            // The same checks the multi_edit hook runs; the commit stands whatever they find.
+            let checks = std::env::current_dir()
+                .map_err(anyhow::Error::from)
+                .and_then(|root| {
+                    crate::checks::studio::check_written(
+                        &root,
+                        &target,
+                        std::slice::from_ref(&instance_path),
+                    )
+                })
+                .map(|report| {
+                    serde_json::json!({"status": report["status"], "summary": report["summary"],
+                                       "lsp": report["lsp"]["status"], "source": report["source"]})
+                })
+                .unwrap_or_else(|e| {
+                    serde_json::json!({"status": "unavailable", "error": format!("{e:#}")})
+                });
             println!(
                 "{}",
-                serde_json::json!({"status": "committed", "path": instance_path, "digest": written})
+                serde_json::json!({"status": "committed", "path": instance_path, "digest": written,
+                                   "checks": checks})
             );
             Ok(0)
         }
@@ -425,6 +551,13 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         "output" => output(rest),
         "artifact" => artifact(rest),
         "organize" => crate::organize::run(rest),
+        "session" => crate::studio_session::run_session(rest),
+        "wait" => crate::studio_session::run_wait(rest),
+        "sessions" => crate::studio_session::run_sessions(rest),
+        "window" => crate::studio_session::run_window(rest),
+        "backup" | "checkpoint" | "models" | "attributes" => {
+            crate::studio_tree::run(cmd.to_str().unwrap_or(""), rest)
+        }
         _ => bail!("unknown studio command: {}", cmd.to_string_lossy()),
     }
 }
@@ -497,6 +630,12 @@ fn places_span(text: &str) -> Option<(usize, usize)> {
         .map(|m| after + m.start())
         .unwrap_or(text.len());
     Some((start, end))
+}
+/// Whether AGENTS.md at `path` exists and has a `## places` block.
+pub fn has_places_block(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| {
+        guidance(&text).is_ok_and(|(b, e)| places_span(&text[b..e]).is_some())
+    })
 }
 pub fn read_places_block(path: &Path) -> Result<BTreeMap<String, u64>> {
     let text = match fs::read_to_string(path) {
@@ -1179,12 +1318,9 @@ fn artifact(args: &[OsString]) -> Result<i32> {
                 .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)),
         "invalid artifact run ID"
     );
-    let driver = if a.driver.trim_start().starts_with('[') {
-        a.driver
-    } else {
-        let path = a.driver.strip_prefix("game.").unwrap_or(&a.driver);
-        serde_json::to_string(&path.split('.').collect::<Vec<_>>())?
-    };
+    let driver = serde_json::to_string(
+        &crate::lsp::paths::container_names(&a.driver).map_err(|e| anyhow!("--driver: {e:#}"))?,
+    )?;
     let target = target_code(Some(&driver))?;
     let mut rpc = StudioRpc::new(a.mcp_cmd.as_deref(), 30)?;
     let studios = rpc.list_studios()?;
@@ -1569,6 +1705,10 @@ fn output(args: &[OsString]) -> Result<i32> {
                         println!("{err}")
                     }
                     println!("OUTPUT|artifact={}", artifact.display());
+                    if msg == "missing output" {
+                        let side = a.side.as_deref().unwrap_or("");
+                        return Err(anyhow!("{msg}{}", crate::buffer::missing_hint(side)));
+                    }
                     return Err(e);
                 }
             }

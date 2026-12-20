@@ -55,5 +55,5 @@ When queue limits or grid eligibility affect a decision, measure actual runtime 
 ## Read incomplete evidence
 
 - Compare scope counts only when both captures cover the action boundaries and use the same markers. Absolute frame IDs are local to a run. A zero applies to the covered interval and marker set.
-- Distinguish fixture queue/completion diagnostics from process-wide full-rebuild scopes. Mark missing or truncated counts as unknown and report observed entries within retained coverage. Spawn and long collision cooks can lose the opening frames. [Capture procedure](../../rblx-test/references/captures.md#retrieve-and-accept)
+- Distinguish fixture queue/completion diagnostics from process-wide full-rebuild scopes. Mark missing or truncated counts as unknown and report observed entries within retained coverage. Spawn and long collision cooks can lose the opening frames. [Capture procedure](../../rblx-test/references/captures.md#capture-and-save)
 - Treat traced reflection descriptors, callbacks and native branches as leads for the target capture. Check effective feature settings, asset completion, queue behavior and marker coverage for procedural avatars or mesh failures where the decision depends on them.

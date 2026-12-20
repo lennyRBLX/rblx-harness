@@ -72,3 +72,41 @@ pub fn call_env(
     assert!(server.wait().unwrap().success());
     result
 }
+
+/// The server's `tools/list` result: every tool with its schemas and hints.
+#[allow(dead_code)]
+pub fn list_tools(root: &Path, home: &Path) -> Value {
+    let mut server = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("RBLX_HARNESS_TESTING", "1")
+        .arg("--root")
+        .arg(root)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut writer = server.stdin.take().unwrap();
+    let mut reader = BufReader::new(server.stdout.take().unwrap());
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","clientInfo":{"name":"harness-test","version":"1"},"capabilities":{}
+        }}),
+    );
+    let info = reply(&mut reader, 1);
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    );
+    send(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    let mut result = reply(&mut reader, 2);
+    result["instructions"] = info["instructions"].clone();
+    drop(writer);
+    assert!(server.wait().unwrap().success());
+    result
+}

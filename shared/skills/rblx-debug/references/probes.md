@@ -4,7 +4,10 @@ Use a probe after [engine evidence](../../rblx-writer/references/engine.md) leav
 
 ## Setup and observations
 
-- Use a disposable place for probes.
+- Use a disposable place, or a playtest of the project place that leaves Edit unchanged. Name probe instances with a fixed prefix and scan for leftovers at the end.
+- Before writing probes, survey the place once, read-only: colliding floor near spawn, scripts that set the camera type or bind render steps, streaming settings, avatar type and frame rate. Each probe builds the floor and stage it needs and checks the character's pose before measuring; a bad pose makes the probe unrun. When a place script blocks a probe, turn off only its running copy in the playtest.
+- Before a probe that depends on rig or level geometry, read those numbers and check the design's figures against them. Measure limbs joint to joint and name the points used.
+- When a build rests on a researched engine claim, probe the claim first and make each dependent step conditional on its result.
 - Select the Studio instance with `list_roblox_studios`. For a custom probe, pass that `studio_id` and the target `datamodel_type` to the Studio connector's `execute_luau`. Serialize writes per datamodel.
 - Record build, MCP version/executable, source revisions, settings, RunContext, location, caller and serial/parallel phase; mark unavailable values unknown.
 - Record operation, before/requested/after values, exact error, effect, observer result, restart need, restoration and human report. Assignment, effect, persistence and replication are separate results.
@@ -15,6 +18,12 @@ Use a probe after [engine evidence](../../rblx-writer/references/engine.md) leav
 Preflight before mutation. Track started owned changes; restore only those changes, including on errors. Failed preflight permits no restoration writes. Stop if restoration fails.
 
 For paired writer/observer tests, acknowledge write before sampling and sampling completion before restoration. Bound deadlines and restore on errors. Separate writer readback from observer reads; ACK does not prove property arrival.
+
+## Design rounds
+
+- Before a probe round on a design, write each probe's edit plan against quoted design lines. After each apply, recheck the quotes still pending.
+- Apply measured facts at once. Hold rule changes until follow-up probes settle them.
+- Propose each probe-measured engine fact as a [house overlay entry](../../rblx-writer/references/engine.md#access-and-provenance).
 
 ## Conditional cases
 
