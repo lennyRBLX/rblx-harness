@@ -458,6 +458,7 @@ pub(crate) fn audit_set(
             line: 0,
             col: 0,
             id: "GATE4".into(),
+            error: true,
             subject: "required checker failed".into(),
             remedy: clip(output.trim(), 800).0.to_string(),
         });

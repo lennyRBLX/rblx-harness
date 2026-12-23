@@ -183,7 +183,9 @@ function runner.lute(rules, config, root, parseError, label, sourcepath)
 			if ok then
 				for _, violation in result do
 					if not suppressed(violation, root, cache, globalIgnores) then
-						table.insert(diagnostics, runner.diagnostic(violation.lintname, violation.message, violation.location))
+						local diagnostic = runner.diagnostic(violation.lintname, violation.message, violation.location)
+						diagnostic.severity = violation.severity
+						table.insert(diagnostics, diagnostic)
 					end
 				end
 			else

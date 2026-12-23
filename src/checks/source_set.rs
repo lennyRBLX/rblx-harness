@@ -26,6 +26,7 @@ pub struct SourceFinding {
     pub line: i64,
     pub col: i64,
     pub id: String,
+    pub error: bool,
     pub subject: String,
     pub remedy: String,
 }
@@ -363,6 +364,11 @@ pub fn check_source_set(set: &SourceSet, check: &SourceCheck) -> Result<Vec<Sour
                 instance_path: f.path,
                 line: f.line,
                 col: f.col,
+                error: if *name == "performance" {
+                    super::performance_error(&f.id)
+                } else {
+                    f.disposition <= 1
+                },
                 id: f.id,
                 subject: f.subject,
                 remedy: f.remedy,
@@ -415,6 +421,7 @@ fn writ20(
                     line,
                     col,
                     id: "WRIT20".into(),
+                    disposition: super::disposition("WRIT20"),
                     subject: "duplicate function".into(),
                     remedy: format!(
                         "reuse {}:{}; check state and API ownership (style.md#function-use-and-calls)",

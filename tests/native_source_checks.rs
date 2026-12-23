@@ -266,6 +266,38 @@ fn studio_source_sets_report_style_correctness_and_replication_findings() {
 }
 
 #[test]
+fn studio_correctness_reports_joint_write_severity_per_finding() {
+    if !lute_present() {
+        println!("UNRUN|joint write cases require tools/bin/lute");
+        return;
+    }
+    home();
+    let report = |source: &str| {
+        rblx_harness::checks::studio::rule_report(
+            &root(),
+            &set(vec![entry("Pose", "ModuleScript", None, source)]),
+            &["Pose".into()],
+            &["correctness".into()],
+        )
+        .unwrap()
+    };
+    let mixed = report(include_str!("fixtures/joint-writes-flags.luau"));
+    assert_eq!(mixed["status"], 2, "{mixed}");
+    let findings = mixed["rules"][0]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 13, "{mixed}");
+    let errors = findings.iter().filter(|f| f["error"] == true).count();
+    assert_eq!(errors, 7, "{mixed}");
+    for finding in findings {
+        assert_eq!(finding["id"], "BC10");
+        let transform = finding["subject"].as_str().unwrap().starts_with("Transform");
+        assert_eq!(finding["error"], !transform, "{finding}");
+    }
+    let advisory = report("run.PreRender:Connect(function() joint.Transform = pose end)");
+    assert_eq!(advisory["status"], 0, "{advisory}");
+    assert_eq!(advisory["rules"][0]["findings"][0]["error"], false);
+}
+
+#[test]
 fn studio_source_sets_scope_rules_by_instance_path_class_and_run_context() {
     if !lute_present() {
         println!("UNRUN|source set checks require tools/bin/lute");

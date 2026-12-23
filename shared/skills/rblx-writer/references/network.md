@@ -12,7 +12,7 @@ Keep existing Event/owner APIs. For engine-dependent limits, use [engine evidenc
 
 ## Transport
 
-- Use `UnreliableRemoteEvent` only when the protocol tolerates loss and reordering. Keep the complete payload within the current engine limit with headroom, because the limit counts engine-encoded bytes, and confirm the largest real send in a playtest. Restore full state when unreliable deltas depend on prior packets.
+- Use `UnreliableRemoteEvent` only when the protocol tolerates loss and reordering. Restore full state when deltas depend on prior packets. Leave room for engine encoding under the current limit and test the largest real send in a playtest. The remote delivered 990 bytes and dropped 1,000. (Studio 0.750, 2026-12)
 - Split state larger than one unreliable payload into numbered pieces. The receiver acknowledges the pieces it holds as a bitmask over a reliable remote. Resend only missing pieces after about twice the round-trip time, and go reliable after a fixed number of tries. Cap pieces in flight and per frame.
 - Remotes share no order ([replication](replication.md)). Stamp every message kind of one stream against one sequence that the receiver compares in its own scope, and skip messages the applied state already includes. Sequence replaceable state updates the same way and discard stale ones.
 - Set an interpolation delay from the measured age of the newest received sample plus a guard sized from observed minimum slack. Measure loss from the receiver's validated receipts. Send a streamed value from the callback that computed it.

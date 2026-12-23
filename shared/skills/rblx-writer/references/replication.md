@@ -20,7 +20,7 @@ What moves between the server and each client, by container.
 - A server-created instance reaches clients once it sits under a replicated ancestor.
 - Server changes to properties, attributes and tags reach clients.
 - Server Script source never reaches clients. LocalScripts and client-context Scripts run on the client.
-- With StreamingEnabled, clients first receive the part of Workspace near them. Only Workspace descendants stream. A streamed-out instance is parented to nil, not destroyed.
+- With StreamingEnabled, only Workspace descendants stream, starting near the client. A distant subject streams in within 10 s of the server setting a focus. Streaming out parents an instance to nil without destroying it. A returning `Atomic` model keeps local `Transform` writes but loses local `Anchored`, `Transparency`, `CanCollide` and `Part0` writes. (Studio 0.750 and 0.751, 2026-12)
 - Client-created instances do not stream out unless they sit under a server-created parent.
 - Each client has its own camera; `Workspace.CurrentCamera` is local. Instances the server puts under its `Workspace.Camera` do not replicate, and parts there still simulate on the server.
 
@@ -29,14 +29,17 @@ What moves between the server and each client, by container.
 - Parts simulate only in Workspace. Joints and assemblies act only inside Workspace or another WorldModel. A WorldModel in a ViewportFrame holds posed, queryable parts that do not simulate.
 - The server owns every BasePart by default and always owns anchored parts. Unanchored parts near a character often pass to that client.
 - A client's physics write to a server-owned assembly may have no effect. `SetNetworkOwner` is a server call.
+- Use `PivotTo` on the server to move a client-owned body. The move reaches the owner in about 30 ms. Server velocity writes have no effect on that body. (Studio 0.751, 2026-12)
+- Players drift on moving server-owned parts and do not weigh down server-owned springs. Add the player's weight in script. (Studio 0.750, 2026-12)
 - Under streaming, a client simulates only streamed-in areas.
 
 ## Characters
 
 - A character is a Model in Workspace holding a Humanoid, body parts and any Tools, and follows the Workspace rules.
 - Each client simulates its own character and sends its position and velocity to the server.
-- Owning the character covers physics only. Attributes, properties and new instances a client sets on its character stay on that client.
-- Humanoid state goes from the owning client to the server, then to other clients. Health replicates to all clients. `Humanoid:SetStateEnabled` does not replicate.
+- Ownership covers physics only. The owner's attributes, properties and new instances stay local, but everyone sees the motion caused by the owner's `Humanoid` writes. Validate motion instead of property values. (Studio 0.751, 2026-12)
+- In Studio, other clients draw characters 220–290 ms behind the owner. The server trails by 180–245 ms. Drive remote animation from server stance attributes, which arrive about 250 ms before the body changes. Use the smooth, delayed copy of the owner's `AssemblyLinearVelocity` for sway. (Studio 0.751, 2026-12)
+- `Humanoid` state travels from the owner through the server. Other clients miss some states, especially `Jumping`. Upward speed at takeoff is about 0.001 studs/s on a walk-off and 52 studs/s on a jump. Detect jumps from a rise above 0.5 studs instead of `StateChanged`. Health replicates to all clients. `Humanoid:SetStateEnabled` does not replicate. (Studio 0.751, 2026-12)
 - Tools copy from StarterPack into the Backpack on spawn. `Tool.Activated` fires only on the client.
 - Streaming centers on the character's `PrimaryPart` unless `Player.ReplicationFocus` is set.
 

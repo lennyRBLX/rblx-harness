@@ -713,24 +713,10 @@ pub fn rule_report(
         };
         for family in found.into_iter().chain(modules) {
             status = status.max(family.status);
-            let findings: Vec<Value> = family
-                .findings
-                .iter()
-                .map(|f| {
-                    let mut row = serde_json::to_value(f).unwrap_or(Value::Null);
-                    let error = if family.name == "performance" {
-                        super::performance_error(&f.id)
-                    } else {
-                        super::disposition(&f.id) <= 1
-                    };
-                    row["error"] = json!(error);
-                    row
-                })
-                .collect();
             rules.push(json!({
                 "family": family.name,
                 "status": family.status,
-                "findings": findings,
+                "findings": family.findings,
                 "report": format!("{}{}", family.stdout, family.stderr).trim(),
             }));
         }

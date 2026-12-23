@@ -32,6 +32,7 @@
 
 - Name spec modules `<Subject>.spec`: feature specs under the side's `Tests` folder in Studio, package specs beside their package. Import each global from `JestGlobals`.
 - Give each subject a `describe` and each action one `test`, named for the action and its result. Arrange with factory functions, act through the public entry point or the input signal the feature connects, then assert.
+- Studio test players have negative `UserId` values starting at −1. Call `Fire` on a `Scriptable` input binding to press an action. Scripted OS mouse moves never reach the game. (Studio 0.751, 2026-12)
 - Build fresh fixtures in each test and release them before it ends.
 - Use production assets and data; never swap or overwrite what the subject reads. Copy a baked or recorded fixture the tools cannot rebuild by transform, and check a zero-offset hash round trip.
 - Size side-by-side lane gaps from collision bounds plus debris spread, assert zero cross-lane contact before scoring, and run at least two control lanes. A live test fails naming any fixture or enabled driver that shares its space.

@@ -225,6 +225,31 @@ fn lean_logging_rules_distinguish_flags_and_clean_code() {
 }
 
 #[test]
+fn engine_facts_flag_correctness_and_performance_mistakes() {
+    if !lute().is_file() {
+        println!("UNRUN|engine fact cases require tools/bin/lute");
+        return;
+    }
+    for (family, id, fixture, count, status) in [
+        ("correctness", "BC9", "move-phase", 3, 0),
+        ("correctness", "BC10", "joint-writes", 13, 2),
+        ("correctness", "BC11", "parent-impulse", 4, 0),
+        ("performance", "OPT28", "track-upload", 4, 0),
+    ] {
+        let read = |suffix: &str| {
+            fs::read_to_string(root().join(format!("tests/fixtures/{fixture}-{suffix}.luau")))
+                .unwrap()
+        };
+        let (code, report) = scan(&read("flags"), "Flags", family);
+        assert_eq!(code, status, "{id}: {report}");
+        assert_eq!(report.matches(&format!("|{id}|")).count(), count, "{report}");
+        let (code, clean) = scan(&read("clean"), "Clean", family);
+        assert_eq!(code, 0, "{id}: {clean}");
+        assert!(clean.is_empty(), "{id}: {clean}");
+    }
+}
+
+#[test]
 fn luau_contracts_const_profile_parallel_pairing_codecs_and_remote_ownership() {
     if !lute().is_file() {
         println!("UNRUN|Luau rule cases require tools/bin/lute");

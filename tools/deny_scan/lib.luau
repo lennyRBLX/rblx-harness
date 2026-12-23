@@ -3,11 +3,38 @@
 -- CstExprConstantString value, and neither is a name node.
 -- Path scoping matches instance paths, ClassName and RunContext (see ../rule_scope).
 local scope = require("../rule_scope")
+local syntax = require("../style_assess/stylelib")
 
 local lib = {}
 
 lib.scope = scope
 lib.inPaths = scope.inPaths
+
+type Block = typeof(require("@std/syntax").parse("").root)
+
+-- Match inline and locally bound callbacks once per body, even across multiple connections.
+function lib.phaseBodies(ast: Block, phases: { [string]: boolean }): { [Block]: string }
+	local bindings = syntax.bindings(ast)
+	local bodies = {}
+	syntax.walk(ast, {
+		visitExprCall = function(call)
+			local method, head = syntax.methodCall(call)
+			local phase, argument
+			if method == "Connect" or method == "ConnectParallel" or method == "Once" then
+				phase = syntax.member(syntax.resolve(head.expression, bindings))
+				argument = call.arguments[1]
+			elseif method == "BindToRenderStep" then
+				phase = method
+				argument = call.arguments[3]
+			end
+			if argument and phases[phase] then
+				local fn = syntax.resolve(argument.node, bindings)
+				if fn and fn.tag == "function" then bodies[fn.body] = phase end
+			end
+		end,
+	})
+	return bodies
+end
 
 function lib.inList(value, list)
 	if list == nil then

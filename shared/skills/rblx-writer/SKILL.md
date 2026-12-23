@@ -12,6 +12,7 @@ Before writing a helper, search with `lsp_symbols` (kind `workspace`) by the nam
 | Change | Guidance |
 |---|---|
 | Engine access and behavior | [Engine evidence](references/engine.md) |
+| Humanoid movement, character animation, IK, rigs and sounds | [Characters](references/characters.md) |
 | Rig pose, scale or hierarchy, clothing, materials, highlights, editable visuals | [FastCluster authoring](../rblx-optimize/references/fast-clusters.md#author-rendered-rigs) |
 | Hot paths, high-volume data, performance | [Optimization](../rblx-optimize/SKILL.md) |
 | Luau lookup, templates and type diagnostics | [Project tools](references/luau.md#project-tools) |

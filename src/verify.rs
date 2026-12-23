@@ -48,6 +48,8 @@ const CASES: &[&str] = &[
     "Jest codec source digests round trip to the decoder",
     "Runner keeps the first failure and only formats recorded reasons",
     "lean logging rules distinguish flags and clean code",
+    "engine facts flag correctness and performance mistakes",
+    "Studio correctness reports joint write severity per finding",
     "Collisions package registry ownership and lifecycle",
     "hot reload and source persistence refuse stale state and preserve callers",
     "hot reload singleton patch undo and refused pairs",

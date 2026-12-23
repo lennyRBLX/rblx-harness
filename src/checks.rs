@@ -12,6 +12,8 @@ pub(crate) struct Finding {
     line: i64,
     col: i64,
     pub(crate) id: String,
+    #[serde(skip)]
+    disposition: u8,
     subject: String,
     remedy: String,
 }
@@ -115,7 +117,7 @@ fn config_in(cache: &Path, harness: &Path, tool: &str, now: Option<&str>) -> Res
     } else if tool == "deny_scan" {
         [
             "BC3", "WRIT18", "DATA29", "OPT11", "WRIT11", "BC1", "OPT12", "BC7", "OPT15", "OPT20",
-            "DATA38", "WRIT64", "WRIT65", "BC8",
+            "DATA38", "WRIT64", "WRIT65", "BC8", "BC9", "BC10", "BC11",
         ]
         .iter()
         .map(|id| format!("\t\t\t\t{id} = {{ options = deny.{id} }},\n"))
@@ -176,6 +178,8 @@ pub(crate) fn lint_findings(v: &Value, rules: &Path) -> Result<Vec<Finding>> {
                 path: doc["uri"].as_str().unwrap_or("").into(),
                 line: item["range"]["start"]["line"].as_i64().unwrap_or(0) + 1,
                 col: item["range"]["start"]["character"].as_i64().unwrap_or(0) + 1,
+                // A mixed rule can promote individual findings above its ID's default.
+                disposition: if item["severity"] == "error" { 0 } else { disposition(&id) },
                 id,
                 subject,
                 remedy,
@@ -200,7 +204,7 @@ fn report_text(
 ) -> (i32, String, String) {
     let mut grouped: [Vec<Finding>; 4] = Default::default();
     for f in findings {
-        grouped[disposition(&f.id) as usize].push(f);
+        grouped[f.disposition as usize].push(f);
     }
     if tool == "replication_audit" || open {
         let infra: Vec<_> = grouped[..3]

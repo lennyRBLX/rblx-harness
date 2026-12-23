@@ -22,6 +22,7 @@
 - <a name="multiline-tables"></a>Give a multiline table its opening brace on the statement line, one entry per line and trailing commas. Put later call arguments after the closing brace.
 - <a name="value-choices"></a>Choose values with `if` expressions, and turn one longer than three lines into an `if` statement. Use `and`/`or` for short circuits and defaults, never `x and y or z`.
 - <a name="early-guards"></a>Return or continue early when the rest cannot apply, and join same-return guards with `elseif`. Guard only states that can occur.
+- Prefer `BodyForce` to `VectorForce` (WRIT31). Both give the same acceleration on the server. (Studio 0.750, 2026-12)
 
 ### Functions
 

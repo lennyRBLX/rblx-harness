@@ -155,6 +155,9 @@ See the [shared tool rules](shared/CORE.md#tools).
 | `harness check studio --studio-id <id> --only correctness --path <instance path>` | Run correctness checks on Studio scripts |
 
 - WRIT64 flags rethrown `debug.traceback` results. WRIT65 flags logging whole tables or Instances. BC8 flags `tick()`.
+- BC9 advises calling `Humanoid:Move` from `PreSimulation` when it finds `:Move` in `Heartbeat`, `Stepped` or `PostSimulation`.
+- BC10 blocks `C0`, `C1`, `Part0` and `Part1` writes on known `AnimationConstraint` receivers. It advises using `BindToSimulation` for Animator-driven `Transform` writes in render callbacks, `PreAnimation`, `PostSimulation` or `Heartbeat`.
+- BC11 flags impulses and `AssemblyLinearVelocity` writes after parenting the same identifier in the same block without yielding. Wait one frame.
 
 ## replication_audit
 
@@ -193,6 +196,7 @@ See the [shared tool rules](shared/CORE.md#tools).
 
 - OPT24 requires destroying each MicroProfiler client on every exit. OPT25 rejects `CaptureAsync` in per-frame and non-yielding bodies. OPT26 advises turning the profiler off after capture.
 - OPT27 flags logging, string formatting and JSON encoding in per-frame callbacks.
+- OPT28 flags per-frame `TimePosition` writes and `:AdjustSpeed` calls. Each affected track adds about 2–4 KB/s of upload. Seek only tracks that carry weight.
 - OPT20 checks standing labels. Use `AnalyzeFrame` script scopes for attribution.
 - See [Checks](#checks) for evidence limits.
 
