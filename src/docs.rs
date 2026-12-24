@@ -13,9 +13,9 @@ const VENDORED: &str = "packages/vendored.json";
 
 /// MCP tool groups in the order an agent meets them; the server instructions use the same order.
 const TOOL_GROUPS: &[(&str, &[&str])] = &[
-    ("Find code", &["project_inspect"]),
+    ("Find code", &["project_inspect", "search_scripts"]),
+    ("Read and edit scripts", &["read_script", "edit_script"]),
     ("Create code", &["write_boilerplate"]),
-    ("Check code", &["performance_audit"]),
     (
         "Language server",
         &[
@@ -165,7 +165,7 @@ pub(crate) fn tools_block(root: &Path) -> String {
         }
     }
     out.push_str(&format!(
-        "\n- Paths are project-relative. Long results page or save under `.harness/reports/`.\n- Find shared modules with `lsp_symbols`; `lsp_inspect` hover reads their header comments.\n{TOOLS_END}"
+        "\n- Paths are project-relative. Long results page.\n- Find shared modules with `lsp_symbols`; `lsp_inspect` hover reads their header comments.\n{TOOLS_END}"
     ));
     out
 }
@@ -245,6 +245,11 @@ pub(crate) fn vendored(root: &Path) -> Result<BTreeMap<String, String>> {
             Ok((key.clone(), text.to_string()))
         })
         .collect()
+}
+
+/// Whether a script path lies in vendored code: an `_Index` folder or a path in `keys`.
+pub(crate) fn is_vendored(keys: &BTreeMap<String, String>, path: &str) -> bool {
+    path.split('/').any(|name| name == "_Index") || vendored_key(keys, path).is_some()
 }
 
 /// The vendored key covering a module path under a region, if any.

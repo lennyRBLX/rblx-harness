@@ -1,8 +1,9 @@
 //! `harness lsp serve`: the per-project broker. It runs one luau-lsp server per place, keeps
 //! each server's documents in step with Studio, and answers agent tools over a Unix socket.
 use super::docs::{Docs, SyncCounts};
-use super::features;
+use super::{features, page, paths::under};
 use super::server::{Launch, LspChild};
+use super::windows::{self, Windows};
 use super::{port as port_for, probe_info, BrokerFiles};
 use crate::source::{Scope, SourceCache, SourceSet};
 use crate::studio_link::{
@@ -34,6 +35,8 @@ const ROOTS_LIMIT: usize = 200;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 const CRASH_LIMIT: usize = 5;
 const RETRY_BLOCKED: Duration = Duration::from_secs(10);
+/// Seconds one connector call may take.
+const STUDIO_SECONDS: u64 = 30;
 
 pub struct Options {
     pub project: PathBuf,
@@ -41,6 +44,9 @@ pub struct Options {
     pub idle: Duration,
     /// StudioMCP command; None runs the installed one (or `ROBLOX_STUDIO_MCP`).
     pub studio_cmd: Option<String>,
+    /// Commands that replace `ps` and `nettop` for window tags; None runs the system's.
+    pub ps_cmd: Option<String>,
+    pub net_cmd: Option<String>,
 }
 
 /// Writes harness edits to Studio in one commit. S5's shared batch writer replaces this.
@@ -99,10 +105,6 @@ fn without_backups(mut set: SourceSet, backups: &[String]) -> SourceSet {
     set
 }
 
-fn under(path: &str, root: &str) -> bool {
-    path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
-}
-
 /// The open documents as a source set, for rule runs while the place plays.
 fn docs_set(place_id: u64, docs: &Docs) -> SourceSet {
     SourceSet {
@@ -157,6 +159,7 @@ struct Broker {
     /// Session baselines for `inspect diff --studio`, by key, then place name. `None` waits for
     /// the place's first successful sync. Held in memory only and lost when the broker exits.
     snapshots: Mutex<BTreeMap<String, BTreeMap<String, Option<Baseline>>>>,
+    windows: Mutex<Windows>,
 }
 
 /// Each script's digest and text when a baseline was taken.
@@ -319,7 +322,7 @@ impl Broker {
     fn with_studio<T>(&self, work: impl FnOnce(&mut StudioRpc) -> Result<T>) -> Result<T> {
         let mut slot = self.studio.lock().unwrap();
         if slot.is_none() {
-            *slot = Some(StudioRpc::new(self.studio_cmd.as_deref(), 30)?);
+            *slot = Some(StudioRpc::new(self.studio_cmd.as_deref(), STUDIO_SECONDS)?);
         }
         let result = work(slot.as_mut().unwrap());
         if let Err(error) = &result {
@@ -449,12 +452,16 @@ impl Broker {
         let gen = reply["gen"]
             .as_u64()
             .ok_or_else(|| anyhow!("lsp-sync-unparseable: diff returned no generation"))?;
-        place.backups = reply["backups"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p.as_str().map(str::to_string))
-            .collect();
+        let paths = |key: &str| -> BTreeSet<String> {
+            reply[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str().map(str::to_string))
+                .collect()
+        };
+        place.backups = paths("backups").into_iter().collect();
+        let ambiguous = paths("ambiguous");
         let server = place
             .child
             .as_ref()
@@ -462,9 +469,10 @@ impl Broker {
         let root = self.launch.root.clone();
         let full = reply["reset"] == true || reply["overflow"] == true;
         let counts = if full {
-            let set = rpc.read_sources(&Scope::Place, &mut place.cache)?;
-            let set = without_backups(set, &place.backups);
-            let counts = place.docs.reconcile_full(server, &root, &set)?;
+            let read = rpc.read_editor(&Scope::Place, &mut place.cache)?;
+            let set = without_backups(read.set, &place.backups);
+            let counts = place.docs.reconcile_full(server, &root, &set, ambiguous)?;
+            place.docs.drafts = read.drafts;
             place.synced = true;
             counts
         } else {
@@ -474,30 +482,21 @@ impl Broker {
                     place.docs.close(server, &root, path, &mut counts)?;
                 }
             }
-            let ambiguous: BTreeSet<String> = reply["ambiguous"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p.as_str().map(str::to_string))
-                .collect();
             for path in &ambiguous {
                 place.docs.close(server, &root, path, &mut counts)?;
             }
-            place.docs.ambiguous = ambiguous;
-            let wanted: BTreeSet<String> = ["added", "changed"]
-                .iter()
-                .flat_map(|k| reply[*k].as_array().cloned().unwrap_or_default())
-                .filter_map(|p| p.as_str().map(str::to_string))
-                .collect();
+            place.docs.ambiguous = ambiguous.clone();
+            let mut wanted = paths("added");
+            wanted.extend(paths("changed"));
             if !wanted.is_empty() {
                 let partial = if wanted.len() > ROOTS_LIMIT {
                     None
                 } else {
-                    match rpc.read_sources(
+                    match rpc.read_editor(
                         &Scope::Roots(wanted.iter().cloned().collect()),
                         &mut place.cache,
                     ) {
-                        Ok(set) => Some(set),
+                        Ok(read) => Some(read.set),
                         Err(error) if is_transport_error(&error) => return Err(error),
                         // A script moved between the diff and the read: read the whole place.
                         Err(_) => None,
@@ -506,17 +505,26 @@ impl Broker {
                 let more = match partial {
                     Some(set) => place.docs.reconcile_paths(server, &root, &set, &wanted)?,
                     None => {
-                        let set = rpc.read_sources(&Scope::Place, &mut place.cache)?;
-                        let set = without_backups(set, &place.backups);
-                        place.docs.reconcile_full(server, &root, &set)?
+                        let read = rpc.read_editor(&Scope::Place, &mut place.cache)?;
+                        let set = without_backups(read.set, &place.backups);
+                        place.docs.reconcile_full(server, &root, &set, ambiguous)?
                     }
                 };
                 counts.opened += more.opened;
                 counts.changed += more.changed;
                 counts.closed += more.closed;
             }
+            place.docs.drafts = reply["drafts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| Some((r[0].as_str()?.to_string(), r[1].as_str()?.to_string())))
+                .collect();
             counts
         };
+        place.docs.not_utf8 = paths("not_utf8");
+        let Docs { open, drafts, .. } = &mut place.docs;
+        drafts.retain(|path, _| open.contains_key(path));
         place.ack = Some(gen);
         let keep: BTreeSet<String> = place.docs.open.values().map(|d| d.digest.clone()).collect();
         place.cache.retain(|d| keep.contains(d));
@@ -620,10 +628,12 @@ impl Broker {
                 items.push(json!({"path": path, "state": "removed", "before": old}));
             }
         }
-        Ok(json!({"key": key, "place": name, "place_id": place.place_id,
-                  "baseline": if pending { "taken-now" } else { "held" },
-                  "scripts": now.len(), "changed": items.len(), "items": items,
-                  "ambiguous": place.docs.ambiguous}))
+        let mut out = json!({"key": key, "place": name, "place_id": place.place_id,
+                             "baseline": if pending { "taken-now" } else { "held" },
+                             "scripts": now.len(), "changed": items.len(), "items": items,
+                             "ambiguous": place.docs.ambiguous});
+        out.as_object_mut().unwrap().extend(place.docs.notes());
+        Ok(out)
     }
 
     /// The first baseline of `place` held under one of `request.baseline_keys`.
@@ -642,6 +652,11 @@ impl Broker {
             .as_str()
             .ok_or_else(|| anyhow!("bad-request: tool is required"))?;
         let args = &request["args"];
+        match tool {
+            "script" => return self.script(args),
+            "search" => return self.search(args),
+            _ => {}
+        }
         let place = self.place(args["place"].as_str())?;
         let mut place = place.lock().unwrap();
         let place = &mut *place;
@@ -661,6 +676,27 @@ impl Broker {
         let baseline = (tool == "diagnostics")
             .then(|| self.baseline_for(args, &place.name))
             .flatten();
+        let mut common = json!({
+            "place": place.name,
+            "plugin": plugin,
+            "sync": {"opened": counts.opened, "changed": counts.changed, "closed": counts.closed,
+                     "documents": place.docs.open.len(), "ms": sync_ms},
+        });
+        let fields = common.as_object_mut().unwrap();
+        fields.extend(place.docs.notes());
+        if place.play_stale {
+            fields.insert("stale".into(), json!("play-mode-stale"));
+        }
+        if plugin != "connected" {
+            fields.insert(
+                "warning".into(),
+                json!(format!(
+                    "the companion plugin is not connected to 127.0.0.1:{}; cross-script require types may be missing until it connects",
+                    place.port
+                )),
+            );
+        }
+        let room = page::PAGE_CHARS.saturating_sub(page::chars(&common));
         let root = self.launch.root.clone();
         let server = place.child.as_ref().unwrap();
         let mut write = |batch: &[BatchEntry]| self.with_studio(|rpc| write_batch(rpc, batch));
@@ -671,36 +707,52 @@ impl Broker {
             root: &root,
             write: &mut write,
             baseline: baseline.as_ref(),
+            room,
         };
-        let mut result = features::run(tool, args, &mut cx)?;
-        if let Some(object) = result.as_object_mut() {
-            object.insert("place".into(), json!(place.name));
-            object.insert("plugin".into(), json!(plugin));
-            object.insert(
-                "sync".into(),
-                json!({"opened": counts.opened, "changed": counts.changed,
-                       "closed": counts.closed, "documents": place.docs.open.len(),
-                       "ms": sync_ms}),
-            );
-            if place.play_stale {
-                object.insert("stale".into(), json!("play-mode-stale"));
-            }
-            if plugin != "connected" {
-                object.insert(
-                    "warning".into(),
-                    json!(format!(
-                        "the companion plugin is not connected to 127.0.0.1:{}; cross-script require types may be missing until it connects",
-                        place.port
-                    )),
-                );
-            }
+        let mut result = match tool {
+            "layout" => super::layout::list(args, &cx, &self.vendored())?,
+            _ => features::run(tool, args, &mut cx)?,
+        };
+        if let (Some(result), Value::Object(common)) = (result.as_object_mut(), common) {
+            result.extend(common);
         }
         Ok(result)
     }
 
-    /// `rules`: syncs the place, reads it through the place's digest cache (only scripts whose
-    /// text is not held are fetched), resolves the requested paths and runs the rule families
-    /// on them. With a held baseline under `baseline_keys`, each finding is marked new or old.
+    /// Vendored module paths of the project's harness; none when the list cannot be read.
+    fn vendored(&self) -> BTreeMap<String, String> {
+        crate::docs::vendored(&self.project).unwrap_or_default()
+    }
+
+    /// `search`: syncs the place, then finds text in its open documents, which are the last
+    /// Edit snapshot while the place plays.
+    fn search(&self, args: &Value) -> Result<Value> {
+        let place = self.place(args["place"].as_str())?;
+        let mut place = place.lock().unwrap();
+        self.ready(&mut place)?;
+        let mut head = json!({"place": place.name});
+        let fields = head.as_object_mut().unwrap();
+        fields.extend(place.docs.notes());
+        if place.play_stale {
+            fields.insert("stale".into(), json!("play-mode-stale"));
+        }
+        super::search::run(args, &place.docs, head, &self.vendored())
+    }
+
+    /// `script`: syncs the place, then answers `read_script` from the open documents, which are
+    /// the last Edit snapshot while the place plays.
+    fn script(&self, args: &Value) -> Result<Value> {
+        let place = self.place(args["place"].as_str())?;
+        let mut place = place.lock().unwrap();
+        self.ready(&mut place)?;
+        let live = place.studio_id.as_deref().filter(|_| !place.play_stale);
+        crate::mcp::scripts::read(args, &place.name, &place.docs, live)
+    }
+
+    /// `rules`: syncs the place, reads its editor text through the place's digest cache (only
+    /// texts not held are fetched), resolves the requested paths and runs the rule families on
+    /// them. `source` names the scripts read as drafts and those left out. With a held baseline
+    /// under `baseline_keys`, each finding is marked new or old.
     fn rules(&self, request: &Value) -> Result<Value> {
         let strings = |key: &str| -> Vec<String> {
             request[key]
@@ -724,18 +776,25 @@ impl Broker {
                 .clone()
                 .unwrap_or_else(|| docs_set(place.place_id, &place.docs))
         } else {
-            let set = self.with_studio(|rpc| rpc.read_sources(&Scope::Place, &mut place.cache))?;
-            let set = without_backups(set, &place.backups);
+            let read = self.with_studio(|rpc| rpc.read_editor(&Scope::Place, &mut place.cache))?;
+            let set = without_backups(read.set, &place.backups);
             place.last_set = Some(set.clone());
             set
         };
         let read_ms = started.elapsed().as_millis() as u64;
-        let (paths, missing) = crate::checks::studio::resolve_specs(
-            &set,
-            &specs,
-            &place.backups,
-            request["loose_dots"] != true,
-        );
+        let strict = request["loose_dots"] != true;
+        let (paths, mut missing) =
+            crate::checks::studio::resolve_specs(&set, &specs, &place.backups, strict);
+        for row in &mut missing {
+            let spec = super::paths::parse_spec(row["spec"].as_str().unwrap_or(""));
+            let left_out = place.docs.not_utf8.iter().map(String::as_str);
+            let named = spec.and_then(|spec| super::paths::resolve_with(&spec, left_out, strict));
+            if let Err(error) = named.and_then(|path| place.docs.script(&path).map(|_| ())) {
+                if error.to_string().starts_with("not-utf8:") {
+                    row["reason"] = json!(format!("{error:#}"));
+                }
+            }
+        }
         let mut report = crate::checks::studio::rule_report(&self.project, &set, &paths, &families)?;
         let baseline = self.baseline_for(request, &place.name);
         let old = match &baseline {
@@ -767,6 +826,7 @@ impl Broker {
         report["resolved"] = json!(paths);
         report["missing"] = json!(missing);
         report["source"] = json!({"read": "broker", "scripts": set.entries.len(), "ms": read_ms});
+        report["source"].as_object_mut().unwrap().extend(place.docs.notes());
         if place.play_stale {
             report["stale"] = json!("play-mode-stale");
         }
@@ -786,11 +846,8 @@ impl Broker {
         let known = super::paths::with_ancestors(
             place
                 .docs
-                .open
-                .keys()
-                .chain(place.docs.ambiguous.iter())
-                .chain(place.backups.iter())
-                .map(String::as_str),
+                .paths()
+                .chain(place.backups.iter().map(String::as_str)),
         );
         let rows: Vec<Value> = request["paths"]
             .as_array()
@@ -818,6 +875,25 @@ impl Broker {
         Ok(out)
     }
 
+    /// `windows`: the living Studio windows with their tags. With `tag`, `ended` tells whether
+    /// that tag named a window that is gone.
+    fn windows(&self, request: &Value) -> Result<Value> {
+        let mut windows = self.windows.lock().unwrap();
+        windows.refresh(|job| {
+            self.with_studio(|rpc| {
+                rpc.set_timeout(windows::CALL);
+                let done = job(rpc);
+                rpc.set_timeout(Duration::from_secs(STUDIO_SECONDS));
+                done
+            })
+        })?;
+        let mut report = windows.report();
+        if let Some(tag) = request["tag"].as_str() {
+            report["ended"] = json!(windows.ended(tag));
+        }
+        Ok(report)
+    }
+
     fn handle(&self, line: &str, stream: &mut UnixStream) -> Result<bool> {
         let request: Value = serde_json::from_str(line).map_err(|e| anyhow!("bad-request: {e}"))?;
         let reply = match request["op"].as_str() {
@@ -829,6 +905,7 @@ impl Broker {
             Some("changes") => self.changes(&request),
             Some("rules") => self.rules(&request),
             Some("resolve") => self.resolve(&request),
+            Some("windows") => self.windows(&request),
             Some("stop") => {
                 self.stop.store(true, Ordering::SeqCst);
                 Ok(json!({"stopping": true}))
@@ -966,6 +1043,11 @@ pub fn serve(options: Options) -> Result<i32> {
         stop: AtomicBool::new(false),
         binary: Mutex::new((stamp.0, stamp.1, hash)),
         snapshots: Mutex::new(BTreeMap::new()),
+        windows: Mutex::new(Windows::new(
+            options.ps_cmd.as_deref(),
+            options.net_cmd.as_deref(),
+            places.iter().map(|(name, id)| (*id, name.clone())).collect(),
+        )?),
     });
     // Start every server (each warms its workspace) before clients can connect.
     std::thread::scope(|scope| {

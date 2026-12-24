@@ -9,54 +9,60 @@ use std::{
 
 use crate::source::{Scope, SourceCache};
 use crate::source_digest::{digest, valid_digest};
-use crate::studio_link::BatchEntry;
+use crate::studio_link::{decode_reply, is_transport_error, BatchEntry};
 use crate::studio_write::{commit, escape_segment, StudioTarget};
 
-/// `studio reload <action>` and `studio source snapshot`: Luau printed to stdout for the agent
-/// to run through `execute_luau`. Text inputs are inline values or `-` for stdin; no script
-/// source is read from or written to disk.
-#[derive(Parser)]
-struct Generate {
-    action: String,
+mod reload;
+
+/// The Studio windows generated Luau runs in. Without one the Luau is printed, for the agent to
+/// run through `execute_luau`.
+#[derive(clap::Args)]
+struct Windows {
+    /// Studio to run the Luau in; repeat it for several windows. Without one, prints the Luau.
     #[arg(long)]
-    side: String,
-    /// Target instance names as a JSON array, or `-` to read it from stdin.
-    #[arg(long)]
-    path: Option<String>,
-    /// Flat patch candidate source, or `-` to read it from stdin.
-    #[arg(long)]
-    source: Option<String>,
-    /// Digest (`fnv1a32:<hex>:<len>`) the target's stored source must have.
-    #[arg(long)]
-    expected_digest: Option<String>,
-    #[arg(long)]
-    session: Option<String>,
-    #[arg(long)]
-    revision: Option<i64>,
-    #[arg(long)]
-    audited: bool,
-    /// Patch mode: `flat` replaces a flat export table, `singleton` rebinds functions.
-    #[arg(long, default_value = "flat")]
-    mode: String,
-    /// Singleton find-and-replace pairs: a JSON array of `{"find", "replace"}` objects, or `-`
-    /// to read it from stdin.
-    #[arg(long)]
-    pairs: Option<String>,
-    /// Invoke: the function to call on the live module as `module:name(...)`.
-    #[arg(long, conflicts_with = "function")]
+    studio_id: Vec<String>,
+    #[arg(long, hide = true, requires = "studio_id")]
+    mcp_cmd: Option<String>,
+}
+
+/// The function a call names and its arguments.
+#[derive(clap::Args)]
+struct Member {
+    /// Function to call as `module:name(...)`.
+    #[arg(long, value_parser = member_name, conflicts_with = "function")]
     method: Option<String>,
-    /// Invoke: the function to call on the live module as `module.name(...)`.
-    #[arg(long)]
+    /// Function to call as `module.name(...)`.
+    #[arg(long, value_parser = member_name)]
     function: Option<String>,
-    /// Invoke: call arguments as a JSON array, or `-` to read it from stdin.
+    /// Call arguments as a JSON array, or `-` to read it from stdin.
     #[arg(long)]
     args: Option<String>,
-    /// Invoke and result: seconds to wait for a running call, 0-30.
+}
+
+/// `studio source snapshot`: digests of the stored and editor source of each script.
+#[derive(Parser)]
+#[command(name = "harness studio source snapshot")]
+struct Snapshot {
+    #[arg(long, value_parser = ["Edit", "Server", "Client"])]
+    side: String,
+    /// Script instance names as a JSON array, or `-` to read it from stdin; repeatable.
+    #[arg(long, required = true)]
+    path: Vec<String>,
+    #[command(flatten)]
+    windows: Windows,
+}
+
+/// `studio source run`: call a function of a module loaded from editor text in stopped Edit.
+#[derive(Parser)]
+#[command(name = "harness studio source run")]
+struct SourceRun {
+    /// Module instance names as a JSON array, or `-` to read it from stdin.
     #[arg(long)]
-    wait: Option<f64>,
-    /// Result: the RequestId an invoke returned.
-    #[arg(long)]
-    request: Option<String>,
+    path: String,
+    #[command(flatten)]
+    member: Member,
+    #[command(flatten)]
+    windows: Windows,
 }
 
 /// `studio source persist`: one batch-writer commit in stopped Edit, guarded by the digest.
@@ -194,6 +200,26 @@ fn check(expected: &str) -> String {
     format!("local Editor = game:GetService(\"ScriptEditorService\")\n{DIGEST_LUAU}local ExpectedDigest = {}\nassert(Digest(Target.Source) == ExpectedDigest, \"Stored source changed; inspect before retrying\")\n", literal(expected))
 }
 const ARGS_USAGE: &str = "--args must be a JSON array of call arguments";
+fn member_name(name: &str) -> std::result::Result<String, String> {
+    if name.is_empty() || name.len() > 200 {
+        return Err("name a module function".into());
+    }
+    Ok(name.to_string())
+}
+/// The `Member`, `Method`, `Args` and `ArgCount` fields of a call request.
+fn member_code(member: &Member, inputs: &mut Inputs) -> Result<String> {
+    let (name, method) = match (&member.method, &member.function) {
+        (Some(name), None) => (name, true),
+        (None, Some(name)) => (name, false),
+        _ => bail!("name the function to call with one of --method or --function"),
+    };
+    let args = inputs.take("--args", member.args.as_deref())?;
+    Ok(format!(
+        "Member = {}, Method = {method}, {}",
+        literal(name),
+        args_code(args.as_deref())?
+    ))
+}
 /// A JSON value as a Luau literal; `null` becomes `nil`.
 fn luau_value(value: &serde_json::Value) -> String {
     use serde_json::Value;
@@ -229,14 +255,6 @@ fn args_code(text: Option<&str>) -> Result<String> {
         .join(", ");
     Ok(format!("Args = {{{keyed}}}, ArgCount = {}", items.len()))
 }
-fn wait_code(wait: Option<f64>) -> Result<String> {
-    let wait = wait.unwrap_or(5.0);
-    ensure!(
-        (0.0..=30.0).contains(&wait),
-        "--wait must be 0-30 seconds so the connector call stays short"
-    );
-    Ok(format!("local Deadline = os.clock() + {wait}\nwhile Call.Status == \"Running\" and os.clock() < Deadline do\n    task.wait(0.05)\n    Call = Root.Command:Invoke({{Action = \"Result\", Session = Session, RequestId = Call.RequestId}})\nend\nreturn Call\n"))
-}
 fn asset(s: &str) -> String {
     if s.contains('\r') {
         return literal(s);
@@ -247,160 +265,125 @@ fn asset(s: &str) -> String {
     }
     format!("[{eq}[\n{s}]{eq}]")
 }
-fn generate(a: Generate, reload: bool) -> Result<i32> {
-    let mut inputs = Inputs { stdin_taken: false };
-    let path_text = inputs.take("--path", a.path.as_deref())?;
-    let source_text = inputs.take("--source", a.source.as_deref())?;
-    let pairs_text = inputs.take("--pairs", a.pairs.as_deref())?;
-    let args_text = inputs.take("--args", a.args.as_deref())?;
-    let calling = a.action == "invoke" || a.action == "result";
-    if !calling
-        && (a.method.is_some()
-            || a.function.is_some()
-            || a.args.is_some()
-            || a.wait.is_some()
-            || a.request.is_some())
-    {
-        bail!("--method, --function, --args, --wait and --request belong to reload invoke and result")
-    }
-    if calling
-        && (a.source.is_some()
-            || a.pairs.is_some()
-            || a.expected_digest.is_some()
-            || a.revision.is_some()
-            || a.audited
-            || a.mode != "flat")
-    {
-        bail!("invoke takes --path, --method or --function, --args and --wait; result takes --request and --wait")
-    }
-    let mut out = side_guard(&a.side)?;
-    if !reload {
-        if a.action != "snapshot" {
-            bail!("Unknown source action; persist runs through the batch writer with --studio-id")
-        }
-        if a.source.is_some() || a.pairs.is_some() || a.expected_digest.is_some() {
-            bail!("snapshot takes only --side and --path")
-        }
-        out.push_str(&target_code(path_text.as_deref())?);
-        out.push_str(
-            "assert(Target:IsA(\"LuaSourceContainer\"), \"Target must contain source\")\n",
-        );
-        out.push_str(&format!("local Editor = game:GetService(\"ScriptEditorService\")\n{DIGEST_LUAU}local Stored = Target.Source\nlocal Draft = Editor:GetEditorSource(Target)\nreturn {{Path = Target:GetFullName(), StoredDigest = Digest(Stored), EditorDigest = Digest(Draft), DraftMatches = Draft == Stored}}\n"));
+/// A harness Luau module as an expression that yields its table.
+fn module_code(source: &str) -> String {
+    format!("(function()\n{}\nend)()", source.trim_end())
+}
+/// Seconds one Studio call may take; `--wait` stops at 30.
+const CALL_SECONDS: u64 = 40;
+
+/// Runs generated Luau in one Studio window and decodes the table it returns.
+fn execute(windows: &Windows, studio_id: &str, datamodel: &str, code: &str) -> Result<Value> {
+    // A patched target's state holds its source; that text stays in Studio.
+    let code = format!("local Reply = (function()\n{code}end)()\nReply.Source = nil\nreturn \"<<HR\\n\" .. game:GetService(\"HttpService\"):JSONEncode(Reply) .. \"\\nHR>>\"\n");
+    let mut rpc = StudioRpc::new(windows.mcp_cmd.as_deref(), CALL_SECONDS)?;
+    let text = rpc.call(
+        "execute_luau",
+        json!({"code": code, "datamodel_type": datamodel}),
+        Some(studio_id),
+    )?;
+    decode_reply(&text)
+}
+
+/// A reply that stands for an error: `Unavailable` when Studio could not be reached, `Refused`
+/// when the Luau or the bridge raised one.
+fn error_reply(error: &anyhow::Error) -> Value {
+    let text = format!("{error:#}");
+    let (status, message) = if is_transport_error(error) {
+        ("Unavailable", format!("{text} The call may still have run."))
+    } else if text.starts_with("studiomcp-absent") || text.starts_with("studiomcp-spawn-failed") {
+        ("Unavailable", text)
+    } else if text.starts_with("studio-return-truncated") {
+        ("Refused", "the reply is over 100,000 characters; ask for less".to_string())
     } else {
-        let session = a.session.as_deref().unwrap_or("");
-        if session.is_empty()
-            || session.len() > 48
-            || !session
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-        {
-            bail!("--session must be 1-48 ASCII letters, digits, underscores or hyphens")
-        }
-        if a.side != "Server" && a.side != "Client" {
-            bail!("Reload requires Server or Client")
-        }
-        let parent = if a.side == "Server" {
-            "game:GetService(\"ServerScriptService\")"
-        } else {
-            "game:GetService(\"Players\").LocalPlayer:WaitForChild(\"PlayerScripts\", 5)"
-        };
-        let name = literal(&format!("__HarnessHotReload_{session}"));
-        out.push_str(&format!("local Parent = {parent}\nassert(Parent, \"Runtime container missing\")\nlocal Session = {}\nlocal Root = Parent:FindFirstChild({name})\n",literal(session)));
-        if a.action == "bootstrap" {
-            let core = asset(include_str!("../tools/hot_reload/PatchCore.luau"));
-            let bridge = asset(include_str!("../tools/hot_reload/Bridge.server.luau"));
-            let class = literal(if a.side == "Server" {
-                "Script"
-            } else {
-                "LocalScript"
-            });
-            out.push_str(&format!("if Root then\n    assert(Root:GetAttribute(\"Session\") == Session, \"Name collision\")\n    return Root:GetAttributes()\nend\nRoot = Instance.new(\"Folder\")\nRoot.Name = {name}\nRoot:SetAttribute(\"Session\", Session)\nRoot:SetAttribute(\"Status\", \"Booting\")\nlocal Core = Instance.new(\"ModuleScript\")\nCore.Name = \"PatchCore\"\nCore.Source = {core}\nCore.Parent = Root\nlocal Command = Instance.new(\"BindableFunction\")\nCommand.Name = \"Command\"\nCommand.Parent = Root\nlocal Runner = Instance.new({class})\nRunner.Name = \"Runner\"\nRunner.Source = {bridge}\nRunner.Parent = Root\nRoot.Parent = Parent\nreturn Root:GetAttributes()\n"));
-        } else {
-            out.push_str("assert(Root and Root:GetAttribute(\"Session\") == Session, \"Bootstrap this side first\")\n");
-            if a.action == "poll" {
-                out.push_str("return Root:GetAttributes()\n");
-            } else if a.action == "result" {
-                ensure!(a.path.is_none(), "result takes --request, not --path");
-                let request = a.request.as_deref().unwrap_or("");
-                ensure!(
-                    !request.is_empty()
-                        && request.len() <= 64
-                        && request
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
-                    "--request must be the RequestId an invoke returned"
-                );
-                out.push_str(&format!("local Call = Root.Command:Invoke({{Action = \"Result\", Session = Session, RequestId = {}}})\n", literal(request)));
-                out.push_str(&wait_code(a.wait)?);
-            } else {
-                out.push_str("assert(Root:GetAttribute(\"Status\") ~= \"Booting\", \"Bridge is not ready\")\n");
-                out.push_str(&target_code(path_text.as_deref())?);
-                out.push_str(
-                    "assert(Target:IsA(\"ModuleScript\"), \"Target must be a ModuleScript\")\n",
-                );
-                if a.action == "status" {
-                    out.push_str("return Root.Command:Invoke({Action = \"Status\", Target = Target, Session = Session})\n");
-                } else if a.action == "invoke" {
-                    ensure!(a.request.is_none(), "invoke makes its own RequestId; --request is for result");
-                    let (member, method) = match (&a.method, &a.function) {
-                        (Some(name), None) => (name, true),
-                        (None, Some(name)) => (name, false),
-                        _ => bail!("invoke requires one of --method or --function"),
-                    };
-                    ensure!(
-                        !member.is_empty() && member.len() <= 200,
-                        "--method or --function must name a module function"
-                    );
-                    let id = uuid::Uuid::new_v4().simple().to_string();
-                    out.push_str(&format!("local Request = {{\n    Action = \"Invoke\", Session = Session, Target = Target, RequestId = {},\n    Member = {}, Method = {method}, {},\n}}\nlocal Call = Root.Command:Invoke(Request)\n", literal(&id), literal(member), args_code(args_text.as_deref())?));
-                    out.push_str(&wait_code(a.wait)?);
-                } else {
-                    if a.action != "patch" && a.action != "undo" {
-                        bail!("Unknown reload action")
-                    }
-                    let revision = a.revision.filter(|r| *r >= 0).ok_or_else(|| {
-                        anyhow!("--revision must be the current nonnegative target revision")
-                    })?;
-                    let id = uuid::Uuid::new_v4().simple().to_string();
-                    let action = if a.action == "patch" { "Patch" } else { "Undo" };
-                    out.push_str(&format!("local Request = {{\n    Action = {}, Session = Session, Target = Target,\n    ExpectedRevision = {revision}, RequestId = {},\n}}\n",literal(action),literal(&id)));
-                    if a.action == "undo" {
-                        out.push_str("return Root.Command:Invoke(Request)\n");
-                    } else {
-                        let singleton = match a.mode.as_str() {
-                            "flat" => false,
-                            "singleton" => true,
-                            _ => bail!("--mode must be flat or singleton"),
-                        };
-                        if singleton {
-                            if a.pairs.is_none() || a.source.is_some() || a.expected_digest.is_none() || !a.audited {
-                                bail!("singleton patch requires --pairs, --expected-digest and --audited, and no --source")
-                            }
-                        } else if a.source.is_none() || a.expected_digest.is_none() || !a.audited || a.pairs.is_some() {
-                            bail!("patch requires --source, --expected-digest and --audited after reviewing the module and callers")
-                        }
-                        let expected = expected_digest(a.expected_digest.as_deref())?;
-                        let pairs = if singleton {
-                            Some(pairs_code(&parse_pairs(pairs_text.as_deref())?))
-                        } else {
-                            None
-                        };
-                        out.push_str(&check(&expected));
-                        let candidate_source = match &pairs {
-                            Some(pairs) => {
-                                out.push_str(&format!("local PatchCore = (function()\n{}\nend)()\nlocal Pairs = {{{pairs}}}\nlocal LiveState = Root.Command:Invoke({{Action = \"Status\", Target = Target, Session = Session}})\nassert(LiveState.Mode == nil or LiveState.Mode == \"Singleton\", \"Target was patched in another mode\")\nlocal BaseSource = LiveState.Source or Target.Source\nlocal Patched = PatchCore.ApplyPairs(BaseSource, Pairs)\nRequest.Mode = \"Singleton\"\nRequest.Pairs = Pairs\nRequest.BaseSource = Target.Source\nRequest.PatchedSource = Patched\n", include_str!("../tools/hot_reload/PatchCore.luau").trim_end()));
-                                "Patched".to_string()
-                            }
-                            None => literal(source_text.as_deref().unwrap_or_default()),
-                        };
-                        out.push_str(&format!("assert(Editor:GetEditorSource(Target) == Target.Source, \"Editor draft differs; inspect before retrying\")\nassert(Target.Archivable, \"Target is not Archivable\")\nlocal State = Root.Command:Invoke({{Action = \"Status\", Target = Target, Session = Session}})\nassert(State.Revision == Request.ExpectedRevision, \"Stale revision\")\nassert(State.Status ~= \"Pending\" and State.Status ~= \"TimedOut\", \"Bridge unavailable\")\nassert(State.RetainedCandidates < State.CandidateLimit, \"Candidate limit reached\")\nlocal Candidate = Target:Clone()\nfor _, Descendant in Candidate:GetDescendants() do\n    if Descendant:IsA(\"BaseScript\") then\n        Candidate:Destroy()\n        error(\"Executable descendants require a project adapter\")\n    end\nend\nCandidate.Name = {}\nCandidate:SetAttribute(\"HarnessHotReloadSession\", Session)\nCandidate.Source = {}\nCandidate.Parent = Target.Parent\nRequest.Candidate = Candidate\nlocal Success, Result = pcall(function() return Root.Command:Invoke(Request) end)\nif not Success then\n    Candidate:Destroy()\n    error(Result)\nend\nreturn {{RequestId = Request.RequestId, Candidate = Candidate:GetFullName(), Accepted = Result.Accepted}}\n",literal(&format!("__HotCandidate_{id}")),candidate_source));
-                    }
-                }
+        let cause = text.strip_prefix("studiomcp-tool-error: ").unwrap_or(&text);
+        ("Refused", cause.to_string())
+    };
+    json!({"Status": status, "Message": message})
+}
+
+/// Runs `code` in every chosen window at once and prints the decoded replies: one reply as it
+/// is, several as an array with each `studio_id`. Without a window it prints `code`. `finish`
+/// edits a reply before printing. With `judged`, a reply whose `Status` names a failure exits 2.
+fn deliver(
+    windows: &Windows,
+    datamodel: &str,
+    code: &str,
+    judged: bool,
+    finish: impl Fn(&mut Value),
+) -> Result<i32> {
+    if windows.studio_id.is_empty() {
+        print!("{code}");
+        return Ok(0);
+    }
+    let replies: Vec<Result<Value>> = std::thread::scope(|scope| {
+        let calls: Vec<_> = windows
+            .studio_id
+            .iter()
+            .map(|id| scope.spawn(move || execute(windows, id, datamodel, code)))
+            .collect();
+        calls
+            .into_iter()
+            .map(|call| call.join().unwrap_or_else(|_| Err(anyhow!("the Studio call panicked"))))
+            .collect()
+    });
+    let mut exit = 0;
+    let mut shown = Vec::new();
+    for (id, reply) in windows.studio_id.iter().zip(replies) {
+        let failed = reply.is_err();
+        let mut reply = reply.unwrap_or_else(|e| error_reply(&e));
+        finish(&mut reply);
+        exit = exit.max(match reply["Status"].as_str() {
+            Some("Unavailable") if failed => 3,
+            Some("Failed" | "TimedOut") if judged => 2,
+            _ if failed => 2,
+            _ => 0,
+        });
+        if windows.studio_id.len() > 1 {
+            let mut row = json!({"studio_id": id});
+            if let (Value::Object(row), Value::Object(reply)) = (&mut row, reply) {
+                row.extend(reply);
             }
+            shown.push(row);
+        } else {
+            shown.push(reply);
         }
     }
-    print!("{out}");
-    Ok(0)
+    if let [reply] = shown.as_slice() {
+        println!("{reply}");
+    } else {
+        println!("{}", Value::Array(shown));
+    }
+    Ok(exit)
+}
+
+fn snapshot(a: Snapshot) -> Result<i32> {
+    let mut inputs = Inputs { stdin_taken: false };
+    let mut out = side_guard(&a.side)?;
+    out.push_str(&format!("local Editor = game:GetService(\"ScriptEditorService\")\n{DIGEST_LUAU}local Scripts = {{}}\nlocal function Snapshot(Target)\n    assert(Target:IsA(\"LuaSourceContainer\"), \"Target must contain source\")\n    local Stored = Target.Source\n    local Draft = Editor:GetEditorSource(Target)\n    return {{Path = Target:GetFullName(), StoredDigest = Digest(Stored), EditorDigest = Digest(Draft), DraftMatches = Draft == Stored}}\nend\n"));
+    for path in &a.path {
+        let path = inputs.take("--path", Some(path))?;
+        out.push_str(&format!(
+            "do\n{}table.insert(Scripts, Snapshot(Target))\nend\n",
+            target_code(path.as_deref())?
+        ));
+    }
+    out.push_str("return {Scripts = Scripts}\n");
+    deliver(&a.windows, &a.side, &out, false, |_| {})
+}
+
+fn source_run(a: SourceRun) -> Result<i32> {
+    let mut inputs = Inputs { stdin_taken: false };
+    let path = inputs.take("--path", Some(&a.path))?;
+    let mut out = side_guard("Edit")?;
+    out.push_str(&target_code(path.as_deref())?);
+    out.push_str(&format!(
+        "assert(Target:IsA(\"ModuleScript\"), \"Target must be a ModuleScript\")\nlocal Editor = game:GetService(\"ScriptEditorService\")\nlocal Calls = {}\nlocal Drafts = {}\nlocal Request = {{{}}}\nlocal Call = {{Status = \"Running\", Count = 0, Values = {{}}, Modules = {{}}}}\nlocal Reader = {{LoadErrorAsync = Calls.LoadErrorAsync, Read = function(Module) return Editor:GetEditorSource(Module) end}}\nCalls.Run(Call, Request, function() return Drafts.Load(Target, Reader, Call.Modules) end)\nreturn Call\n",
+        module_code(include_str!("../tools/hot_reload/Calls.luau")),
+        module_code(include_str!("../tools/hot_reload/Drafts.luau")),
+        member_code(&a.member, &mut inputs)?,
+    ));
+    deliver(&a.windows, "Edit", &out, true, |_| {})
 }
 
 /// Persists accepted source through the batch writer: one `apply_batch` commit whose digest
@@ -515,10 +498,27 @@ fn persist(target: Option<StudioTarget>, a: Persist) -> Result<i32> {
     }
 }
 
+/// Parses `args` and runs `command`, or prints the parser's message: exit 0 for help, 2 for a
+/// usage error.
+fn parsed<T: Parser>(args: &[OsString], command: impl Fn(T) -> Result<i32>) -> Result<i32> {
+    let mut argv = vec![OsString::from(T::command().get_name())];
+    argv.extend_from_slice(args);
+    match T::try_parse_from(argv) {
+        Ok(a) => command(a),
+        Err(e) => {
+            e.print()?;
+            Ok(if e.use_stderr() { 2 } else { 0 })
+        }
+    }
+}
+
 pub fn run(args: &[OsString]) -> Result<i32> {
     let (cmd, rest) = args
         .split_first()
         .ok_or_else(|| anyhow!("missing studio command"))?;
+    let has = |flag: &str| {
+        rest.iter().any(|a| a.to_string_lossy().split('=').next() == Some(flag))
+    };
     match cmd.to_str().unwrap_or("") {
         "source" if rest.first().is_some_and(|a| a == "persist") => {
             let mut rest = rest[1..].to_vec();
@@ -533,28 +533,26 @@ pub fn run(args: &[OsString]) -> Result<i32> {
                 }
             }
         }
-        "source" | "reload" => {
-            let mut argv = vec![OsString::from("studio")];
-            argv.extend_from_slice(rest);
-            match Generate::try_parse_from(argv) {
-                Ok(a) => generate(a, cmd == "reload"),
-                Err(e) => {
-                    e.print()?;
-                    Ok(2)
-                }
-            }
-        }
+        "source" => match rest.first().and_then(|a| a.to_str()) {
+            Some("snapshot") => parsed(&rest[1..], snapshot),
+            Some("run") => parsed(&rest[1..], source_run),
+            _ => bail!("usage: harness studio source <snapshot|run|persist> --help"),
+        },
+        "reload" => parsed(rest, reload::run),
         "clean" => clean(rest),
         "map" => map(rest),
         "census" => census(rest),
         "boot" => boot(rest),
+        "output" if has("--out") => crate::studio_session::collect::run_consoles(rest),
         "output" => output(rest),
+        "artifact" if has("--path") => crate::studio_session::collect::run_attributes(rest),
         "artifact" => artifact(rest),
         "organize" => crate::organize::run(rest),
         "session" => crate::studio_session::run_session(rest),
         "wait" => crate::studio_session::run_wait(rest),
         "sessions" => crate::studio_session::run_sessions(rest),
         "window" => crate::studio_session::run_window(rest),
+        "screen" => crate::studio_link::screen::run(rest),
         "backup" | "checkpoint" | "models" | "attributes" => {
             crate::studio_tree::run(cmd.to_str().unwrap_or(""), rest)
         }
@@ -1278,10 +1276,12 @@ const ARTIFACT_PAGE: usize = 32768;
 const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Parser)]
+#[command(after_help = "With --path and --out instead of --driver it saves attribute values; add --path to --help for its flags.")]
 struct ArtifactArgs {
     #[arg(long)]
     studio_id: String,
-    /// Dot-joined instance path or JSON array of names from the DataModel.
+    /// The driver script, or the run folder of a run without one, as a dot-joined instance path or
+    /// JSON array of names from the DataModel.
     #[arg(long)]
     driver: String,
     #[arg(long)]
@@ -1385,6 +1385,7 @@ fn artifact(args: &[OsString]) -> Result<i32> {
 }
 
 #[derive(Parser)]
+#[command(after_help = "With --out it saves the console text of each window; add --out to --help for its flags.")]
 struct OutputArgs {
     #[arg(long, conflicts_with = "input")]
     studio_id: Option<String>,
@@ -1460,7 +1461,7 @@ fn studio_output_freshness(
             mcp_cmd: mcp_cmd.map(str::to_string),
         }
         .connect()
-        .and_then(|mut rpc| crate::source_digest::studio_freshness(&mut rpc, &recorded))
+        .and_then(|mut rpc| crate::buffer::freshness(&mut rpc, records))
     };
     let report = match report {
         Ok(report) => report,

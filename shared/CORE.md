@@ -1,6 +1,6 @@
 ## Roblox work
 
-- Scripts live in Studio places and Roblox Packages. Edit them in stopped Edit of a cloud-saved place. Never write script text to a file, cache, log, report or note; describe changes in prose by instance path and line.
+- Scripts live in Studio places and Roblox Packages. Edit them in stopped Edit of a cloud-saved place. Studio drafts persist until committed or discarded, and a stale draft can block writes; if a write is refused, check for a draft first. Never write script text to a file, cache, log, report or note; describe changes in prose by instance path and line.
 - If the session-start check reports a blocker, pass it on as is. Map a place with `harness studio map NAME` once the developer confirms the name.
 - When a label fits one item, act and name it. Ask when it fits several or none, or a note is unclear. A role name means the existing module. Keep names unless asked.
 - Record systems the game lacks in `manifest.json` `out_of_scope`; setup lists them under `## project`. Leave them out of designs and ports.

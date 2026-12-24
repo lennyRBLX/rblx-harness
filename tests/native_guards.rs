@@ -99,7 +99,7 @@ const COMMANDS: &[Case] = &[
     (
         "check studio --changed (multi_edit hook)",
         |_| {
-            let event = json!({"hook_event_name": "PostToolUse",
+            let event = json!({"hook_event_name": "PostToolUse", "session_id": "sentinel",
                 "tool_name": "mcp__Roblox_Studio__multi_edit",
                 "tool_input": {"file_path": "game.ReplicatedStorage.Modules.Sentinel",
                                "studio_id": "fake", "datamodel_type": "Edit", "edits": []}});
@@ -113,7 +113,7 @@ const COMMANDS: &[Case] = &[
     (
         "check studio --changed (multi_edit replace_all remnants)",
         |_| {
-            let event = json!({"hook_event_name": "PostToolUse",
+            let event = json!({"hook_event_name": "PostToolUse", "session_id": "sentinel",
                 "tool_name": "mcp__Roblox_Studio__multi_edit",
                 "tool_input": {"file_path": "game.ReplicatedStorage.Modules.Sentinel",
                                "studio_id": "fake", "datamodel_type": "Edit",
@@ -176,6 +176,11 @@ const COMMANDS: &[Case] = &[
                 "inspect", "diff", "--studio", "--key", "lease-1", "--place", "Lobby",
             ])
         },
+        Accept::Codes(&[0]),
+    ),
+    (
+        "inspect diff --studio --drafts",
+        |_| cli(&["inspect", "diff", "--studio", "--drafts", "--place", "Lobby"]),
         Accept::Codes(&[0]),
     ),
     (
@@ -282,8 +287,54 @@ const COMMANDS: &[Case] = &[
         Accept::Mcp { error_ok: false },
     ),
     (
+        "search_scripts (context)",
+        |f| {
+            Invocation::Mcp(
+                "search_scripts",
+                json!({"place": "Lobby", "queries": [f.marker], "context": 2, "vendored": true}),
+            )
+        },
+        Accept::Mcp { error_ok: false },
+    ),
+    (
+        "lsp query search",
+        |f| {
+            let args = json!({"place": "Lobby", "queries": [f.marker]}).to_string();
+            cli(&["lsp", "query", "search", "--args", &args])
+        },
+        Accept::Codes(&[0]),
+    ),
+    (
+        "read_script",
+        |_| Invocation::Mcp("read_script", json!({"place": "Lobby", "path": SENTINEL_PATH})),
+        Accept::Mcp { error_ok: false },
+    ),
+    (
+        "read_script by studio_id (dotted name, find)",
+        |f| {
+            Invocation::Mcp(
+                "read_script",
+                json!({"studio_id": "fake", "find": f.marker,
+                       "path": "ReplicatedStorage/Modules/Sentinel.spec"}),
+            )
+        },
+        Accept::Mcp { error_ok: false },
+    ),
+    (
+        "edit_script (dotted name)",
+        |f| {
+            Invocation::Mcp(
+                "edit_script",
+                json!({"place": "Lobby", "path": "ReplicatedStorage/Modules/Sentinel.spec",
+                       "pairs": [{"find": format!("{} spec", f.marker),
+                                  "replace": format!("{} edited spec", f.marker)}]}),
+            )
+        },
+        Accept::Mcp { error_ok: false },
+    ),
+    (
         "project_inspect",
-        |_| Invocation::Mcp("project_inspect", json!({"place": "Lobby"})),
+        |_| Invocation::Mcp("project_inspect", json!({"place": "Lobby", "symbols": true})),
         Accept::Mcp { error_ok: false },
     ),
     (
@@ -576,6 +627,12 @@ impl Sentinel {
                 "ServerScriptService/Services/PlayerData",
                 "ModuleScript",
                 format!("-- {s} data\nreturn {{}}\n"),
+            ),
+            // Holds the editor draft, so no write in the list is refused for it.
+            (
+                "ServerScriptService/Modules/SentinelDraft",
+                "ModuleScript",
+                format!("-- {s} stored\nreturn {{}}\n"),
             ),
         ]
     }
@@ -931,6 +988,10 @@ fn studio_scripts_never_reach_the_filesystem() {
                     .replace(" user\n", &format!(" user {marker} edited\n"));
                 script["source"] = json!(text);
             }
+            if script["path"] == "ServerScriptService/Modules/SentinelDraft" {
+                let text = script["source"].as_str().unwrap();
+                script["editor"] = json!(format!("{text}-- {marker} draft\n"));
+            }
         }
     });
 
@@ -981,6 +1042,9 @@ fn studio_scripts_never_reach_the_filesystem() {
     // Script text did reach the harness: the Studio diff shows the edited sentinel line.
     println!("echoed|{}", echoed.join(","));
     assert!(echoed.contains(&"inspect diff --studio"), "{echoed:?}");
+    assert!(echoed.contains(&"read_script"), "{echoed:?}");
+    assert!(echoed.contains(&"inspect diff --studio --drafts"), "{echoed:?}");
+    assert!(echoed.contains(&"search_scripts (context)"), "{echoed:?}");
     assert!(
         hits.is_empty(),
         "Studio script text reached the filesystem:\n{}",
@@ -990,6 +1054,8 @@ fn studio_scripts_never_reach_the_filesystem() {
     let sentinel = f.source(SENTINEL_PATH);
     assert!(sentinel.contains("tostring(count)"), "{sentinel}");
     assert!(sentinel.contains("Returns the marker text."), "{sentinel}");
+    let spec = f.source("ReplicatedStorage/Modules/Sentinel.spec");
+    assert!(spec.contains("edited spec"), "{spec}");
     assert!(sentinel.contains(&f.marker), "{sentinel}");
 }
 

@@ -12,6 +12,9 @@ use std::{
     sync::Arc,
 };
 
+#[path = "support/bridge.rs"]
+mod bridge;
+
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 fn lute_or_unrun(what: &str) -> Option<std::path::PathBuf> {
@@ -85,23 +88,24 @@ fn hot_reload_invoke_calls_live_singleton_functions() {
         .unwrap()
         .to_string();
     let commands = [
-        ("bootstrap", gen("bootstrap", &[], None)),
-        ("poll", gen("poll", &[], None)),
+        ("bootstrap", gen("bootstrap", &["--wait", "0"], None)),
+        ("status", gen("status", &[], None)),
         ("buy", call("--method", "Buy", "[2]", "5")),
         ("echo", call("--function", "Echo", r#"[null, "x"]"#, "5")),
         ("shape", call("--function", "Shape", "[]", "5")),
         ("slow", slow),
-        ("result", gen("result", &["--request", &id, "--wait", "0"], None)),
+        ("collect", gen("invoke", &["--request", &id, "--wait", "0"], None)),
         ("broken", call("--method", "Broken", "[]", "5")),
         ("missing", call("--method", "Missing", "[]", "5")),
-        ("unknown", gen("result", &["--request", "unknown", "--wait", "0"], None)),
+        ("unknown", gen("invoke", &["--request", "unknown", "--wait", "0"], None)),
         ("again", call("--method", "Buy", "[2]", "5")),
     ];
     let echo = &commands[3].1;
     assert!(echo.contains("Args = {[\"1\"] = nil, [\"2\"] = \"x\"}, ArgCount = 2"), "{echo}");
     assert!(echo.contains("Method = false") && commands[2].1.contains("Method = true"));
 
-    // Invoke and result refuse patch inputs, a second member and out-of-range waits.
+    // Invoke refuses patch inputs, a second member, out-of-range waits and a request ID beside
+    // a call. The removed actions are gone.
     let path = ["--path", target];
     for (action, extra) in [
         ("invoke", vec!["--method", "Buy", "--function", "Buy"]),
@@ -109,11 +113,18 @@ fn hot_reload_invoke_calls_live_singleton_functions() {
         ("invoke", vec!["--method", "Buy", "--revision", "0"]),
         ("invoke", vec!["--method", "Buy", "--wait", "31"]),
         ("invoke", vec!["--method", "Buy", "--args", "{}"]),
-        ("result", vec!["--request", "bad id"]),
+        ("invoke", vec!["--request", &id]),
+        ("invoke-only", vec!["--request", "bad id"]),
+        ("result", vec!["--request", &id]),
+        ("poll", vec![]),
         ("status", vec!["--method", "Buy"]),
     ] {
+        let (action, with_path) = match action {
+            "invoke-only" => ("invoke", false),
+            other => (other, other != "result" && other != "poll"),
+        };
         let mut args = vec!["studio", "reload", action, "--side", "Server", "--session", "HRI"];
-        if action != "result" {
+        if with_path {
             args.extend(path);
         }
         args.extend(extra.iter());
@@ -126,33 +137,144 @@ fn hot_reload_invoke_calls_live_singleton_functions() {
     }
     assert!(fs::read_dir(dir).unwrap().next().is_none(), "files written");
 
-    let core = include_str!("../tools/hot_reload/PatchCore.luau");
-    let bridge = include_str!("../tools/hot_reload/Bridge.server.luau");
-    let fixture = include_str!("fixtures/hot_reload_invoke.luau");
-    let driver = format!(
-        "local json = require(\"@std/json\")\nlocal luau = require(\"@std/luau\")\nlocal net = require(\"@std/net\")\nlocal ARGS = {{ ... }}\nlocal response = net.request(ARGS[3] .. \"/input\")\nassert(response.ok, \"loopback input unavailable\")\nlocal input = json.deserialize(response.body) :: any\nlocal Core = (function()\n{core}\nend)()\nlocal Bridge = function(game, script, require, typeof, task)\n{bridge}\nend\nlocal commands = {{}}\nfor name, code in input.commands do\n\tif type(name) == \"string\" then\n\t\tcommands[name] = luau.load(luau.compile(\"return function(game, Instance)\\n\" .. code .. \"\\nend\"), name, setmetatable({{}}, {{ __index = _G }}))()\n\tend\nend\nlocal run = (function()\n{fixture}\nend)()\nrun(Core, Bridge, commands)\n"
-    );
-    let scratch = tempfile::tempdir().unwrap();
-    let path = scratch.path().join("invoke_driver.luau");
-    fs::write(&path, driver).unwrap();
-    let input = json!({
-        "commands": commands.iter().map(|(n, c)| (n.to_string(), json!(c))).collect::<serde_json::Map<_, _>>(),
-    });
-    let result = rblx_harness::studio_write::run_lute_loopback(
+    let text = bridge::run(
         &lute,
-        &path,
-        &input,
-        std::time::Duration::from_secs(60),
-    )
-    .unwrap();
-    let text = format!("{}{}", result.stdout, result.stderr);
-    assert!(result.success, "{text}");
+        include_str!("fixtures/hot_reload_invoke.luau"),
+        &commands,
+        json!({}),
+    );
     for marker in [
         "HRI method pass",
         "HRI values pass",
         "HRI running pass",
         "HRI pass",
     ] {
+        assert!(text.contains(marker), "{marker}: {text}");
+    }
+}
+
+#[test]
+fn reload_run_gui_and_watch_work_in_a_live_client_bridge() {
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = cwd.path();
+    fs::create_dir(dir.join(".probes")).unwrap();
+    for (name, text) in [
+        ("first", "local letter = \"a\"\nlocal Shop = require(game:GetService(\"ReplicatedStorage\").Shop)"),
+        ("second", "return Shop:Buy(Config.Amount), letter .. \"b\"\n"),
+        ("broken", "local gone = nil\nreturn gone.Value\n"),
+        ("syntax", "local x = 1\nlocal = 3\n"),
+    ] {
+        fs::write(dir.join(format!(".probes/{name}.luau")), text).unwrap();
+    }
+    let gen = |action: &str, extra: &[&str], stdin: Option<&[u8]>| {
+        let mut args = vec!["studio", "reload", action, "--side", "Client", "--session", "HRL"];
+        args.extend(extra);
+        generate_in(dir, &args, stdin)
+    };
+    let door = ["--path", r#"["ReplicatedStorage", "Door"]"#];
+    let run = |files: &[&str], config: &str| {
+        let mut args = vec!["--config", "-", "--wait", "0"];
+        for file in files {
+            args.extend(["--file", file]);
+        }
+        gen("run", &args, Some(config.as_bytes()))
+    };
+    let commands = [
+        ("bootstrap", gen("bootstrap", &["--wait", "0"], None)),
+        ("run", run(&[".probes/first.luau", ".probes/second.luau"], r#"{"Amount": 7}"#)),
+        ("broken", run(&[".probes/first.luau", ".probes/broken.luau"], "{}")),
+        ("syntax", run(&[".probes/syntax.luau"], "[]")),
+        ("gui", gen("gui", &[], None)),
+        ("gui_filter", gen("gui", &["--filter", "LIST/buy"], None)),
+        ("gui_page", gen("gui", &["--offset", "1", "--limit", "1"], None)),
+        (
+            "watch",
+            gen(
+                "watch",
+                &[&door[..], &["--signal", "Touched", "--property", "Open", "--attribute", "Locked"]]
+                    .concat(),
+                None,
+            ),
+        ),
+        ("watch_missing", gen("watch", &[&door[..], &["--signal", "Opened"]].concat(), None)),
+        ("watch_read", gen("watch", &[], None)),
+        ("watch_page", gen("watch", &["--since", "1", "--limit", "1"], None)),
+        ("watch_stop", gen("watch", &["--stop"], None)),
+    ];
+
+    for (action, side, extra) in [
+        ("run", "Client", vec![]),
+        ("run", "Client", vec!["--file", "probes/first.luau"]),
+        ("run", "Client", vec!["--file", ".probes/../first.luau"]),
+        ("run", "Client", vec!["--file", ".probes/missing.luau"]),
+        ("run", "Client", vec!["--file", ".probes/first.luau", "--config", "{"]),
+        ("gui", "Server", vec![]),
+        ("gui", "Client", vec!["--limit", "201"]),
+        ("watch", "Client", door.to_vec()),
+        ("watch", "Client", vec!["--signal", "Touched"]),
+        ("watch", "Client", vec!["--path", door[1], "--signal", "Touched", "--stop"]),
+    ] {
+        let mut args = vec!["studio", "reload", action, "--side", side, "--session", "HRL"];
+        args.extend(extra);
+        let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+            .args(&args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} accepted");
+        assert!(output.stdout.is_empty(), "{args:?} printed Luau");
+    }
+
+    let Some(lute) = lute_or_unrun("live client bridge fixture") else {
+        return;
+    };
+    let text = bridge::run(
+        &lute,
+        include_str!("fixtures/hot_reload_live.luau"),
+        &commands,
+        json!({}),
+    );
+    // The files start on line 2 of the joined module, each on a line of its own.
+    for marker in [":5: attempt to index nil", ":3: Expected identifier"] {
+        assert!(text.contains(marker), "{marker}: {text}");
+    }
+    for marker in ["HRL run pass", "HRL gui pass", "HRL watch pass"] {
+        assert!(text.contains(marker), "{marker}: {text}");
+    }
+}
+
+#[test]
+fn source_run_loads_draft_modules_in_stopped_edit() {
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = cwd.path();
+    let run = |module: &str, kind: &str, name: &str, args: &str| {
+        let path = json!(["ReplicatedStorage", module]).to_string();
+        generate_in(
+            dir,
+            &["studio", "source", "run", "--path", &path, kind, name, "--args", "-"],
+            Some(args.as_bytes()),
+        )
+    };
+    let commands = [
+        ("total", run("Shop", "--function", "Total", "[3, null]")),
+        ("method", run("Shop", "--method", "IsSelf", "[]")),
+        ("broken", run("Broken", "--function", "Run", "[]")),
+        ("uses", run("Uses", "--function", "Run", "[]")),
+        ("loop", run("Loop", "--function", "Run", "[]")),
+        ("raises", run("Raises", "--function", "Run", "[]")),
+    ];
+    assert!(!commands[0].1.contains("Target.Source = "));
+    assert!(fs::read_dir(dir).unwrap().next().is_none(), "files written");
+    let Some(lute) = lute_or_unrun("draft loader fixture") else {
+        return;
+    };
+    let text = bridge::run(
+        &lute,
+        include_str!("fixtures/hot_reload_drafts.luau"),
+        &commands,
+        json!({}),
+    );
+    for marker in ["HRD draft pass", "HRD failure pass", "HRD pass"] {
         assert!(text.contains(marker), "{marker}: {text}");
     }
 }
@@ -164,6 +286,12 @@ const KEPT: &[(&str, &str, usize, &str)] = &[
         "WRIT35",
         5,
         "the bridge requires the live target and its candidates by Instance",
+    ),
+    (
+        "tools/hot_reload/Drafts.luau",
+        "WRIT35",
+        2,
+        "the draft loader requires a compiled copy, and what a module asked for when it is no script",
     ),
     (
         "shared/test_support/MicroProfilerCapture.luau",

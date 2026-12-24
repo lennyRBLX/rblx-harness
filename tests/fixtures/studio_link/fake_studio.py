@@ -2,6 +2,8 @@
 including `shared`, so it survives reconnects. It answers the link's read and commit programs
 by decoding their `RequestJson` and mirrors their contracts, not their Luau. A `studios` list
 and a `console` string in the state answer `list_roblox_studios` and `get_console_output`.
+`packages remove` calls drop the tagged roots they name; tests/fixtures/transfer_place.luau runs
+their Luau.
 A `PackageLink` is an instance at `<root>/PackageLink` with `package_id` and `version`.
 `save_place` appends its arguments to `saves` and answers `save_status` (default `Saved`)."""
 import json, re, sys, time
@@ -107,14 +109,17 @@ def read(state, req):
             (s for s in state["scripts"]
              if not roots or any(s["path"] == r or s["path"].startswith(r + "/") for r in roots)),
             key=lambda s: (s["path"], digest(s["source"])))
-        slots[req["id"]] = {"index": [[s["path"], s["class"], s.get("rc"), digest(s["source"]), True] for s in rows],
-                            "texts": {digest(s["source"]): s["source"] for s in rows}, "wanted": []}
+        shown = lambda s: s.get("editor", s["source"]) if req.get("editor") else s["source"]
+        slots[req["id"]] = {"index": [[s["path"], s["class"], s.get("rc"), digest(shown(s)), not s.get("not_utf8"),
+                                       digest(s["source"]) if shown(s) != s["source"] else None] for s in rows],
+                            "texts": {digest(shown(s)): shown(s) for s in rows}, "wanted": []}
         return reply({"place_id": state["place_id"], "count": len(rows), "bytes": 0})
     if op == "clear":
         slots.pop(req["id"], None)
         return reply({"cleared": True})
     if op == "digests":
-        return reply({"paths": [[p, [digest(s["source"]) for s in matches(state, p)]] for p in req["paths"]]})
+        key = "editor" if req.get("editor") else "source"
+        return reply({"paths": [[p, [digest(s.get(key, s["source"])) for s in matches(state, p)]] for p in req["paths"]]})
     slot = slots[req["id"]]
     budget = req.get("budget", 0)
     if op == "index":
@@ -329,6 +334,30 @@ def transfer(state, code):
                        "folders": 0, "replaced": False, "created": []})
 
 
+def remove(state, code):
+    spec = json.loads(SPEC.search(code).group(2))
+    tagged = [i for i in state.setdefault("instances", []) if i.get("attributes", {}).get("HarnessPackage")]
+    chosen, missing = list(tagged) if spec["all"] else [], []
+    for target in spec["targets"]:
+        parent = "/".join(target["parent"])
+        found = [i for i in tagged if i["attributes"]["HarnessPackage"] == target["name"]
+                 and (not target["exact"] or i["path"].rsplit("/", 1)[0] == parent)]
+        paths = [i["path"].replace("/", ".") for i in found]
+        if len(found) > 1:
+            return json.dumps({"status": "error", "reason": "ambiguous", "detail": paths})
+        if found:
+            chosen += found
+        elif nodes(state, parent + "/" + target["name"]):
+            return json.dumps({"status": "error", "reason": "untagged",
+                               "detail": (parent + "/" + target["name"]).replace("/", ".")})
+        else:
+            missing.append(target["name"])
+    state["instances"] = [i for i in state["instances"] if i not in chosen]
+    return json.dumps({"status": "removed", "missing": missing, "removed": [
+        {"name": i["attributes"]["HarnessPackage"], "path": i["path"].replace("/", "."), "scripts": 1}
+        for i in chosen]})
+
+
 for line in sys.stdin:
     msg = json.loads(line)
     if "id" not in msg:
@@ -351,6 +380,9 @@ for line in sys.stdin:
                 if m is None and "shared.__HarnessTransfer" in code:
                     state.setdefault("calls", []).append("transfer")
                     text = transfer(state, code)
+                elif m is None and "HarnessPackageRemove" in code:
+                    state.setdefault("calls", []).append("remove")
+                    text = remove(state, code)
                 elif m is None:
                     raise ValueError("fake studio cannot run this code")
                 else:

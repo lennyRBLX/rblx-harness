@@ -3,11 +3,16 @@
 //! first), and the rule families run over a `SourceSet` read into memory. With a session
 //! baseline held in the broker, each finding is marked new or old, and only new errors block.
 //! A named script that is not found reports `missing`, and a language server that cannot answer
-//! reports `unrun`; both exit 2. `--changed` reads a `PostToolUse` hook event for
-//! `mcp__Roblox_Studio__multi_edit` from stdin, and blocks when a `replace_all` edit's
-//! `old_string` is still in the script's stored source or editor draft. `--invariants` checks
-//! the place's run mode and named instances without reading scripts.
-use super::source_set::{check_source_set, SourceCheck};
+//! reports `unrun`; both exit 2. The report prints as text rows, or whole with `--json`.
+//! `--changed` reads a `PostToolUse` hook event for `mcp__Roblox_Studio__multi_edit` from
+//! stdin, and blocks when a `replace_all` edit's `old_string` is still in the script's stored
+//! source or editor draft; it tells one session each notice and advisory once.
+use super::{
+    invariants,
+    rows::{self, Row},
+    source_set::{check_source_set, SourceCheck},
+    told::Told,
+};
 use crate::lsp::paths::{self, PathSpec};
 use crate::source::{Scope, SourceCache, SourceSet};
 use crate::studio_write::{escape_segment, StudioTarget};
@@ -16,19 +21,22 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsString,
-    io::Read,
+    io::{Read, Write},
     path::Path,
+    process::{Command, Stdio},
 };
 
 const REMNANTS_LUAU: &str = include_str!("remnants.luau");
-const INVARIANTS_LUAU: &str = include_str!("invariants.luau");
 const SYNC_LUAU: &str = include_str!("../lsp/sync.luau");
 const REMNANT_ROUTE: &str = "Rename identifiers with lsp_edit rename; use multi_edit replace_all only for dot-free text. Re-read the script and finish the edit.";
-/// The hook's message stays within this many lines and characters.
-const HOOK_LINES: usize = 40;
-const HOOK_CHARS: usize = 6000;
+/// Finding rows in the hook's message. With its header and closing line the message stays
+/// within 40 lines and 6,000 characters.
+const ROW_LINES: usize = 38;
+const ROW_CHARS: usize = 5700;
+const STOPPED_NOTE: &str =
+    "Later edits in this session go unchecked, without this notice again, until the check can run.";
 
-const USAGE: &str = "usage: harness check studio (--changed | --studio-id <id> (--path <instance path>... | --invariants <json|->)) [--place <name>] [--only <families>] [--new-only] [--summary] [--mcp-cmd <cmd>]";
+const USAGE: &str = "usage: harness check studio (--changed | --studio-id <id> (--path <instance path>... | --invariants <json|file|->)) [--place <name>] [--only <families>] [--summary] [--json [--new-only]] [--mcp-cmd <cmd>]";
 
 /// The `/`-joined, escaped instance path of a Studio MCP dot path such as
 /// `game.ServerScriptService.Main`, split at every dot.
@@ -49,8 +57,13 @@ struct Request {
     hook: bool,
     /// Hook runs only: each `replace_all` edit's `old_string` that its `new_string` lacks.
     remnants: Vec<String>,
+    /// Hook runs only: the event's session id, which keys what the hook has told.
+    session: Option<String>,
+    /// Hook runs only: try a stopped check again and answer nothing.
+    recheck: bool,
     /// Broker baseline keys to compare with, first held one wins.
     baseline_keys: Vec<String>,
+    json: bool,
     new_only: bool,
     summary: bool,
     invariants: Option<Value>,
@@ -103,14 +116,20 @@ fn changed_request(
         families,
         hook: true,
         remnants,
+        session: event["session_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        recheck: false,
         baseline_keys: baseline_keys(event["session_id"].as_str()),
+        json: false,
         new_only: false,
         summary: false,
         invariants: None,
     })
 }
 
-fn read_stdin() -> Result<String> {
+pub(super) fn read_stdin() -> Result<String> {
     let mut input = String::new();
     std::io::stdin()
         .take(4 * 1024 * 1024)
@@ -118,7 +137,7 @@ fn read_stdin() -> Result<String> {
     Ok(input)
 }
 
-fn parse(mut args: Vec<OsString>) -> Result<Request> {
+fn parse(root: &Path, mut args: Vec<OsString>) -> Result<Request> {
     let target = StudioTarget::take_from(&mut args)?;
     let words: Vec<String> = args
         .iter()
@@ -128,6 +147,8 @@ fn parse(mut args: Vec<OsString>) -> Result<Request> {
     let mut place = None;
     let mut families = Vec::new();
     let mut changed = false;
+    let mut recheck = false;
+    let mut json = false;
     let mut new_only = false;
     let mut summary = false;
     let mut invariants = None;
@@ -140,6 +161,8 @@ fn parse(mut args: Vec<OsString>) -> Result<Request> {
         };
         match word.as_str() {
             "--changed" => changed = true,
+            "--recheck" => recheck = true,
+            "--json" => json = true,
             "--new-only" => new_only = true,
             "--summary" => summary = true,
             "--path" => paths.push(value("--path")?),
@@ -152,22 +175,14 @@ fn parse(mut args: Vec<OsString>) -> Result<Request> {
     if changed {
         let event: Value =
             serde_json::from_str(&read_stdin()?).context("--changed reads a hook event")?;
-        return changed_request(&event, place, families, target.and_then(|t| t.mcp_cmd));
+        let mut request = changed_request(&event, place, families, target.and_then(|t| t.mcp_cmd))?;
+        request.recheck = recheck;
+        return Ok(request);
     }
     let target = target.ok_or_else(|| anyhow!("--studio-id is required\n{USAGE}"))?;
-    let invariants = match invariants {
-        Some(text) => {
-            let text = if text == "-" { read_stdin()? } else { text };
-            let spec: Value =
-                serde_json::from_str(&text).context("--invariants takes a JSON object")?;
-            anyhow::ensure!(
-                spec.is_object(),
-                "--invariants takes a JSON object\n{USAGE}"
-            );
-            Some(spec)
-        }
-        None => None,
-    };
+    let invariants = invariants
+        .map(|source| invariants::spec(root, &source))
+        .transpose()?;
     anyhow::ensure!(
         invariants.is_some() || !paths.is_empty(),
         "name scripts with --path\n{USAGE}"
@@ -179,8 +194,11 @@ fn parse(mut args: Vec<OsString>) -> Result<Request> {
         families,
         hook: false,
         remnants: Vec::new(),
+        session: None,
+        recheck: false,
         baseline_keys: baseline_keys(None),
-        new_only,
+        json,
+        new_only: new_only && json,
         summary,
         invariants,
     })
@@ -406,7 +424,7 @@ fn check(root: &Path, request: &Request) -> Result<Value> {
         }
         Some(place) => {
             let args = json!({"place": place, "paths": resolved,
-                              "limit": if request.summary { 500 } else { 100 },
+                              "limit": if request.json && !request.summary { 100 } else { 500 },
                               "baseline_keys": request.baseline_keys,
                               "new_only": request.new_only});
             crate::lsp::query(root, "diagnostics", args)
@@ -483,7 +501,10 @@ fn check(root: &Path, request: &Request) -> Result<Value> {
     {
         out["stale"] = stale;
     }
-    if request.summary {
+    if request.hook {
+        out["lines"] = report["lines"].clone();
+    }
+    if request.summary && request.json {
         out["scripts"] = json!(script_counts(&out));
         if let Some(items) = out["lsp"].as_object_mut() {
             items.remove("items");
@@ -498,131 +519,32 @@ fn check(root: &Path, request: &Request) -> Result<Value> {
     Ok(out)
 }
 
-/// `--invariants`: a read-only probe of the Studio's run mode and named instances. The spec is
-/// `{"mode": "Edit", "enabled": {path: bool}, "counts": [{"path", "class", "equals" | "min" |
-/// "max"}], "absent": [path]}`; every key is optional. One row per invariant with `pass`.
-fn invariants(request: &Request, spec: &Value) -> Result<Value> {
-    let mut rows: Vec<Value> = Vec::new();
-    let mut checks: Vec<Value> = Vec::new();
-    let exact = |text: &str| -> Result<String> {
-        Ok(paths::container_names(text)?
-            .iter()
-            .map(|n| escape_segment(n))
-            .collect::<Vec<_>>()
-            .join("/"))
-    };
-    for (path, expect) in spec["enabled"].as_object().into_iter().flatten() {
-        let expect = expect
-            .as_bool()
-            .ok_or_else(|| anyhow!("invariants: enabled.{path} must be true or false"))?;
-        rows.push(json!({"kind": "enabled", "path": path, "expect": expect}));
-        checks.push(json!({"kind": "enabled", "path": exact(path)?}));
+fn target_args(target: &StudioTarget) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--studio-id"),
+        target.studio_id.clone().into(),
+    ];
+    if let Some(cmd) = &target.mcp_cmd {
+        args.extend([OsString::from("--mcp-cmd"), cmd.into()]);
     }
-    for item in spec["counts"].as_array().into_iter().flatten() {
-        let path = item["path"]
-            .as_str()
-            .ok_or_else(|| anyhow!("invariants: each count needs a path"))?;
-        anyhow::ensure!(
-            ["equals", "min", "max"].iter().any(|k| item[*k].is_u64()),
-            "invariants: count {path} needs equals, min or max"
-        );
-        let mut row = json!({"kind": "count", "path": path});
-        for key in ["class", "equals", "min", "max"] {
-            if !item[key].is_null() {
-                row[key] = item[key].clone();
-            }
-        }
-        rows.push(row);
-        checks.push(json!({"kind": "count", "path": exact(path)?, "class": item["class"]}));
-    }
-    for path in spec["absent"].as_array().into_iter().flatten() {
-        let path = path
-            .as_str()
-            .ok_or_else(|| anyhow!("invariants: absent holds instance paths"))?;
-        rows.push(json!({"kind": "absent", "path": path}));
-        checks.push(json!({"kind": "absent", "path": exact(path)?}));
-    }
-    let mut rpc = request.target.connect()?;
-    if let Some(mode) = spec["mode"].as_str() {
-        let studios = rpc.list_studios()?;
-        let found = studios
-            .iter()
-            .find(|s| s["id"] == request.target.studio_id.as_str())
-            .map(|s| s["mode"].as_str().unwrap_or("Edit").to_string());
-        let pass = found.as_deref() == Some(mode);
-        rows.insert(
-            0,
-            json!({"kind": "mode", "expect": mode, "found": found, "pass": pass}),
-        );
-    }
-    if !checks.is_empty() {
-        let code = crate::studio_link::luau_request(INVARIANTS_LUAU, &json!({"checks": checks}));
-        let raw = rpc.call(
-            "execute_luau",
-            json!({"code": code, "datamodel_type": "Edit"}),
-            Some(&request.target.studio_id),
-        )?;
-        let reply = crate::studio_link::decode_reply(&raw)?;
-        let answers = reply["rows"].as_array().cloned().unwrap_or_default();
-        anyhow::ensure!(
-            answers.len() == checks.len(),
-            "invariants: the probe returned {} rows for {} checks",
-            answers.len(),
-            checks.len()
-        );
-        let offset = rows.len() - checks.len();
-        for (row, answer) in rows[offset..].iter_mut().zip(answers) {
-            let present = answer["found"] == "present";
-            let pass = match row["kind"].as_str() {
-                Some("enabled") => {
-                    row["found"] = answer["value"].clone();
-                    present && answer["value"] == row["expect"]
-                }
-                Some("count") => {
-                    let value = answer["value"].as_u64();
-                    row["found"] = json!(value);
-                    value.is_some_and(|n| {
-                        row["equals"].as_u64().is_none_or(|e| n == e)
-                            && row["min"].as_u64().is_none_or(|m| n >= m)
-                            && row["max"].as_u64().is_none_or(|m| n <= m)
-                    })
-                }
-                _ => {
-                    row["found"] = answer["found"].clone();
-                    answer["found"] == "missing"
-                }
-            };
-            if !present && row["kind"] != "absent" {
-                row["found"] = answer["found"].clone();
-            }
-            row["pass"] = json!(pass);
-        }
-    }
-    anyhow::ensure!(
-        !rows.is_empty(),
-        "invariants: name at least one of mode, enabled, counts or absent"
-    );
-    let failed = rows.iter().filter(|r| r["pass"] != true).count();
-    Ok(json!({
-        "status": if failed == 0 { "pass" } else { "fail" },
-        "failed": failed,
-        "invariants": rows,
-    }))
+    args
 }
 
 /// The `check studio` report for scripts a harness command just wrote, plus one line per
 /// finding under `summary`. Commands that write scripts outside `multi_edit` call this so their
 /// edits get the hook's checks.
 pub fn check_written(root: &Path, target: &StudioTarget, paths: &[String]) -> Result<Value> {
-    let mut args = vec![OsString::from("--studio-id"), target.studio_id.clone().into()];
-    if let Some(cmd) = &target.mcp_cmd {
-        args.extend([OsString::from("--mcp-cmd"), cmd.into()]);
-    }
+    let mut args = target_args(target);
     for path in paths {
         args.extend([OsString::from("--path"), path.into()]);
     }
-    let mut report = check(root, &parse(args)?)?;
-    report["summary"] = json!(summary(&report).lines().collect::<Vec<_>>());
+    let mut report = check(root, &parse(root, args)?)?;
+    let rows = rows::lsp_row(&report)
+        .into_iter()
+        .chain(rows::rows(&report))
+        .collect();
+    let (summary, _) = summary(&report, rows);
+    report["summary"] = json!(summary.lines().collect::<Vec<_>>());
     Ok(report)
 }
 
@@ -661,9 +583,10 @@ fn remnants(request: &Request, path: &str) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// Rule findings for `paths` over `set`: `{present, status, rules}`. Each finding carries
-/// `error` when its rule blocks. `modules` runs only on touched harness-owned modules. Shared
-/// by direct reads and the language-server broker.
+/// Rule findings for `paths` over `set`: `{present, status, rules, lines}`. Each finding carries
+/// `error` when its rule blocks. `lines` maps each path to a digest per line, whitespace
+/// collapsed, by which the hook knows a line again. `modules` runs only on touched harness-owned
+/// modules. Shared by direct reads and the language-server broker.
 pub fn rule_report(
     project: &Path,
     set: &SourceSet,
@@ -721,91 +644,64 @@ pub fn rule_report(
             }));
         }
     }
-    Ok(json!({"present": present, "status": status, "rules": rules}))
+    let lines: serde_json::Map<String, Value> = present
+        .iter()
+        .filter_map(|path| Some((path.clone(), line_digests(&set.get(path)?.text))))
+        .collect();
+    Ok(json!({"present": present, "status": status, "rules": rules, "lines": lines}))
 }
 
-/// One line per new finding, for the hook's message to the agent, within `HOOK_LINES` lines
-/// and `HOOK_CHARS` characters. Old findings show as a count.
-fn summary(report: &Value) -> String {
-    let mut lines = Vec::new();
-    let mut hidden = 0usize;
-    for item in report["lsp"]["items"].as_array().into_iter().flatten() {
-        if item["new"] == false {
-            continue;
-        }
-        lines.push(format!(
-            "{}:{}:{} {} {}",
-            item["path"].as_str().unwrap_or(""),
-            item["line"],
-            item["column"],
-            item["severity"].as_str().unwrap_or(""),
-            item["message"].as_str().unwrap_or("")
-        ));
-    }
-    if let Some(error) = report["lsp"]["error"].as_str() {
-        let status = report["lsp"]["status"].as_str().unwrap_or("unavailable");
-        lines.push(format!("lsp {status}: {error}"));
-    }
-    for missing in report["missing"].as_array().into_iter().flatten() {
-        lines.push(format!(
-            "missing {}: {}",
-            missing["spec"].as_str().unwrap_or(""),
-            missing["reason"].as_str().unwrap_or("")
-        ));
-    }
-    for family in report["rules"].as_array().into_iter().flatten() {
-        for f in family["findings"].as_array().into_iter().flatten() {
-            if f["new"] == false {
-                continue;
-            }
-            lines.push(format!(
-                "{}:{}:{} {} {} | {}",
-                f["instance_path"].as_str().unwrap_or(""),
-                f["line"],
-                f["col"],
-                f["id"].as_str().unwrap_or(""),
-                f["subject"].as_str().unwrap_or(""),
-                f["remedy"].as_str().unwrap_or("")
-            ));
-        }
-        if family["findings"].as_array().is_none_or(Vec::is_empty) && family["status"] != 0 {
-            lines.push(format!("{}: {}", family["family"], family["report"]));
-        }
-    }
-    if report["baseline"]["status"] == "held" {
-        let old = report["baseline"]["findings"].as_u64().unwrap_or(0);
-        if old > 0 {
-            lines.push(format!(
+fn line_digests(text: &str) -> Value {
+    text.split('\n')
+        .map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            json!(crate::source_digest::digest(words.join(" ").as_bytes()))
+        })
+        .collect()
+}
+
+/// The text of `rows` within `ROW_LINES` lines and `ROW_CHARS` characters, old findings as a
+/// count, and the `once` keys of the rows it shows.
+fn summary(report: &Value, mut rows: Vec<Row>) -> (String, Vec<String>) {
+    let old = report["baseline"]["findings"].as_u64().unwrap_or(0);
+    if old > 0 {
+        rows.push(Row {
+            text: format!(
                 "{old} pre-existing findings not shown ({} errors)",
                 report["baseline"]["errors"].as_u64().unwrap_or(0)
-            ));
-        }
+            ),
+            once: None,
+            finding: false,
+        });
     }
     let mut out = String::new();
-    for (index, line) in lines.iter().enumerate() {
-        let left = lines.len() - index;
-        if index == HOOK_LINES || out.len() + line.len() + 1 > HOOK_CHARS {
-            hidden = left;
+    let mut shown = Vec::new();
+    let mut lines = 0;
+    let total = rows.len();
+    for (index, row) in rows.into_iter().enumerate() {
+        lines += row.text.lines().count();
+        if lines > ROW_LINES || out.len() + row.text.len() + 1 > ROW_CHARS {
+            out.push_str(&format!(
+                "\n{} more rows; run `harness check studio --studio-id <id> --path <path>` for all",
+                total - index
+            ));
             break;
         }
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(line);
+        out.push_str(&row.text);
+        shown.extend(row.once);
     }
-    if hidden > 0 {
-        out.push_str(&format!(
-            "\n{hidden} more lines; run `harness check studio --studio-id <id> --path <path> --new-only` for all"
-        ));
-    }
-    out
+    (out, shown)
 }
 
 /// The `--changed` check as a library call. `event` is a `PostToolUse` hook event whose
 /// `tool_input` holds `file_path` (any instance-path form; Studio MCP dot paths resolve when
 /// one script matches), `studio_id` and optional `edits`, plus an optional `session_id`.
-/// Returns the hook answer: `{}` when there is nothing to report, else `hookSpecificOutput`,
-/// with `decision: "block"` when a new error or a `replace_all` remnant remains.
+/// Returns the hook answer: `{}` when the run is clear or has nothing this session has not been
+/// told, else `hookSpecificOutput`, with `decision: "block"` when a new error or a `replace_all`
+/// remnant remains.
 pub fn check_changed(
     root: &Path,
     event: &Value,
@@ -821,12 +717,76 @@ pub fn check_changed(
     }
 }
 
+/// Why no part of the check could judge the script, when none could.
+fn cannot_run(result: &Result<Value>) -> Option<String> {
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => return Some(format!("{error:#}")),
+    };
+    let families = report["rules"].as_array().into_iter().flatten();
+    let ran = report["lsp"]["errors"].is_u64()
+        || report["missing"][0].is_object()
+        || families.into_iter().any(|family| family["status"] != 3);
+    let reasons = || {
+        rows::lsp_row(report)
+            .into_iter()
+            .chain(rows::rows(report))
+            .map(|row| row.text)
+            .collect::<Vec<_>>()
+    };
+    (!ran).then(|| reasons().join("\n"))
+}
+
+/// What the event's session has been told. None without a session id or a writable cache, and
+/// then the hook repeats itself.
+fn told(root: &Path, request: &Request) -> Option<Told> {
+    let session = request.session.as_deref()?;
+    Told::open(&dirs::home_dir()?, root, session).ok()
+}
+
+/// Tries a stopped check again in its own process, so the edit does not wait for it.
+fn start_recheck(root: &Path, request: &Request) -> Result<()> {
+    let event = json!({"session_id": request.session, "tool_input":
+        {"file_path": request.paths[0], "studio_id": request.target.studio_id}});
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("--root")
+        .arg(root)
+        .args(["check", "studio", "--changed", "--recheck"])
+        .args(target_args(&request.target))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(place) = &request.place {
+        command.args(["--place", place]);
+    }
+    if !request.families.is_empty() {
+        command.args(["--only", &request.families.join(",")]);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own group: the agent host may end the hook's group with the hook.
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take().context("the recheck has no stdin")?;
+    stdin.write_all(event.to_string().as_bytes())?;
+    Ok(())
+}
+
 fn hook_answer(root: &Path, request: &Request) -> Value {
-    let result = check(root, request);
+    let mut told = told(root, request);
+    let stopped = told.as_ref().is_some_and(Told::stopped);
+    if stopped && told.as_mut().is_some_and(Told::recheck_due) {
+        let _ = start_recheck(root, request);
+    }
+    let result = (!stopped).then(|| check(root, request));
+    let cause = result.as_ref().and_then(cannot_run);
     // The remnant check runs on its own, so a failed rule check cannot hide it. It reads the
     // script the check resolved, else the event's path split at every dot.
     let target = match &result {
-        Ok(report) if report["paths"][0].is_string() => {
+        Some(Ok(report)) if report["paths"][0].is_string() => {
             report["paths"][0].as_str().unwrap_or_default().to_string()
         }
         _ => match paths::parse_spec(&request.paths[0]) {
@@ -837,14 +797,20 @@ fn hook_answer(root: &Path, request: &Request) -> Value {
     let left = (!request.remnants.is_empty()).then(|| remnants(request, &target));
     let mut parts = Vec::new();
     let mut blocked = false;
+    let fresh = |key: &str| told.as_ref().is_none_or(|told| !told.knows(key));
+    let mut once: Vec<String> = Vec::new();
     let agents = root.join("AGENTS.md");
     if !crate::studio::has_places_block(&agents) {
-        blocked = true;
-        parts.push(format!(
+        let line = format!(
             "{} has no `## places` block, so this edit's place is unknown. Run harness from \
 the project root or pass --root; map places with `harness studio map <Name>`.",
             agents.display()
-        ));
+        );
+        if fresh(&line) {
+            blocked = true;
+            parts.push(line.clone());
+            once.push(line);
+        }
     }
     match left {
         Some(Ok(lines)) if !lines.is_empty() => {
@@ -854,27 +820,51 @@ the project root or pass --root; map places with `harness studio map <Name>`.",
                 lines.join("\n")
             ));
         }
-        Some(Err(error)) => parts.push(format!("replace_all check unavailable: {error:#}")),
-        _ => {}
-    }
-    match &result {
-        Ok(report) => {
-            let lsp_old = report["lsp"]["baseline"]["findings"].as_u64().unwrap_or(0);
-            let lsp_new = report["lsp"]["total"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_sub(lsp_old);
-            if report["status"] != "clear" || lsp_new > 0 {
-                blocked |= report["blocked"] == true;
-                parts.push(format!(
-                    "harness check studio {} ({}):\n{}",
-                    request.paths[0],
-                    report["status"].as_str().unwrap_or(""),
-                    summary(report)
-                ));
+        Some(Err(error)) => {
+            let line = format!("replace_all check unavailable: {error:#}");
+            if fresh(&line) {
+                parts.push(line.clone());
+                once.push(line);
             }
         }
-        Err(error) => parts.push(format!("harness check studio unavailable: {error:#}")),
+        _ => {}
+    }
+    match (&cause, &result) {
+        (Some(cause), _) => {
+            let line = format!("harness check studio unavailable: {cause}");
+            if fresh(&line) {
+                parts.push(match told {
+                    Some(_) => format!("{line}\n{STOPPED_NOTE}"),
+                    None => line.clone(),
+                });
+                once.push(line);
+            }
+        }
+        (None, Some(Ok(report))) if report["status"] != "clear" => {
+            let rows: Vec<Row> = rows::lsp_row(report)
+                .into_iter()
+                .chain(rows::rows(report))
+                .filter(|row| row.once.as_deref().is_none_or(&fresh))
+                .collect();
+            if report["blocked"] == true || !rows.is_empty() {
+                let (text, shown) = summary(report, rows);
+                blocked |= report["blocked"] == true;
+                parts.push(format!(
+                    "harness check studio {} ({}):\n{text}",
+                    request.paths[0],
+                    report["status"].as_str().unwrap_or("")
+                ));
+                once.extend(shown);
+            }
+        }
+        _ => {}
+    }
+    if let Some(told) = &mut told {
+        // Without the write the next edit repeats a row; it hides none.
+        let _ = told.tell(&once);
+        if cause.is_some() {
+            let _ = told.set_stopped(true);
+        }
     }
     if parts.is_empty() {
         return json!({});
@@ -891,24 +881,42 @@ the project root or pass --root; map places with `harness studio map <Name>`.",
     out
 }
 
+/// Lets the session's later edits be checked again when the check can run.
+fn recheck(root: &Path, request: &Request) -> Result<()> {
+    if cannot_run(&check(root, request)).is_none() {
+        if let Some(mut told) = told(root, request) {
+            told.set_stopped(false)?;
+        }
+    }
+    Ok(())
+}
+
 /// `harness check studio …`. A hook run always exits 0 and answers in hook JSON.
 pub fn run(root: &Path, args: &[OsString]) -> Result<i32> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
         return Ok(0);
     }
-    let request = parse(args.to_vec())?;
+    let request = parse(root, args.to_vec())?;
+    if request.recheck {
+        recheck(root, &request)?;
+        return Ok(0);
+    }
     if request.hook {
         println!("{}", hook_answer(root, &request));
         return Ok(0);
     }
     if let Some(spec) = &request.invariants {
-        let report = invariants(&request, spec)?;
+        let report = invariants::check(&request.target, spec)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(if report["status"] == "pass" { 0 } else { 2 });
     }
     let report = check(root, &request)?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    if request.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", rows::print(&report, request.summary));
+    }
     Ok(match report["status"].as_str() {
         Some("clear") => 0,
         Some("unavailable") => 3,

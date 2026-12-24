@@ -96,7 +96,7 @@ local services = {
 	end },
 	ScriptEditorService = {
 		GetEditorSource = function(_, target)
-			return target.Source
+			return target.Draft or target.Source
 		end,
 		UpdateSourceAsync = function(_, target, callback)
 			local text = callback(target.Source)
@@ -156,6 +156,7 @@ add(game, "CoreGui")
 --@PROGRAM_COMMIT
 --@PROGRAM_PROBE
 --@PROGRAM_PACKAGES
+--@PROGRAM_DRAFTS
 
 local BUDGET = 2000
 local function call(program, request)
@@ -218,6 +219,21 @@ local scoped = call(readProgram, { op = "start", id = "r2", roots = { "Replicate
 assert(scoped.count == 1, "scoped read")
 call(readProgram, { op = "clear", id = "r2" })
 print("SCOPED_OK")
+
+-- With `editor` the text is the open draft, and the row ends with the stored source's digest.
+local storedText = services.ScriptEditorService.GetEditorSource
+services.ScriptEditorService.GetEditorSource = function(_, target)
+	return if target == server then "print(0)\n" else target.Source
+end
+for _, editor in { false, true } do
+	call(readProgram, { op = "start", id = "r3", roots = { "ServerScriptService/Server" }, editor = editor })
+	local row = call(readProgram, { op = "index", id = "r3", offset = 0, budget = BUDGET }).rows[1]
+	assert((row[4] == rows[4][4]) == not editor, "draft digest")
+	assert(row[6] == (if editor then rows[4][4] else json.null), "stored digest")
+	call(readProgram, { op = "clear", id = "r3" })
+end
+services.ScriptEditorService.GetEditorSource = storedText
+print("EDITOR_OK")
 local digests = call(readProgram, { op = "digests", paths = {
 	"ServerScriptService/Server", "ReplicatedStorage/Packages/A%2FB", "ReplicatedStorage/Missing", "",
 } })
@@ -225,6 +241,13 @@ assert(#digests.paths == 4 and digests.paths[1][2][1] == rows[4][4], "server dig
 assert(digests.paths[2][2][1] == rows[1][4], "escaped path digest")
 assert(#digests.paths[3][2] == 0 and #digests.paths[4][2] == 0, "missing paths have no digest")
 assert(shared.__HarnessRead and next(shared.__HarnessRead) == nil, "digests keep no slot")
+slash.Draft = server.Source
+local drafts = call(readProgram, { op = "digests", editor = true, paths = {
+	"ServerScriptService/Server", "ReplicatedStorage/Packages/A%2FB",
+} })
+slash.Draft = nil
+assert(drafts.paths[1][2][1] == rows[4][4], "a script without a draft shows its source")
+assert(drafts.paths[2][2][1] == rows[4][4], "a draft shows the editor's text")
 print("DIGESTS_OK")
 
 local function digestOf(instance)
@@ -327,3 +350,25 @@ assert(listed.roots[2].status == "missing", "packages missing root")
 assert(listed.roots[3].link == json.null or listed.roots[3].link == nil, "packages unlinked script root")
 assert(listed.roots[3].scripts == 1, "script root counts itself")
 print("PACKAGES_OK", shared_row.digest)
+
+local drafted = add(add(replicated, "Folder", "Drafts"), "ModuleScript", "A.B", "one\r\ntwo\r\nthree\r\n")
+drafted.Draft = "one\ntwo \"2\"\nthree\nfour\n"
+local newlines = add(drafted.Parent, "ModuleScript", "Newlines", "a\r\nb\r\n")
+newlines.Draft = "a\nb\n"
+local huge = add(drafted.Parent, "ModuleScript", "Huge", "return 1\n")
+huge.Draft = string.rep("x", 4000)
+local copy = add(add(drafted.Parent, "Folder", "Copies"), "ModuleScript", "Old", "return 1\n")
+copy.Draft = "return 2\n"
+copy.Parent:SetAttribute("HarnessBackup", true)
+local all, replySize = call(draftsProgram, { paths = json.asArray({}), budget = BUDGET })
+assert(replySize <= BUDGET, "drafts reply " .. replySize)
+assert(all.place_id == 4242 and all.differing == 2 and #all.drafts == 2, "differing " .. tostring(all.differing))
+local row = all.drafts[1]
+assert(row.path == "ReplicatedStorage/Drafts/A.B", "drafts order " .. row.path)
+assert(row.line == 2 and row.removed == 2 and row.added == 3, "drafts middle")
+assert(row.stored_text == "two\nthree" and row.draft_text == "two \"2\"\nthree\nfour", "drafts text")
+assert(all.drafts[2].path == "ReplicatedStorage/Drafts/Huge" and all.drafts[2].draft_text == nil, "huge omitted")
+local one = call(draftsProgram, { paths = { "ReplicatedStorage/Drafts/Huge", "ReplicatedStorage/Nope" }, budget = 9000 })
+assert(one.checked == 1 and #one.drafts[1].draft_text == 4000, "named draft")
+assert(one.missing[1].path == "ReplicatedStorage/Nope" and one.missing[1].cause == "missing", "drafts missing")
+print("DRAFTS_OK", row.stored, row.draft)

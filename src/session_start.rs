@@ -1,5 +1,5 @@
-// Session-start checks: harness luau-lsp and companion plugin integrity, their global installs,
-// and the per-place language server report.
+//! Session-start checks: harness luau-lsp and companion plugin integrity, their global installs,
+//! the per-place language server report, and installed hooks that setup would change.
 use anyhow::{anyhow, bail, Context as _, Result};
 use fs2::FileExt;
 use serde_json::{json, Value};
@@ -406,15 +406,25 @@ fn record(home: &Path, project: &Path, report: &Report) -> Result<()> {
     Ok(())
 }
 
+/// One line when the project's installed hooks differ from what setup writes today.
+fn report_hooks(project: &Path, report: &mut Report) {
+    let fix = format!("run `harness setup --project {} --from-state`", project.display());
+    match crate::setup::stale_hooks(project) {
+        Ok(stale) if stale.is_empty() => {}
+        Ok(stale) => report.line(format!("hooks|STALE|{}|{fix}", stale.join(", "))),
+        Err(error) => report.line(format!("hooks|STALE|{error:#}|fix it, then {fix}")),
+    }
+}
+
 /// Run the check for a harness project, record it, and return the report. Outside a harness
 /// project returns None and records nothing.
 pub fn run_for(ctx: &Context, project: &Path) -> Option<Report> {
     if !is_project(project) {
         return None;
     }
-    let report = check(ctx, Some(project));
+    let mut report = check(ctx, Some(project));
+    report_hooks(project, &mut report);
     if let Err(error) = record(&ctx.home, project, &report) {
-        let mut report = report;
         report.block(format!(
             "session-start|BLOCKED|cannot record the check: {error:#}"
         ));
@@ -464,10 +474,6 @@ fn print(report: &Report, to_stderr: bool) {
 /// Run for `harness hook session-start`. Always exits 0 so Claude Code adds the lines to the
 /// session; blockers are recorded for the MCP tools.
 pub fn run_hook(args: &[OsString]) -> Result<i32> {
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("usage: harness [--root PROJECT] hook session-start");
-        return Ok(0);
-    }
     if let Some(arg) = args.first() {
         bail!("unrecognized argument: {}", arg.to_string_lossy());
     }

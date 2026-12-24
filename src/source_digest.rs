@@ -61,12 +61,27 @@ pub fn studio_freshness(
     rpc: &mut crate::studio_link::StudioRpc,
     recorded: &[(String, String)],
 ) -> Result<Value> {
+    freshness(recorded, |paths| rpc.read_digests(paths))
+}
+
+/// `studio_freshness` for a run that loaded editor text: it compares with the text each script's
+/// editor shows now, so committing the same drafts keeps the run current.
+pub fn editor_freshness(
+    rpc: &mut crate::studio_link::StudioRpc,
+    recorded: &[(String, String)],
+) -> Result<Value> {
+    freshness(recorded, |paths| rpc.read_editor_digests(paths))
+}
+
+fn freshness(
+    recorded: &[(String, String)],
+    read: impl FnOnce(&[String]) -> Result<BTreeMap<String, Vec<String>>>,
+) -> Result<Value> {
     if recorded.is_empty() {
         return Ok(unrecorded("studio"));
     }
     let paths: Vec<String> = recorded.iter().map(|(p, _)| p.clone()).collect();
-    let current = rpc
-        .read_digests(&paths)?
+    let current = read(&paths)?
         .into_iter()
         .filter(|(_, digests)| !digests.is_empty())
         .map(|(path, digests)| {

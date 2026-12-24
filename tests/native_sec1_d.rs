@@ -61,7 +61,7 @@ impl Place {
         fs::create_dir_all(&cache).unwrap();
         fs::write(
             cache.join("api_globals.luau"),
-            r#"return { services = { "Players", "ReplicatedStorage", "RunService", "ServerScriptService", "Workspace" } }"#,
+            r#"return { services = { "Players", "ReplicatedStorage", "RunService", "ServerScriptService", "ServerStorage", "Workspace" } }"#,
         )
         .unwrap();
         fs::create_dir_all(dir.path().join("project")).unwrap();
@@ -121,7 +121,7 @@ impl Place {
     /// `check studio` on `paths` from a project that maps no place, so the rules read Studio
     /// directly.
     fn check(&self, paths: &[&str]) -> Value {
-        let mut args = vec!["check", "studio"];
+        let mut args = vec!["check", "studio", "--json"];
         for path in paths {
             args.extend(["--path", path]);
         }
@@ -390,6 +390,68 @@ fn runner_run_then_subject_edit_decodes_as_stale() {
     assert_eq!(freshness["stale"][0]["instance"], "ReplicatedStorage/Shop");
 }
 
+#[test]
+fn a_jest_run_on_drafts_compares_with_editor_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let (stored, draft) = ("return 1\n", "return 7\n");
+    let place = Place::new(json!([
+        {"path": "ReplicatedStorage/Price", "class": "ModuleScript", "source": stored, "editor": draft},
+        {"path": "ReplicatedStorage/Shop", "class": "ModuleScript", "source": stored},
+    ]));
+    let root = place.project();
+    let body = |source: &str| {
+        let tagged = digest(source.as_bytes());
+        tagged.strip_prefix("fnv1a32:").unwrap().to_string()
+    };
+    let payload = |text: &str, price: &str, mark: &str| {
+        format!(
+            "HTB2\nR\tj\tpass\t1\t0\t0\t-\n{text}S\t0\tReplicatedStorage/Price\t{}{mark}\nS\t18\tShop\t{}\n",
+            body(price),
+            body(stored)
+        )
+    };
+    let mut log = String::new();
+    for (run, raw) in [
+        ("drafts", payload("T\teditor\n", draft, "\tdraft")),
+        ("stored", payload("", stored, "")),
+    ] {
+        let records =
+            rblx_harness::buffer::encode_records(raw.as_bytes(), "CLIENT", "JestDriver", run)
+                .unwrap();
+        log.push_str(&(records.join("\n") + "\n"));
+    }
+    fs::write(root.join("run.log"), log).unwrap();
+    let launcher = place.dir.path().join("studio-mcp");
+    fs::write(&launcher, format!("#!/bin/sh\nexec {}\n", place.cmd())).unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let envs = [("ROBLOX_STUDIO_MCP", launcher.to_str().unwrap())];
+    let home = place.dir.path().join("home");
+    let freshness = |run: &str| {
+        let args = json!({"path": "run.log", "side": "CLIENT", "script": "JestDriver",
+                          "run": run, "studio_id": "fake"});
+        mcp::call_env(&root, &home, &envs, "test_decode", args)["structuredContent"]["freshness"]
+            .clone()
+    };
+    let set = |key: &str, value: Value| {
+        let mut state = place.state();
+        state["scripts"][0][key] = value;
+        fs::write(&place.state, state.to_string()).unwrap();
+    };
+
+    // Each run compares with the text it loaded.
+    assert_eq!(freshness("drafts")["status"], "current");
+    assert_eq!(freshness("stored")["status"], "current");
+    // Committing the draft keeps the draft run current and ends the stored one.
+    set("source", json!(draft));
+    assert_eq!(freshness("drafts")["status"], "current");
+    assert_eq!(freshness("stored")["status"], "stale");
+    // A later draft makes the draft run stale.
+    set("editor", json!("return 8\n"));
+    let stale = freshness("drafts");
+    assert_eq!(stale["status"], "stale", "{stale}");
+    assert_eq!(stale["stale"][0]["instance"], "ReplicatedStorage/Price");
+}
+
 fn git(repo: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -476,6 +538,120 @@ fn inspect_diff_compares_left_and_right_by_lines_and_tokens() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+}
+
+#[test]
+#[cfg(unix)]
+fn inspect_diff_compares_studio_drafts_with_stored_source() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = "local m = {}\n\nfunction m.Add(a, b)\n\treturn a + b\nend\n\nreturn m\n";
+    let draft = base.replace("a + b", "a - b").replace("return m\n", "return m -- done\n");
+    let place = Place::new(json!([
+        {"path": "ReplicatedStorage/Modules/Math", "class": "ModuleScript", "source": base, "editor": draft},
+        {"path": "ReplicatedStorage/Modules/Same", "class": "ModuleScript", "source": base, "editor": base},
+        {"path": "ServerScriptService/Big", "class": "Script", "source": "print(1)\n",
+         "editor": format!("print(\"{}\")\n", "x".repeat(120_000))},
+    ]));
+    let root = place.project();
+    fs::write(root.join("AGENTS.md"), format!("## places\n\nMain|{PLACE_ID}\nOther|7\n")).unwrap();
+    fs::write(root.join("manifest.json"), "{}").unwrap();
+    let launcher = place.dir.path().join("studio.sh");
+    fs::write(&launcher, format!("#!/bin/sh\nexec {}\n", place.cmd())).unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let drafts = |args: &[&str]| -> (Option<i32>, Value) {
+        let out = Command::new(BIN)
+            .arg("--root")
+            .arg(&root)
+            .args(["inspect", "diff", "--studio", "--drafts"])
+            .args(args)
+            .env("HOME", place.dir.path().join("home"))
+            .env("ROBLOX_STUDIO_MCP", &launcher)
+            .env("RBLX_HARNESS_TESTING", "1")
+            .output()
+            .unwrap();
+        let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(&out)));
+        (out.status.code(), report)
+    };
+    let (code, report) = drafts(&["--place", "Main"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(place.state()["calls"], json!(["drafts:paths"]), "one Studio read");
+    assert_eq!((&report["scripts"], &report["changed"]), (&json!(3), &json!(2)), "{report}");
+    let math = &report["items"][0];
+    assert_eq!(math["path"], "ReplicatedStorage/Modules/Math");
+    assert_eq!(math["stored"], digest(base.as_bytes()));
+    assert_eq!(math["draft"], digest(draft.as_bytes()));
+    let hunks = math["hunks"].as_array().unwrap();
+    assert_eq!(hunks.len(), 2, "{report}");
+    assert_eq!((&hunks[0]["left_line"], &hunks[0]["right_line"]), (&json!(4), &json!(4)));
+    assert_eq!(hunks[0]["diff"], "-\treturn a + b\n+\treturn a - b\n");
+    assert_eq!(hunks[1]["left_line"], 7);
+    // A change past the reply limit is named with its digests and marked as left out.
+    let big = &report["items"][1];
+    assert_eq!(big["path"], "ServerScriptService/Big");
+    assert!(big["hunks"].is_null() && big["omitted"].is_string(), "{big}");
+    assert_eq!(report["preview_complete"], false);
+
+    let (code, one) = drafts(&["--place", "Main", "--path", "ReplicatedStorage.Modules.Math"]);
+    assert_eq!((code, &one["changed"]), (Some(0), &json!(1)), "{one}");
+    assert_eq!(one["preview_complete"], true, "{one}");
+    let (code, missing) = drafts(&["--place", "Main", "--path", "ReplicatedStorage/Nope"]);
+    assert_eq!(code, Some(2), "{missing}");
+    assert_eq!(missing["missing"][0]["path"], "ReplicatedStorage/Nope");
+    let (code, unnamed) = drafts(&[]);
+    assert_eq!(code, Some(2), "{unnamed}");
+    assert!(unnamed["error"].as_str().unwrap().contains("Main, Other"), "{unnamed}");
+    // Nothing was cached.
+    let cache = place.dir.path().join("home/.cache/harness");
+    let left: Vec<_> = fs::read_dir(cache).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, ["api_globals.luau"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn write_boilerplate_creates_modules_and_scripts_under_a_named_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new(json!([
+        {"path": "ServerStorage/Weapons/Sword", "class": "ModuleScript", "source": "return {}\n"},
+    ]));
+    let mut state = place.state();
+    state["strict_parents"] = json!(true);
+    state["instances"] = json!([{"path": "ReplicatedStorage/Modules", "class": "Folder"}]);
+    fs::write(&place.state, state.to_string()).unwrap();
+    let (root, home) = (place.project(), place.dir.path().join("home"));
+    let launcher = place.dir.path().join("studio.sh");
+    fs::write(&launcher, format!("#!/bin/sh\nexec {}\n", place.cmd())).unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let envs = [("ROBLOX_STUDIO_MCP", launcher.to_str().unwrap()), ("RBLX_HARNESS_TESTING", "1")];
+    let write = |kind: &str, name: &str, parent: Option<&str>| {
+        let mut args = json!({"kind": kind, "name": name, "studio_id": "fake"});
+        if let Some(parent) = parent {
+            args["parent"] = json!(parent);
+        }
+        mcp::call_env(&root, &home, &envs, "write_boilerplate", args)
+    };
+    let created = |result: &Value| result["structuredContent"].clone();
+    let sword = Some("ServerStorage.Weapons.Sword");
+    let module = write("module", "Damage", sword);
+    let expected = json!({"path": "ServerStorage/Weapons/Sword/Damage", "created": true});
+    assert_eq!(created(&module), expected, "{module}");
+    assert_eq!(place.source("ServerStorage/Weapons/Sword/Damage"), "const m = {}\n\nreturn m\n");
+    let again = write("module", "Damage", sword);
+    assert_eq!(created(&again)["created"], false, "{again}");
+    let script = write("server-script", "Server", Some("ServerStorage/Weapons/Sword"));
+    assert_eq!(created(&script)["path"], "ServerStorage/Weapons/Sword/Server", "{script}");
+
+    // The standard folder stays the default, other kinds take no parent and a missing parent
+    // is named.
+    let standard = write("module", "Units", None);
+    assert_eq!(created(&standard)["path"], "ReplicatedStorage/Modules/Units", "{standard}");
+    for (kind, parent, cause) in [
+        ("service", "ServerStorage/Weapons", "parent goes with"),
+        ("module", "ServerStorage/Nope", "ServerStorage/Nope/Units=parent-missing"),
+    ] {
+        let refused = write(kind, "Units", Some(parent));
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(refused.to_string().contains(cause), "{refused}");
+    }
 }
 
 #[test]

@@ -5,7 +5,7 @@
 - Title the doc `# <Topic>: design`, with one italic line saying what the reader walks through.
 - Sections, in order: Before you start (scope, parts, sources); The whole system on one page; Words we'll use (a glossary with one word per concept); parts split by who decides and when; Free choices (only what no player can see).
 - Number the sections. State each fact once and cite it by section number.
-- Write in present tense and state the design as fact. Where evidence stops, set a rule and give its reason. Name things by role, not by class, function, field, file or engine.
+- Write in present tense and state the design as fact. Write a decision's outcome as a rule or fact in every doc it touches, and leave out that it was decided or approved. Where evidence stops, set a rule and give its reason. Name things by role, not by class, function, field, file or engine.
 
 ## Values
 

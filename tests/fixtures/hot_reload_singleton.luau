@@ -1,9 +1,13 @@
 -- HRS: offline doubles for singleton patches; not engine scheduling or access evidence.
-return function(Core, Bridge, commands, oldSource, patchedSource, secondSource)
+return function(Harness, input)
+	local Core, commands = Harness.Core, Harness.commands
+	local oldSource, patchedSource, secondSource = input.old, input.patched, input.second
 	local objects, deferred, timers = {}, {}, {}
 	local methods = {}
+	-- No fixture here watches anything, so the bridge's teardown handler never runs.
+	local destroying = { Connect = function() end }
 	local function instance(class, name, parent)
-		local object = { class = class, Name = name or class, Parent = parent, attrs = {}, Archivable = true }
+		local object = { class = class, Name = name or class, Parent = parent, attrs = {}, Destroying = destroying, Archivable = true }
 		setmetatable(object, {
 			__index = function(self, key)
 				return methods[key] or self:FindFirstChild(key)
@@ -135,9 +139,11 @@ return function(Core, Bridge, commands, oldSource, patchedSource, secondSource)
 		end
 		return fresh
 	end
+	local engine, bridgeModules = { game = game, Instance = Instance }, {}
 	local function requireModule(module)
-		if module == root.PatchCore then
-			return Core
+		if module.Parent == root then
+			bridgeModules[module] = bridgeModules[module] or Harness.Load(module, engine, requireModule)
+			return bridgeModules[module]
 		end
 		if module == target then
 			return live
@@ -181,10 +187,12 @@ return function(Core, Bridge, commands, oldSource, patchedSource, secondSource)
 		end
 		return count
 	end
-	Bridge(game, root.Runner, requireModule, function(value)
+	engine.task = task
+	function engine.typeof(value)
 		return type(value) == "table" and rawget(value, "class") and "Instance" or typeof(value)
-	end, task)
-	assert(commands.poll(game).Status == "Ready")
+	end
+	Harness.Load(root.Runner, engine, requireModule)
+	assert(commands.bridge(game).Status == "Ready")
 
 	-- Singleton patch: functions rebind, state fields stay.
 	live.Count = 3

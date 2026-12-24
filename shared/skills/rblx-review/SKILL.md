@@ -19,6 +19,6 @@ Follow project `AGENTS.md` and use the [shared rules](../../CORE.md) when it lac
 
 When the user also asks for a rewrite, make it in stopped Edit under the [writer rules](../rblx-writer/SKILL.md), run `lsp_diagnostics` and `harness check studio` on the result, and report each check.
 
-Use the Studio MCP's `script_read` for exact script lines and `harness inspect diff --studio` for script changes since the session or lease began. Use `harness inspect --no-cache diff` for other project files ([diff evidence](../../../TOOLS.md#evidence)).
+Use `read_script` for exact script lines, `search_scripts` for text across the place, `harness inspect diff --studio` for script changes since the session or lease began, and `harness inspect diff --studio --drafts` for editor drafts not yet committed. Use `harness inspect --no-cache diff` for other project files ([diff evidence](../../../TOOLS.md#evidence)).
 
 Report each finding with instance path, line, rule ID, impact, evidence, and correction. Use the existing rule ID where available and a short, descriptive ID otherwise. If none remain, say so. Report a tool finding you judge false with its rule ID and reason ([findings](../rblx-writer/references/style.md#findings)). Report material validation gaps.

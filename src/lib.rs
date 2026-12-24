@@ -7,6 +7,7 @@ pub mod doc_links;
 pub mod docs;
 pub mod gates;
 pub mod guards;
+pub mod help;
 pub mod hooks;
 pub mod lsp;
 mod mcp;
@@ -38,19 +39,13 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Command families: name, purpose and usage lines. `--help` and `harness docs tools` read it.
+/// Command families: name, purpose and usage lines. `harness docs tools` reads the first two;
+/// `help` reads the commands and flags from the usage lines.
 pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
     (
         "api",
         "Look up Roblox API access, inventories and engine behavior.",
-        &[
-            "harness api access <class>",
-            "harness api inventory <class>",
-            "harness api behavior <topic>",
-            "harness api batch access <class> behavior <topic>",
-            "harness api --sync",
-            "harness api --emit-globals",
-        ],
+        api::USAGE,
     ),
     (
         "types",
@@ -69,8 +64,8 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
         "check",
         "Check Studio scripts, the project scaffold and index, or the harness itself.",
         &[
-            "harness check studio (--changed | --studio-id <id> --path <instance path>...) [--only <families>] [--new-only] [--summary]",
-            "harness check studio --studio-id <id> --invariants <json|->",
+            "harness check studio (--changed | --studio-id <id> --path <instance path>...) [--only <families>] [--summary] [--json [--new-only]]",
+            "harness check studio --studio-id <id> --invariants <json|file|->",
             "harness check style [--fix] --studio-id <id> --path <instance path>...",
             "harness check project [--studio-id <id>]",
             "harness check harness [--list] [--case <match>]",
@@ -87,6 +82,7 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
         &[
             "harness inspect diff --path <path> [--overlap]",
             "harness inspect diff --studio [--place <name>] [--key <owner>]",
+            "harness inspect diff --studio --drafts [--place <name>] [--path <instance path>]...",
             "harness inspect diff --left <file|rev:path> --right <file|rev:path> [--tokens]",
             "harness inspect session --project <project> --output <stem>",
         ],
@@ -104,32 +100,42 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "profile",
-        "Print Script Profiler capture Luau and read historical test results.",
+        "Print Script Profiler capture Luau.",
         &[
             "harness profile luau --emit-harness <server|client|both> [--seconds <n>] [--frequency <hz>]",
-            "harness profile results <log> --historical",
         ],
     ),
     (
         "studio",
         "Generate Studio source, hot reload and output commands, run test sessions, and boot, map, organize or back up places.",
         &[
-            "harness studio source snapshot --side <side> --path <json>",
+            "harness studio source snapshot --side <side> --path <json>... [--studio-id <id>]",
+            "harness studio source run --path <json> --method|--function <name> [--args <json|->] [--studio-id <id>]",
             "harness studio source persist --studio-id <id> --path <json> --expected-digest <digest> --source <text|-> | --pairs <json|->",
-            "harness studio reload <action> --side <side> --session <id> [--path <json>]",
-            "harness studio reload invoke --side <side> --session <id> --path <json> --method|--function <name> [--args <json|->] [--wait <seconds>]",
-            "harness studio reload result --side <side> --session <id> --request <id> [--wait <seconds>]",
+            "harness studio reload <bootstrap|status|patch|undo|invoke|run|gui|watch> --side <side> --session <id> [--studio-id <id>...]",
+            "harness studio reload invoke ... --path <json> --method|--function <name> [--args <json|->] | --request <id> [--wait <seconds>]",
+            "harness studio reload run ... --file <path>... [--config <json|->] [--wait <seconds>]",
             "harness studio output --studio-id <id> --side <side> --script <name> --run <id> --wait <seconds>",
+            "harness studio output --tag <tag>... --out <folder>",
+            "harness studio artifact --tag <tag>... --path <path> --attribute <name>... | --all --out <folder> [--side <side>]",
             "harness studio artifact --studio-id <id> --driver <path> --run <id> --out <file> [--side <side>]",
             "harness studio boot [--place <name>] [--play-seconds <n>] [--console-log <file>]",
             "harness studio map <Name> [--studio-id <id>]",
-            "harness studio census [--studio-id <id>] | clean",
+            "harness studio census [--studio-id <id>]",
+            "harness studio clean [--delete]",
             "harness studio organize --place <Name> [--studio-id <id>]",
-            "harness studio session start --studio-id <id> --clients <n> --enable <LIVE name> [--args <json>] [--timeout <s>]",
-            "harness studio session keepalive|end --studio-id <id> [--for <s>]",
-            "harness studio wait --studio-id <id> --path <path> --attribute <name> --timeout <s> [--side <side>]",
-            "harness studio sessions [--end <editpid>]",
-            "harness studio window --pid <pid> --expect-title <title> --size <W>x<H>",
+            "harness studio session start --tag <edit tag> --clients <n> [--enable <LIVE name>] [--args <json>] [--timeout <s>]",
+            "harness studio session keepalive --tag <tag> [--for <s>]",
+            "harness studio session network --tag <tag>... [--delay <ms>] [--jitter <ms>] [--loss <percent>] | --reset",
+            "harness studio session end --tag <edit tag>",
+            "harness studio wait --tag <tag>... --path <path> --timeout <s> [--attribute <name>] [--side <side>]",
+            "harness studio sessions [--end <edit tag>]",
+            "harness studio window --tag <tag> --size <W>x<H>",
+            "harness studio screen state",
+            "harness studio screen capture --studio-id <id> --side <Client|Edit> | --window <name> --out <file>",
+            "harness studio screen click --studio-id <id> --side Client --path <path> | --x <n> --y <n> [--owner <id> [--lease <n>]]",
+            "harness studio screen click --studio-id <id> --window <name> --x <n> --y <n> [--owner <id> [--lease <n>]]",
+            "harness studio screen press --studio-id <id> --side Client --key <KeyCode> [--owner <id> [--lease <n>]]",
             "harness studio backup <path>... --label <text> --studio-id <id>",
             "harness studio checkpoint save|restore|compare --label <text> [--path <path>...] --studio-id <id>",
             "harness studio models push <file.rbxm> --parent <path> [--replace] --studio-id <id>",
@@ -142,8 +148,9 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
         "Push harness packages into Studio, and record and check the game's Roblox Packages.",
         &[
             "harness packages list",
-            "harness packages push <name|--all> --studio-id <id> [--parent <path>] [--replace]",
+            "harness packages push <name|Jest|--all> --studio-id <id> [--parent <path>] [--replace]",
             "harness packages push [<name>] --git <rev>:<dir> --parent <path> --studio-id <id> [--replace]",
+            "harness packages remove <name|Jest|--all> --studio-id <id> [--parent <path>]",
             "harness packages record --place <Name> [--studio-id <id>] [--replace-id]",
             "harness packages status [--place <Name> | --all] [--studio-id <id>]",
         ],
@@ -154,7 +161,7 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
         &[
             "harness scaffold project <status|answer|emit>",
             "harness scaffold dependency <status|init|setup>",
-            "harness scaffold module --help",
+            "harness scaffold module --test <Mode>.<Name> --place <Place> --studio-id <id> [--side <server|client>]",
         ],
     ),
     (
@@ -186,6 +193,7 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
             "harness lsp status",
             "harness lsp stop",
             "harness lsp query <diagnostics|symbols|navigate|inspect|edit> [--args <json>]",
+            "harness lsp query search --args <json>",
         ],
     ),
     (
@@ -195,29 +203,9 @@ pub(crate) const FAMILIES: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-fn help() -> String {
-    let names: Vec<_> = FAMILIES.iter().map(|(name, ..)| *name).collect();
-    format!(
-        "Roblox domain tools. Native shell, search, editing, and Git remain available.\n\nUsage: harness [--root PROJECT] FAMILY [ACTION] [ARGS...]\n       harness --version\n\nFamilies: {}\n\nWithout --root, or with an empty one, the root is the nearest folder above the shell's folder that holds AGENTS.md and manifest.json.\nRun `harness FAMILY --help` for a family's commands.\n",
-        names.join(", ")
-    )
-}
-
-/// Families whose own parsers lack a family-level help screen.
-const SHARED_HELP: &[&str] = &[
-    "api", "types", "check", "docs", "profile", "studio", "scaffold", "hook", "packages",
-];
-
+/// The help text of one family.
 pub(crate) fn family_help(family: &str) -> Option<String> {
-    let (name, purpose, usage) = FAMILIES.iter().find(|(name, ..)| *name == family)?;
-    let mut text = format!("{purpose}\n\nUsage:\n");
-    for line in *usage {
-        text.push_str(&format!("  {line}\n"));
-    }
-    text.push_str(&format!(
-        "\nPut --root before `{name}`. Each command prints its flags when they are wrong.\n"
-    ));
-    Some(text)
+    help::text(family)
 }
 
 pub(crate) fn project_file(root: &Path, name: &str) -> Result<PathBuf> {
@@ -276,15 +264,6 @@ pub(crate) fn open_project_file(
     Ok((path, file))
 }
 
-/// Save a result too large to return inline; returns its project-relative path.
-pub(crate) fn save_report(root: &Path, stem: &str, value: &serde_json::Value) -> Result<String> {
-    let project = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
-    project.create_dir_all(".harness/reports")?;
-    let name = format!(".harness/reports/{stem}-{}.json", uuid::Uuid::new_v4());
-    project.write(&name, serde_json::to_vec_pretty(value)?)?;
-    Ok(name)
-}
-
 pub(crate) fn relative_source_path(root: &Path, file: &Path) -> Result<String> {
     let relative = file
         .strip_prefix(root)
@@ -294,10 +273,6 @@ pub(crate) fn relative_source_path(root: &Path, file: &Path) -> Result<String> {
         .map(|part| part.to_str().context("source path is not UTF-8"))
         .collect::<Result<Vec<_>>>()?
         .join("/"))
-}
-
-fn is_help(value: &std::ffi::OsStr) -> bool {
-    value == "--help" || value == "-h"
 }
 
 /// The version line: package version, the harness commit the binary was built from (`+dirty`
@@ -341,11 +316,6 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let mut args: Vec<OsString> = args.into_iter().collect();
-    if args.first().is_some_and(|arg| is_help(arg)) || args.is_empty() {
-        print!("{}", help());
-        return Ok(0);
-    }
-
     if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
         println!("{}", version());
         return Ok(0);
@@ -369,14 +339,18 @@ where
             break;
         }
     }
+    if args.is_empty() {
+        print!("{}", help::overview());
+        return Ok(0);
+    }
+    if let Some(text) = help::requested(&args) {
+        print!("{text}");
+        return Ok(0);
+    }
     let root = match root {
         Some(root) => root,
         None => find_root(&std::env::current_dir()?),
     };
-    if args.is_empty() {
-        print!("{}", help());
-        return Ok(0);
-    }
     let root = root
         .canonicalize()
         .map_err(|error| anyhow::anyhow!("project root is unavailable: {error}"))?;
@@ -387,17 +361,9 @@ where
     args.remove(0);
     std::env::set_current_dir(&root)?;
     studio_place::resolve(&root, &family, &mut args)?;
-    if args.len() == 1 && is_help(&args[0]) && SHARED_HELP.contains(&family.as_str()) {
-        print!("{}", family_help(&family).unwrap_or_default());
-        return Ok(0);
-    }
 
     let code = match family.as_str() {
         "mcp" => {
-            if args.len() == 1 && is_help(&args[0]) {
-                println!("Usage: harness [--root PROJECT] mcp\n       harness mcp --list\n\nServe project tools over stdio. --list prints the server instructions and each tool's\ndescription, input and output schemas and hints as JSON.");
-                return Ok(0);
-            }
             if args.len() == 1 && args[0] == "--list" {
                 println!("{}", serde_json::to_string_pretty(&mcp::listing())?);
                 return Ok(0);
@@ -444,7 +410,7 @@ where
         "hook" => hooks::run(&args)?,
         "docs" => docs::run(&root, &args)?,
         "lsp" => lsp::run(&root, &args)?,
-        other => anyhow::bail!("unknown command family '{other}'\n{}", help()),
+        other => anyhow::bail!("unknown command family '{other}'\n{}", help::overview()),
     };
     Ok(code)
 }

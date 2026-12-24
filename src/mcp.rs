@@ -2,10 +2,15 @@ mod lsp_tools;
 mod microprofiler_snapshot;
 mod profiling;
 mod results;
+pub(crate) mod scripts;
 mod studio_stats;
 
-use crate::{api, buffer, project_file, scaffold};
-use anyhow::{Context, Result};
+use crate::{
+    api, buffer,
+    lsp::page::{chars, PAGE_CHARS},
+    project_file, scaffold,
+};
+use anyhow::{ensure, Context, Result};
 use rmcp::{
     handler::server::{common::schema_for_output, router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
@@ -26,29 +31,34 @@ struct Harness {
 /// Server instructions: shared rules, then one line per tool group. At most 4,096 characters.
 pub(crate) const INSTRUCTIONS: &str = "\
 Roblox project tools for the registered project. Paths are project-relative. Results are \
-structured JSON with a text copy. Long lists page with a cursor or start line, or save to a \
-project file and return its path. A failure is a tool error naming the cause and the fix.
+structured JSON with a text copy. Long lists page with a cursor or start line. A failure is a \
+tool error naming the cause and the fix.
 
 Groups, each with its job, when to use it, its tools in order, what it returns, and the \
 better tool nearby:
 - Find code: at the start of work and before adding a system. project_inspect lists places, \
-services and controllers, and with a place adds its Studio scripts with line counts and \
-top-level symbols. To \
-find a helper or type use lsp_symbols; to read lines use the Studio MCP's script_read.
+services and controllers, and with a place adds its Studio scripts with line counts, paged. \
+search_scripts finds text or a regular expression across a place's scripts, vendored code left \
+out. To find a helper or type use lsp_symbols; to read lines use read_script.
+- Read and edit scripts: for any existing script, by a `/` path or a JSON array of names written \
+as a string, so names with dots such as LIVE.Combat work. read_script returns numbered lines of the editor's text by \
+range or plain-text find, in pages with next_line, and marks an open draft; edit_script commits \
+find-and-replace pairs once in stopped Edit and returns the check result. To create a script use \
+write_boilerplate or the Studio MCP's multi_edit.
 - Create code: when a new service, controller, GUI, module or script is needed. \
 write_boilerplate returns the new script's path. For type and data edits use `harness types \
 write`.
-- Check code: after an edit, before review. performance_audit returns static performance \
-findings by rule ID for Studio scripts. For type errors and lints use lsp_diagnostics; for \
-correctness, replication and style use `harness check studio --only FAMILIES`.
-- Language server: for scripts in an open Studio place, by instance path and 1-based line \
-and column. lsp_diagnostics returns type errors and lints; lsp_symbols finds declarations and \
+- Check code: after an edit, before review. `harness check studio --studio-id ID --path PATH` \
+checks types, correctness, replication and style; for static performance findings add `--only \
+performance`.
+- Language server: for scripts in an open Studio place, by instance path and a name or 1-based \
+line and column. lsp_diagnostics returns type errors and lints; lsp_symbols finds declarations and \
 outlines; lsp_navigate follows definitions, references, calls and requires; lsp_inspect reads \
 hover types and doc comments, signatures, completions and hints; lsp_edit previews or applies \
 renames and code actions in one Studio batch. A closed place answers place-not-connected.
-- Engine facts: when a member's access or security is unknown. api_access needs the local API \
-dump (`harness api --sync` makes it) and returns restrictions with provenance. For behavior use \
-`harness api behavior TOPIC`.
+- Engine facts: when a member's access or security is unknown. api_access takes one class and \
+its members, needs the local API dump (`harness api --sync` makes it) and returns a short row \
+per member with the source last. For behavior use `harness api behavior TOPIC`.
 - Test results: after a Studio run saved its log in the project. test_decode returns records, \
 pass/fail and whether recorded sources still match Studio; test_compare returns paired timing \
 deltas marked within or beyond control noise; debug_console pages errors and warnings with \
@@ -80,10 +90,18 @@ fn reply<T: DeserializeOwned>(value: Value, failed: bool) -> Result<CallToolResu
 #[serde(deny_unknown_fields)]
 struct ProjectInspect {
     /// Place name from the AGENTS.md places block. When set, the result adds that place's
-    /// services, controllers and modules from the open Studio with their line counts and
-    /// top-level symbols.
+    /// scripts from the open Studio, one row with path and line count each. The arguments below
+    /// need it.
     #[schemars(length(min = 1, max = 128))]
     place: Option<String>,
+    /// List only the scripts at or under this folder, service or script, by instance path. A
+    /// root inside a vendored package lists that package.
+    #[schemars(length(min = 1))]
+    root: Option<String>,
+    /// Add each script's top-level symbol names. Default false.
+    symbols: Option<bool>,
+    /// The studio.next_cursor of the page before.
+    cursor: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -94,7 +112,12 @@ struct ApiAccess {
     class_name: String,
     /// Exact, case-sensitive member name, including spaces and punctuation.
     #[schemars(length(min = 1, max = 256))]
-    member: String,
+    member: Option<String>,
+    /// Several member names of the class, up to 32 with member.
+    #[schemars(length(min = 1, max = 32))]
+    members: Option<Vec<String>>,
+    /// Add the class and its ancestors, and each member's full record. Default false.
+    context: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -108,6 +131,10 @@ struct WriteBoilerplate {
     /// Existing place for a service, controller, GUI or tool-handler. Omit for shared source.
     #[schemars(length(min = 1, max = 128))]
     place: Option<String>,
+    /// Instance path of an existing parent for a module, server-script or client-script, such as
+    /// ServerStorage/Weapons. Omit for the standard folder.
+    #[schemars(length(min = 1, max = 1024))]
+    parent: Option<String>,
     /// Studio id from list_roblox_studios. The script is created in that Studio's stopped Edit
     /// place in one batch.
     #[schemars(length(min = 1, max = 128))]
@@ -180,6 +207,7 @@ impl Harness {
                 input.kind,
                 &input.name,
                 input.place.as_deref(),
+                input.parent.as_deref(),
             )?;
             reply::<results::Boilerplate>(written, false)
         })
@@ -187,10 +215,11 @@ impl Harness {
     }
 
     /// Use at the start of work in a project, or before adding a service or controller, to learn
-    /// its places and existing systems. Name a place to add its services, controllers and
-    /// modules from the open Studio with their line counts and top-level symbols; for one symbol use
-    /// lsp_symbols. Returns places, services and controllers with scope and path, and the
-    /// services and controllers the harness can install.
+    /// its places and existing systems. Name a place to add its scripts from the open Studio
+    /// with their line counts, under root and with top-level symbols when asked; for one symbol
+    /// use lsp_symbols, for text search_scripts. Returns places, services and controllers with
+    /// scope and path, the services and controllers the harness can install, and the place's
+    /// scripts in pages with studio.next_cursor.
     #[tool(
         annotations(
             read_only_hint = true,
@@ -207,8 +236,17 @@ impl Harness {
         let root = self.root.clone();
         native_call(move || {
             let mut layout = scaffold::inspect(&root)?;
-            if let Some(place) = input.place {
-                layout["studio"] = crate::lsp::studio_layout(&root, &place);
+            match input.place {
+                Some(place) => {
+                    let room = PAGE_CHARS.saturating_sub(chars(&layout));
+                    let args = json!({"place": place, "root": input.root, "symbols": input.symbols,
+                                      "cursor": input.cursor, "room": room});
+                    layout["studio"] = crate::lsp::studio_layout(&root, args);
+                }
+                None => ensure!(
+                    input.root.is_none() && input.symbols.is_none() && input.cursor.is_none(),
+                    "root, symbols and cursor need a place"
+                ),
             }
             reply::<results::ProjectLayout>(layout, false)
         })
@@ -216,9 +254,11 @@ impl Harness {
     }
 
     /// Use before calling a Roblox member whose security, context or deprecation you do not
-    /// know. Looks up one member, inherited ones included, in the local API dump; run `harness
-    /// api --sync` when the dump is missing. For engine behavior use `harness api behavior
-    /// TOPIC`. Returns each declaring class's restrictions, tags and provenance.
+    /// know. Looks up one class's members, inherited ones included, in the local API dump: name
+    /// one in member or several in members. Run `harness api --sync` when the dump is missing.
+    /// For engine behavior use `harness api behavior TOPIC`. Returns a short row per member with
+    /// its type or parameters, security, tags, thread safety and house note, then the source
+    /// with its sync date; context adds the class restrictions and full records.
     #[tool(
         annotations(
             read_only_hint = true,
@@ -230,7 +270,13 @@ impl Harness {
     )]
     async fn api_access(&self, Parameters(input): Parameters<ApiAccess>) -> CallToolResult {
         native_call(move || {
-            let records = api::member_evidence(&input.class_name, &input.member)?;
+            let mut members: Vec<String> = input.member.into_iter().collect();
+            members.extend(input.members.unwrap_or_default());
+            let records = api::member_evidence(
+                &input.class_name,
+                &members,
+                input.context.unwrap_or(false),
+            )?;
             reply::<results::AccessRecords>(json!({"records": records}), false)
         })
         .await
@@ -282,7 +328,7 @@ impl Harness {
                         studio_id,
                         mcp_cmd: None,
                     };
-                    crate::source_digest::studio_freshness(&mut target.connect()?, &recorded)
+                    buffer::freshness(&mut target.connect()?, &records)
                         .context("read current digests from Studio")?
                 }
                 None => anyhow::bail!(
@@ -313,7 +359,10 @@ impl ServerHandler for Harness {
 
 /// Each tool's name and description, in router order.
 pub(crate) fn tools() -> Vec<(String, String)> {
-    let router = Harness::tool_router() + Harness::profiling_tools() + Harness::lsp_tools();
+    let router = Harness::tool_router()
+        + Harness::profiling_tools()
+        + Harness::lsp_tools()
+        + Harness::script_tools();
     let mut tools: Vec<_> = router
         .list_all()
         .into_iter()
@@ -328,7 +377,10 @@ pub(crate) fn tools() -> Vec<(String, String)> {
 
 /// `harness mcp --list`: the server instructions and each tool as clients see it.
 pub(crate) fn listing() -> Value {
-    let router = Harness::tool_router() + Harness::profiling_tools() + Harness::lsp_tools();
+    let router = Harness::tool_router()
+        + Harness::profiling_tools()
+        + Harness::lsp_tools()
+        + Harness::script_tools();
     let mut tools: Vec<_> = router.list_all();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     json!({
@@ -355,7 +407,10 @@ pub(crate) fn serve(root: PathBuf) -> Result<i32> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let tools = Harness::tool_router() + Harness::profiling_tools() + Harness::lsp_tools();
+        let tools = Harness::tool_router()
+            + Harness::profiling_tools()
+            + Harness::lsp_tools()
+            + Harness::script_tools();
         let server = Harness {
             root,
             tools,

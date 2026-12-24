@@ -1,6 +1,8 @@
 //! Language-server features for the agent tools. Inputs name scripts by instance path with
 //! 1-based line and column (Unicode characters); outputs do the same and never carry URIs.
-use super::docs::{Doc, Docs};
+use super::docs::Docs;
+use super::names::{self, Name};
+use super::page::{self, Page};
 use super::paths;
 use super::server::LspChild;
 use crate::studio_link::{BatchEntry, BatchResult, BatchStatus};
@@ -21,6 +23,8 @@ pub struct Cx<'a> {
     /// Each script's digest and text at the session baseline, when one is held. Diagnostics
     /// mark each row `new` against the diagnostics of the baseline texts.
     pub baseline: Option<&'a BTreeMap<String, (String, Arc<str>)>>,
+    /// Characters a paged result may take beside the fields every answer carries.
+    pub room: usize,
 }
 
 const SYMBOL_KINDS: [&str; 26] = [
@@ -107,8 +111,7 @@ fn resolve_paths(args: &Value, docs: &Docs) -> Result<Value> {
         match paths::parse_spec(text)? {
             paths::PathSpec::Exact(path) => Ok(path),
             spec => {
-                let known = docs.open.keys().chain(docs.ambiguous.iter()).map(String::as_str);
-                paths::resolve(&spec, known).map_err(|e| anyhow!("bad-path: {e:#}"))
+                paths::resolve(&spec, docs.paths()).map_err(|e| anyhow!("bad-path: {e:#}"))
             }
         }
     };
@@ -148,16 +151,6 @@ fn kind_arg<'v>(args: &'v Value, allowed: &[&str]) -> Result<&'v str> {
     Ok(kind)
 }
 
-fn doc<'d>(docs: &'d Docs, path: &str) -> Result<&'d Doc> {
-    paths::check_instance_path(path)?;
-    if docs.ambiguous.contains(path) {
-        bail!("ambiguous: several sibling scripts share {path}; rename one in Studio, then retry")
-    }
-    docs.open.get(path).ok_or_else(|| {
-        anyhow!("not-found: no script at {path}; join instance names from the service with `/`, such as ServerScriptService/Main")
-    })
-}
-
 fn path_arg(args: &Value) -> Result<&str> {
     str_arg(args, "path").ok_or_else(|| anyhow!("bad-request: path is required"))
 }
@@ -165,21 +158,68 @@ fn path_arg(args: &Value) -> Result<&str> {
 struct Target {
     path: String,
     uri: String,
+    /// 1-based line and column.
+    at: (usize, usize),
     position: Value,
+    /// The name the position stands on, for the result.
+    name: Option<Value>,
 }
 
-fn target(args: &Value, cx: &Cx) -> Result<Target> {
-    let path = path_arg(args)?;
-    let doc = doc(cx.docs, path)?;
-    let line = usize_arg(args, "line").ok_or_else(|| anyhow!("bad-request: line is required"))?;
-    let column =
-        usize_arg(args, "column").ok_or_else(|| anyhow!("bad-request: column is required"))?;
-    let (l, c) = paths::to_lsp(&doc.text, line, column)?;
+/// The target at a 1-based line and column of `path`.
+fn target_at(path: &str, at: (usize, usize), name: Option<Value>, cx: &Cx) -> Result<Target> {
+    let (l, c) = paths::to_lsp(&cx.docs.script(path)?.text, at.0, at.1)?;
     Ok(Target {
         path: path.to_string(),
         uri: paths::script_uri(cx.root, path),
+        at,
         position: json!({"line": l, "character": c}),
+        name,
     })
+}
+
+/// The position `line` and `column` give.
+fn target(args: &Value, cx: &Cx) -> Result<Target> {
+    let path = path_arg(args)?;
+    cx.docs.script(path)?;
+    let line = usize_arg(args, "line").ok_or_else(|| anyhow!("bad-request: line is required"))?;
+    let column =
+        usize_arg(args, "column").ok_or_else(|| anyhow!("bad-request: column is required"))?;
+    target_at(path, (line, column), None, cx)
+}
+
+/// The name `name` gives, on `line` or, without one, at its declaration in the script. The
+/// result row lists the columns of its other uses on that line under `also`.
+fn find_name<'t>(args: &Value, text: &'t str, cx: &Cx) -> Result<Option<(Name<'t>, Value)>> {
+    let Some(name) = str_arg(args, "name") else {
+        return Ok(None);
+    };
+    ensure!(
+        args["column"].is_null(),
+        "bad-request: pass name or column, not both"
+    );
+    let (found, others) = match usize_arg(args, "line") {
+        Some(line) => names::on_line(text, line, name)?,
+        None => (names::declared(text, name, &outline(cx, path_arg(args)?)?)?, vec![]),
+    };
+    let mut row = found.row();
+    if !others.is_empty() {
+        row["also"] = json!(others);
+    }
+    Ok(Some((found, row)))
+}
+
+/// The name a call points at: by `name`, or by `line` and `column`, which must stand on one.
+fn name_target(args: &Value, cx: &Cx) -> Result<Target> {
+    let path = path_arg(args)?;
+    let text = Arc::clone(&cx.docs.script(path)?.text);
+    if let Some((name, row)) = find_name(args, &text, cx)? {
+        return target_at(path, (name.line, name.column), Some(row), cx);
+    }
+    let (Some(line), Some(column)) = (usize_arg(args, "line"), usize_arg(args, "column")) else {
+        bail!("bad-request: pass name, name with line, or line with column")
+    };
+    let name = names::at(&text, line, column)?;
+    target_at(path, (line, column), Some(name.row()), cx)
 }
 
 /// A range in script coordinates, or in raw 1-based LSP units for a file that is not a script.
@@ -341,7 +381,7 @@ fn diagnostics(args: &Value, cx: &mut Cx) -> Result<Value> {
     let paths: Vec<String> = match &explicit {
         Some(paths) => {
             for path in paths {
-                doc(cx.docs, path)?;
+                cx.docs.script(path)?;
             }
             paths.clone()
         }
@@ -496,8 +536,52 @@ fn flatten(
     }
 }
 
+/// Every document symbol of a script, outermost first: name, kind, line, column and end line,
+/// with `container` and `depth` for a nested one.
+pub fn outline(cx: &Cx, path: &str) -> Result<Vec<Value>> {
+    cx.docs.script(path)?;
+    let result = cx.server.request(
+        "textDocument/documentSymbol",
+        json!({"textDocument": {"uri": paths::script_uri(cx.root, path)}}),
+    )?;
+    let mut out = Vec::new();
+    let items = result.as_array().map_or(&[][..], Vec::as_slice);
+    flatten(cx, path, items, None, 0, &mut out);
+    Ok(out)
+}
+
+/// The outline of one script in short rows, paged: functions, types and top-level names, or
+/// with `all` every symbol.
+fn document_outline(args: &Value, cx: &Cx) -> Result<Value> {
+    let path = path_arg(args)?;
+    let mut rows = outline(cx, path)?;
+    if args["all"] != true {
+        rows.retain(|row| row.get("depth").is_none() || row["kind"] != "variable");
+    }
+    for row in &mut rows {
+        if let Some(row) = row.as_object_mut() {
+            row.retain(|key, _| {
+                ["name", "kind", "line", "end_line", "container", "depth"].contains(&key.as_str())
+            });
+            if row.get("end_line") == row.get("line") {
+                row.remove("end_line");
+            }
+        }
+    }
+    let mut out = json!({"kind": "document", "path": path});
+    let page = Page {
+        rows: limit(args, 500, 500),
+        room: cx.room,
+    };
+    page::fill(&mut out, "items", rows.len(), args, page, |index| Ok(rows[index].clone()))?;
+    Ok(out)
+}
+
 fn symbols(args: &Value, cx: &mut Cx) -> Result<Value> {
     let kind = kind_arg(args, &["workspace", "document", "folding"])?;
+    if kind == "document" {
+        return document_outline(args, cx);
+    }
     let max = limit(args, 100, 500);
     let rows: Vec<Value> = match kind {
         "workspace" => {
@@ -518,27 +602,9 @@ fn symbols(args: &Value, cx: &mut Cx) -> Result<Value> {
             );
             rows
         }
-        "document" => {
-            let path = path_arg(args)?;
-            doc(cx.docs, path)?;
-            let result = cx.server.request(
-                "textDocument/documentSymbol",
-                json!({"textDocument": {"uri": paths::script_uri(cx.root, path)}}),
-            )?;
-            let mut out = Vec::new();
-            flatten(
-                cx,
-                path,
-                result.as_array().map_or(&[][..], Vec::as_slice),
-                None,
-                0,
-                &mut out,
-            );
-            out
-        }
         _ => {
             let path = path_arg(args)?;
-            doc(cx.docs, path)?;
+            cx.docs.script(path)?;
             let result = cx.server.request(
                 "textDocument/foldingRange",
                 json!({"textDocument": {"uri": paths::script_uri(cx.root, path)}}),
@@ -558,21 +624,12 @@ fn symbols(args: &Value, cx: &mut Cx) -> Result<Value> {
         }
     };
     let total = rows.len();
-    let mut out = json!({
+    Ok(json!({
         "kind": kind,
         "total": total,
         "truncated": total > max,
         "items": rows.into_iter().take(max).collect::<Vec<_>>(),
-    });
-    if kind == "workspace" && args["script_lines"] == true {
-        out["scripts"] = cx
-            .docs
-            .open
-            .iter()
-            .map(|(path, doc)| json!({"path": path, "lines": line_count(&doc.text)}))
-            .collect();
-    }
-    Ok(out)
+    }))
 }
 
 /// A raw instance name from its `%XX`-escaped path segment.
@@ -596,7 +653,8 @@ fn unescape(segment: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn line_count(text: &str) -> usize {
+/// Lines in a script's text.
+pub fn line_count(text: &str) -> usize {
     text.lines().count()
 }
 
@@ -649,7 +707,7 @@ fn navigate(args: &Value, cx: &mut Cx) -> Result<Value> {
     let max = limit(args, 100, 500);
     if kind == "links" {
         let path = path_arg(args)?;
-        doc(cx.docs, path)?;
+        cx.docs.script(path)?;
         let result = cx.server.request(
             "textDocument/documentLink",
             json!({"textDocument": {"uri": paths::script_uri(cx.root, path)}}),
@@ -675,7 +733,7 @@ fn navigate(args: &Value, cx: &mut Cx) -> Result<Value> {
                          "items": rows.into_iter().take(max).collect::<Vec<_>>()}),
         );
     }
-    let at = target(args, cx)?;
+    let at = name_target(args, cx)?;
     let document = json!({"uri": at.uri});
     if kind == "incoming_calls" || kind == "outgoing_calls" {
         let prepared = cx.server.request(
@@ -684,7 +742,8 @@ fn navigate(args: &Value, cx: &mut Cx) -> Result<Value> {
         )?;
         let Some(item) = prepared.as_array().and_then(|a| a.first()).cloned() else {
             return Ok(
-                json!({"kind": kind, "item": null, "total": 0, "truncated": false, "items": []}),
+                json!({"kind": kind, "at": at.name, "item": null, "total": 0, "truncated": false,
+                       "items": []}),
             );
         };
         let method = if kind == "incoming_calls" {
@@ -723,7 +782,7 @@ fn navigate(args: &Value, cx: &mut Cx) -> Result<Value> {
             .collect();
         let total = rows.len();
         return Ok(
-            json!({"kind": kind, "item": call_item(cx, &item), "total": total,
+            json!({"kind": kind, "at": at.name, "item": call_item(cx, &item), "total": total,
                          "truncated": total > max,
                          "items": rows.into_iter().take(max).collect::<Vec<_>>()}),
         );
@@ -741,7 +800,7 @@ fn navigate(args: &Value, cx: &mut Cx) -> Result<Value> {
     let result = cx.server.request(method, params)?;
     let (items, total) = locations(cx, &result, max);
     Ok(
-        json!({"kind": kind, "path": at.path, "total": total, "truncated": total > items.len(),
+        json!({"kind": kind, "path": at.path, "at": at.name, "total": total, "truncated": total > items.len(),
               "items": items}),
     )
 }
@@ -787,6 +846,27 @@ fn identifier_prefix(text: &str, line: usize, column: usize) -> String {
     before[start..].iter().collect()
 }
 
+/// Where signature help or completion is asked: the given column, just inside the call to
+/// `name` on `line`, or for completion the end of `name`.
+fn spot(kind: &str, args: &Value, text: &str, cx: &Cx) -> Result<Target> {
+    let signature = kind == "signature_help";
+    ensure!(
+        !signature || args["name"].is_null() || !args["line"].is_null(),
+        "bad-request: signature_help needs the line of a call to name; hover shows a declaration's signature"
+    );
+    let Some((name, row)) = find_name(args, text, cx)? else {
+        return target(args, cx);
+    };
+    let at = if signature {
+        names::call_position(text, &name).ok_or_else(|| {
+            anyhow!("bad-position: line {} does not call {}; pass the line of a call", name.line, name.text)
+        })?
+    } else {
+        (name.line, name.column + name.text.len())
+    };
+    target_at(path_arg(args)?, at, Some(row), cx)
+}
+
 fn inspect(args: &Value, cx: &mut Cx) -> Result<Value> {
     let kind = kind_arg(
         args,
@@ -801,12 +881,15 @@ fn inspect(args: &Value, cx: &mut Cx) -> Result<Value> {
     )?;
     let max = limit(args, 50, 500);
     let path = path_arg(args)?.to_string();
-    let text = doc(cx.docs, &path)?.text.clone();
+    let text = cx.docs.script(&path)?.text.clone();
     let uri = paths::script_uri(cx.root, &path);
     let document = json!({"uri": uri});
     match kind {
         "hover" | "signature_help" | "completion" => {
-            let at = target(args, cx)?;
+            let at = match kind {
+                "hover" => name_target(args, cx)?,
+                _ => spot(kind, args, &text, cx)?,
+            };
             let method = match kind {
                 "hover" => "textDocument/hover",
                 "signature_help" => "textDocument/signatureHelp",
@@ -816,7 +899,7 @@ fn inspect(args: &Value, cx: &mut Cx) -> Result<Value> {
                 method,
                 json!({"textDocument": document, "position": at.position}),
             )?;
-            match kind {
+            let mut found = match kind {
                 "hover" => {
                     let mut out = json!({"kind": kind, "path": path,
                                          "text": markup(&result["contents"])});
@@ -825,7 +908,7 @@ fn inspect(args: &Value, cx: &mut Cx) -> Result<Value> {
                         r.as_object_mut().unwrap().remove("path");
                         out["range"] = r;
                     }
-                    Ok(out)
+                    out
                 }
                 "signature_help" => {
                     let signatures: Vec<Value> = result["signatures"]
@@ -854,9 +937,9 @@ fn inspect(args: &Value, cx: &mut Cx) -> Result<Value> {
                                    "parameters": parameters})
                         })
                         .collect();
-                    Ok(json!({"kind": kind, "path": path, "signatures": signatures,
-                              "active_signature": result["activeSignature"],
-                              "active_parameter": result["activeParameter"]}))
+                    json!({"kind": kind, "path": path, "signatures": signatures,
+                           "active_signature": result["activeSignature"],
+                           "active_parameter": result["activeParameter"]})
                 }
                 _ => {
                     let items = if result.is_array() {
@@ -864,9 +947,7 @@ fn inspect(args: &Value, cx: &mut Cx) -> Result<Value> {
                     } else {
                         result["items"].as_array().cloned().unwrap_or_default()
                     };
-                    let line = usize_arg(args, "line").unwrap_or(1);
-                    let column = usize_arg(args, "column").unwrap_or(1);
-                    let prefix = identifier_prefix(&text, line, column).to_lowercase();
+                    let prefix = identifier_prefix(&text, at.at.0, at.at.1).to_lowercase();
                     let mut rows: Vec<Value> = items
                         .iter()
                         .filter(|item| {
@@ -903,13 +984,15 @@ fn inspect(args: &Value, cx: &mut Cx) -> Result<Value> {
                         row.as_object_mut().unwrap().remove("sort");
                     }
                     let total = rows.len();
-                    Ok(
-                        json!({"kind": kind, "path": path, "prefix": prefix, "total": total,
-                              "truncated": total > max,
-                              "items": rows.into_iter().take(max).collect::<Vec<_>>()}),
-                    )
+                    json!({"kind": kind, "path": path, "prefix": prefix, "total": total,
+                           "truncated": total > max,
+                           "items": rows.into_iter().take(max).collect::<Vec<_>>()})
                 }
+            };
+            if let Some(name) = at.name {
+                found["at"] = name;
             }
+            Ok(found)
         }
         "inlay_hints" => {
             let (first, last) = line_window(args, &text)?;
@@ -1132,11 +1215,11 @@ fn edit_rows(cx: &Cx, map: &BTreeMap<String, Vec<TextEdit>>) -> Vec<Value> {
 fn apply_edit(cx: &mut Cx, map: &BTreeMap<String, Vec<TextEdit>>) -> Result<Value> {
     let mut batch = Vec::with_capacity(map.len());
     for (path, edits) in map {
-        let doc = doc(cx.docs, path)?;
+        let doc = cx.docs.script(path)?;
         let new_text = apply_text_edits(&doc.text, edits)?;
         batch.push(BatchEntry {
             instance_path: path.clone(),
-            expected_digest: Some(doc.digest.clone()),
+            expected_digest: Some(cx.docs.stored_digest(path, doc).to_string()),
             new_text,
             create: None,
         });
@@ -1200,7 +1283,7 @@ fn edit(args: &Value, cx: &mut Cx) -> Result<Value> {
         }
         return Ok(out);
     }
-    let text = doc(cx.docs, &at.path)?.text.clone();
+    let text = cx.docs.script(&at.path)?.text.clone();
     let end = match (usize_arg(args, "end_line"), usize_arg(args, "end_column")) {
         (Some(l), Some(c)) => {
             let (l, c) = paths::to_lsp(&text, l, c)?;

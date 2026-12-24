@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod drafts;
 mod pair;
 
 const LIMIT: u64 = 8 * 1024 * 1024;
@@ -32,6 +33,7 @@ struct Args {
 #[derive(Subcommand)]
 enum Mode {
     Diff {
+        /// Repository path, or with --drafts an instance path at or above the scripts.
         #[arg(long = "path", required_unless_present_any = ["studio", "left"])]
         paths: Vec<String>,
         #[arg(long, default_value = "HEAD")]
@@ -39,8 +41,11 @@ enum Mode {
         #[arg(long, conflicts_with = "studio")]
         overlap: bool,
         /// Compare a Studio place's scripts with the baseline the broker holds in memory.
-        #[arg(long, conflicts_with = "paths")]
+        #[arg(long)]
         studio: bool,
+        /// Compare editor drafts with stored source instead, with --studio.
+        #[arg(long, requires = "studio", conflicts_with = "key")]
+        drafts: bool,
         /// Place name from the AGENTS.md places block, with --studio.
         #[arg(long, requires = "studio")]
         place: Option<String>,
@@ -672,6 +677,7 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
         base,
         overlap,
         studio,
+        drafts,
         place,
         key,
         left,
@@ -681,7 +687,15 @@ fn inspect(args: &Args) -> Result<(Value, i32)> {
     if let (Some(left), Some(right)) = (left, right) {
         return Ok((pair::compare(&root, left, right, *tokens, args.max_chars)?, 0));
     }
+    if *drafts {
+        let (report, resolved) =
+            drafts::compare(&root, place.as_deref(), paths, args.max_chars)?;
+        return Ok((report, if resolved { 0 } else { 2 }));
+    }
     if *studio {
+        if !paths.is_empty() {
+            bail!("--path goes with --studio only when --drafts is set")
+        }
         // Script text stays in memory: the result goes to stdout and no pack is cached.
         let key = key.clone().unwrap_or_else(crate::lsp::session_key);
         let mut report = crate::lsp::changes(&root, &key, place.as_deref())?;

@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod screen;
+
 pub(crate) const MCP_REMEDY: &str =
     "Restart Roblox Studio, open the project place, enable MCP, then retry.";
 /// `execute_luau` cuts returns past 100,000 characters and appends this marker.
@@ -544,22 +546,53 @@ impl StudioRpc {
     /// Reads every script in `scope` into memory. Texts already in `cache` (by digest) are
     /// not fetched again; fetched texts are added to it. The Studio slot is cleared on return.
     pub fn read_sources(&mut self, scope: &Scope, cache: &mut SourceCache) -> Result<SourceSet> {
+        Ok(self.read_texts(scope, cache, false)?.set)
+    }
+
+    /// `read_sources` for the text the script editor shows: an open draft where one differs from
+    /// the stored source. Scripts whose text is not UTF-8 are left out.
+    pub fn read_editor(&mut self, scope: &Scope, cache: &mut SourceCache) -> Result<EditorRead> {
+        self.read_texts(scope, cache, true)
+    }
+
+    fn read_texts(
+        &mut self,
+        scope: &Scope,
+        cache: &mut SourceCache,
+        editor: bool,
+    ) -> Result<EditorRead> {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let result = self.read_slot(&id, scope, cache);
+        let result = self.read_slot(&id, scope, cache, editor);
         let cleared = self.read_exec(json!({"op": "clear", "id": id}));
-        let set = result?;
+        let read = result?;
         cleared?;
-        Ok(set)
+        Ok(read)
     }
 
     /// Current digests of the scripts at each escaped instance path, without fetching any text.
     /// A path that names several same-named scripts lists each digest; one that names no script
     /// maps to an empty list. Up to 128 paths go in each read call.
     pub fn read_digests(&mut self, paths: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
+        self.digest_rows(paths, false)
+    }
+
+    /// `read_digests` over the text each script's editor shows, uncommitted drafts included.
+    pub fn read_editor_digests(
+        &mut self,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, Vec<String>>> {
+        self.digest_rows(paths, true)
+    }
+
+    fn digest_rows(
+        &mut self,
+        paths: &[String],
+        editor: bool,
+    ) -> Result<BTreeMap<String, Vec<String>>> {
         let wanted: Vec<&String> = paths.iter().collect::<BTreeSet<_>>().into_iter().collect();
         let mut out = BTreeMap::new();
         for chunk in wanted.chunks(128) {
-            let reply = self.read_exec(json!({"op": "digests", "paths": chunk}))?;
+            let reply = self.read_exec(json!({"op": "digests", "paths": chunk, "editor": editor}))?;
             for row in reply["paths"].as_array().into_iter().flatten() {
                 let (Some(path), Some(found)) = (row[0].as_str(), row[1].as_array()) else {
                     bail!("studio-read-unparseable: malformed digest row")
@@ -583,9 +616,17 @@ impl StudioRpc {
         Ok(out)
     }
 
-    fn read_slot(&mut self, id: &str, scope: &Scope, cache: &mut SourceCache) -> Result<SourceSet> {
+    fn read_slot(
+        &mut self,
+        id: &str,
+        scope: &Scope,
+        cache: &mut SourceCache,
+        editor: bool,
+    ) -> Result<EditorRead> {
         let budget = self.limits.page_bytes;
-        let start = self.read_exec(json!({"op": "start", "id": id, "roots": scope.roots()}))?;
+        let start = self.read_exec(
+            json!({"op": "start", "id": id, "roots": scope.roots(), "editor": editor}),
+        )?;
         let place_id = start["place_id"]
             .as_u64()
             .ok_or_else(|| anyhow!("studio-read-unparseable: start returned no place_id"))?;
@@ -612,14 +653,15 @@ impl StudioRpc {
             "studio-read-incomplete: index has {} of {count} rows",
             rows.len()
         );
-        let invalid: Vec<&str> = rows
-            .iter()
-            .filter(|r| !r.utf8)
-            .map(|r| r.path.as_str())
-            .collect();
-        if !invalid.is_empty() {
-            bail!("studio-read-invalid-utf8: {}", invalid.join(", "))
+        let (rows, broken): (Vec<IndexRow>, Vec<IndexRow>) = rows.into_iter().partition(|r| r.utf8);
+        if !editor && !broken.is_empty() {
+            let paths: Vec<&str> = broken.iter().map(|r| r.path.as_str()).collect();
+            bail!("studio-read-invalid-utf8: {}", paths.join(", "))
         }
+        let drafts = rows
+            .iter()
+            .filter_map(|r| Some((r.path.clone(), r.stored.clone()?)))
+            .collect();
         let wanted: Vec<&str> = rows
             .iter()
             .map(|r| r.digest.as_str())
@@ -680,7 +722,10 @@ impl StudioRpc {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(SourceSet { place_id, entries })
+        Ok(EditorRead {
+            set: SourceSet { place_id, entries },
+            drafts,
+        })
     }
 
     /// Applies `batch` in one stopped-Edit commit call. Studio checks every expected digest
@@ -975,12 +1020,21 @@ impl Drop for StudioRpc {
     }
 }
 
+/// Scripts as the script editor shows them.
+pub struct EditorRead {
+    pub set: SourceSet,
+    /// Stored source digest of each script whose text is an open draft.
+    pub drafts: BTreeMap<String, String>,
+}
+
 struct IndexRow {
     path: String,
     class: String,
     run_context: Option<String>,
     digest: String,
     utf8: bool,
+    /// Digest of the stored source when `digest` is a draft's.
+    stored: Option<String>,
 }
 
 impl IndexRow {
@@ -1003,6 +1057,7 @@ impl IndexRow {
             run_context: row[2].as_str().map(str::to_string),
             digest: digest.into(),
             utf8,
+            stored: row[5].as_str().map(str::to_string),
         })
     }
 }

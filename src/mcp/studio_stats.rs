@@ -107,7 +107,7 @@ mod tests {
             assert_eq!(report["place_id"], "42");
             assert_eq!(row["total_mb"], 125);
             assert_eq!(row["instance_count"], 15);
-            assert_eq!(row["physics_step_ms"], 3);
+            assert_eq!(row["physics_step_with_scripts_ms"], 3);
             if tracking {
                 assert_eq!(row["tags_mb"]["LuaHeap"], 7);
                 assert_eq!(row["frame_ms"], 18);

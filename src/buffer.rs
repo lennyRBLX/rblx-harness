@@ -1,5 +1,5 @@
+//! Decodes test buffers, summarizes their results and compares their timings.
 use anyhow::{anyhow, bail, Result};
-use clap::Parser;
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -8,9 +8,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
-    ffi::OsString,
-    fs,
-    path::PathBuf,
     sync::LazyLock,
 };
 
@@ -18,6 +15,8 @@ pub const LIMIT: usize = 65536;
 const V1_CHUNK: usize = 512;
 const V2_CHUNK: usize = 8192;
 const MAX_INTEGER: u64 = (1u64 << 53) - 1;
+const FAILURE_LIMIT: usize = 32;
+const CASE_LIMIT: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metric {
@@ -38,11 +37,35 @@ pub struct Metric {
 pub struct SourceDigest {
     pub instance: String,
     pub digest: String,
+    /// The module ran from an editor draft that differed from its stored text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
 }
+/// One recorded failure. `name` is a Jest test's full name or a suite's path.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Failure {
     pub id: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+/// One Runner case: the rates it ran at, its frame-rate target and its check counts. Checks of
+/// an `unrun` case are not in the run's totals.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Case {
+    pub id: String,
+    pub status: String,
+    pub frame_rate: Option<f64>,
+    pub worst_rate: Option<f64>,
+    pub physics_rate: Option<f64>,
+    pub ping_ms: Option<f64>,
+    pub target: Option<f64>,
+    pub tolerance: Option<f64>,
+    pub passed: u64,
+    pub failed: u64,
+}
+fn stored_text() -> String {
+    "stored".into()
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BufferResult {
@@ -52,9 +75,14 @@ pub struct BufferResult {
     pub failed: u64,
     pub skipped: u64,
     pub reason: String,
+    /// Which text the run loaded: `stored`, or `editor` when drafts were on.
+    #[serde(default = "stored_text")]
+    pub text: String,
     pub metrics: Vec<Metric>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<Failure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<Case>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<SourceDigest>,
 }
@@ -89,6 +117,19 @@ fn integer(s: &str, min: u64) -> Result<u64> {
         bail!("integer out of range")
     }
     Ok(n)
+}
+/// A `C` row rate: up to six digits and one decimal, or `-` when the run could not read it.
+fn rate(s: &str) -> Result<Option<f64>> {
+    if s == "-" {
+        return Ok(None);
+    }
+    let (whole, tenth) = s.split_once('.').ok_or_else(|| anyhow!("invalid rate"))?;
+    if whole.len() > 6 || tenth.len() != 1 {
+        bail!("invalid rate")
+    }
+    integer(whole, 0)?;
+    integer(tenth, 0)?;
+    Ok(Some(s.parse()?))
 }
 fn reason(s: &str) -> Result<&str> {
     if s.len() > 160 || s.chars().any(|c| c.is_control() || c == '|') {
@@ -154,8 +195,10 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
         failed: integer(r[4], 0)?,
         skipped: integer(r[5], 0)?,
         reason: reason(r[6])?.into(),
+        text: stored_text(),
         metrics: Vec::new(),
         failures: Vec::new(),
+        cases: Vec::new(),
         sources: Vec::new(),
     };
     if result.status == "pass" && (result.failed != 0 || result.passed == 0) {
@@ -167,9 +210,9 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
     let mut groups: HashMap<(String, String, String), usize> = HashMap::new();
     for line in &rows[2..] {
         let r: Vec<_> = line.split('\t').collect();
-        if r[0] == "F" && v2 && r.len() == 3 {
+        if r[0] == "F" && v2 && matches!(r.len(), 3 | 4) {
             if result.status == "pass"
-                || result.failures.len() >= 16
+                || result.failures.len() >= FAILURE_LIMIT
                 || result.failures.len() as u64 >= result.failed
             {
                 bail!("invalid failure detail count")
@@ -177,7 +220,36 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
             result.failures.push(Failure {
                 id: token(r[1])?.into(),
                 reason: reason(r[2])?.into(),
+                name: r.get(3).map(|n| reason(n)).transpose()?.map(str::to_string),
             });
+        } else if v2 && r == ["T", "editor"] {
+            result.text = "editor".into();
+        } else if r[0] == "C" && v2 && r.len() == 11 {
+            let case = Case {
+                id: token(r[1])?.into(),
+                status: r[2].into(),
+                frame_rate: rate(r[3])?,
+                worst_rate: rate(r[4])?,
+                physics_rate: rate(r[5])?,
+                ping_ms: rate(r[6])?,
+                target: rate(r[7])?,
+                tolerance: rate(r[8])?,
+                passed: integer(r[9], 0)?,
+                failed: integer(r[10], 0)?,
+            };
+            let consistent = match case.status.as_str() {
+                "pass" => case.failed == 0,
+                "fail" => case.failed > 0 && result.status != "pass",
+                "unrun" => result.status != "pass",
+                _ => false,
+            };
+            if !consistent || case.target.is_some() != case.tolerance.is_some() {
+                bail!("invalid case")
+            }
+            if result.cases.len() >= CASE_LIMIT {
+                bail!("case limit")
+            }
+            result.cases.push(case);
         } else if r[0] == "M" && r.len() == 11 {
             let method = token(r[1])?;
             let workload = token(r[2])?;
@@ -252,7 +324,9 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
             }
         } else if r[0] == "S" {
             use crate::source_digest::{valid_digest, valid_digest_body, DIGEST_TAG};
-            let (instance, digest) = match r.as_slice() {
+            let draft = v2 && r.len() == 5 && r[4] == "draft" && result.text == "editor";
+            let fields = if draft { &r[..4] } else { &r[..] };
+            let (instance, digest) = match fields {
                 ["S", path, digest] if !v2 && valid_digest(digest) => {
                     (path.to_string(), digest.to_string())
                 }
@@ -282,7 +356,11 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
             if result.sources.len() >= 128 {
                 bail!("source digest limit")
             }
-            result.sources.push(SourceDigest { instance, digest });
+            result.sources.push(SourceDigest {
+                instance,
+                digest,
+                draft,
+            });
         } else {
             bail!("unsupported payload row")
         }
@@ -575,6 +653,41 @@ impl Collector {
         Ok(out)
     }
 }
+/// Compare the decoded runs' recorded digests with Studio, using editor text for a run that
+/// loaded it.
+pub fn freshness(
+    rpc: &mut crate::studio_link::StudioRpc,
+    records: &[Record],
+) -> Result<Value> {
+    let recorded: Vec<(String, String)> = records
+        .iter()
+        .flat_map(|r| r.result.sources.iter())
+        .map(|s| (s.instance.clone(), s.digest.clone()))
+        .collect();
+    if records.iter().any(|r| r.result.text == "editor") {
+        crate::source_digest::editor_freshness(rpc, &recorded)
+    } else {
+        crate::source_digest::studio_freshness(rpc, &recorded)
+    }
+}
+/// One `CASE|` display row; rates the run could not read are left out.
+fn case_row(case: &Case) -> String {
+    let mut row = format!("CASE|{}|{}", case.id, case.status);
+    for (name, value, unit) in [
+        ("frame_rate", case.frame_rate, ""),
+        ("worst_second", case.worst_rate, ""),
+        ("target", case.target, ""),
+        ("tolerance", case.tolerance, ""),
+        ("physics_rate", case.physics_rate, ""),
+        ("ping", case.ping_ms, "ms"),
+    ] {
+        if let Some(value) = value {
+            row.push_str(&format!("|{name}={value}{unit}"));
+        }
+    }
+    row.push_str(&format!("|passed={} failed={}", case.passed, case.failed));
+    row
+}
 pub fn summary(records: &[Record]) -> String {
     use std::fmt::Write;
 
@@ -595,6 +708,30 @@ pub fn summary(records: &[Record]) -> String {
             write!(header, "|{}", v.reason).unwrap();
         }
         out.push(header);
+        if v.text != "stored" {
+            let drafts: Vec<_> = v
+                .sources
+                .iter()
+                .filter(|s| s.draft)
+                .map(|s| s.instance.as_str())
+                .collect();
+            let mut row = format!("TEXT|{}|drafts={}", v.text, drafts.len());
+            if !drafts.is_empty() {
+                write!(row, "|{}", drafts.join(",")).unwrap();
+            }
+            out.push(row);
+        }
+        for failure in &v.failures {
+            let name = failure.name.as_deref().unwrap_or(&failure.id);
+            out.push(format!("FAILED|{name}|{}", failure.reason));
+        }
+        let listed = v.failures.len() as u64;
+        if listed > 0 && v.failed > listed {
+            out.push(format!("FAILED|{} more not listed", v.failed - listed));
+        }
+        for case in &v.cases {
+            out.push(case_row(case));
+        }
         for m in &v.metrics {
             let mut row = format!(
                 "{}/{}|{}|average={:.3}ms|count={}|max={:.3}ms",
@@ -759,98 +896,4 @@ pub(crate) fn compare_evidence(
         serde_json::json!({"status": "measured", "controls": controls, "band": "max minus min of the baseline and control averages; a delta inside it is within noise"})
     };
     Ok(serde_json::json!({"groups": groups, "noise": noise, "timing_models": models, "limits": limits}))
-}
-
-pub fn historical(text: &str) -> Result<Vec<Value>> {
-    let stripped = text.trim();
-    let rows: Vec<Value> = if stripped.starts_with('{') {
-        vec![serde_json::from_str(stripped)?]
-    } else {
-        text.lines()
-            .filter_map(|line| line.split_once("TEST|").map(|(_, v)| v))
-            .map(|v| serde_json::from_str(v).map_err(Into::into))
-            .collect::<Result<_>>()?
-    };
-    if rows.len() > 64 {
-        bail!("historical result limit")
-    }
-    for value in &rows {
-        let obj = value
-            .as_object()
-            .ok_or_else(|| anyhow!("unsupported historical result"))?;
-        let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
-        if !["pass", "fail", "unrun"].contains(&status) {
-            bail!("unsupported historical result")
-        }
-        let mut counts = [0u64; 3];
-        for (i, key) in ["passed", "failed", "skipped"].iter().enumerate() {
-            let v = obj.get(*key).ok_or_else(|| anyhow!("'{key}'"))?;
-            let s = match v {
-                Value::String(s) => s.clone(),
-                _ => v.to_string(),
-            };
-            counts[i] = integer(&s, 0)?;
-        }
-        if status == "pass" && (counts[0] == 0 || counts[1] != 0) {
-            bail!("invalid historical pass")
-        }
-    }
-    if rows.is_empty() {
-        bail!("missing historical results")
-    }
-    Ok(rows)
-}
-
-#[derive(Parser)]
-#[command(about = "Summarize historical TEST JSON.")]
-struct Args {
-    input: PathBuf,
-    #[arg(long, required = true)]
-    historical: bool,
-}
-pub fn run(args: &[OsString]) -> Result<i32> {
-    let mut argv = vec![OsString::from("harness profile results")];
-    argv.extend_from_slice(args);
-    let a = match Args::try_parse_from(argv) {
-        Ok(a) => a,
-        Err(e) => {
-            let code = if e.use_stderr() { 2 } else { 0 };
-            e.print()?;
-            return Ok(code);
-        }
-    };
-    let action = (|| -> Result<i32> {
-        let text = fs::read_to_string(&a.input)?;
-        let rows = historical(&text)?;
-        for r in &rows {
-            let repr = |key: &str| match &r[key] {
-                Value::String(s) => s.clone(),
-                v => v.to_string(),
-            };
-            let suffix = match r.get("reason") {
-                Some(Value::String(s)) if !s.is_empty() => format!("|{}", reason(s)?),
-                _ => String::new(),
-            };
-            println!(
-                "HISTORICAL|legacy-status={}|passed={} failed={} skipped={}{}",
-                repr("status"),
-                repr("passed"),
-                repr("failed"),
-                repr("skipped"),
-                suffix
-            );
-        }
-        Ok(if rows.iter().all(|r| r["status"] == "pass") {
-            0
-        } else {
-            2
-        })
-    })();
-    match action {
-        Ok(code) => Ok(code),
-        Err(e) => {
-            println!("RESULT|rejected|{e}");
-            Ok(2)
-        }
-    }
 }

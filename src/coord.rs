@@ -1,7 +1,9 @@
-use anyhow::{anyhow, bail, Context, Result};
+//! Leases that reserve file and Studio scopes for one agent across worktrees and projects.
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Parser;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs,
@@ -27,7 +29,7 @@ struct Args {
     #[arg(long = "place-id", requires = "instances")]
     place_id: Option<u64>,
     /// Instance-path scope in that place, such as ServerScriptService/Services/Shop. Studio
-    /// scopes conflict across every worktree, because the place is shared.
+    /// scopes conflict across every project and worktree, because the place is shared.
     #[arg(long = "instance", requires = "place_id")]
     instances: Vec<String>,
     /// Reserve the right to drive Studio: play, input and opening or closing places. One owner
@@ -46,19 +48,33 @@ struct Args {
     base: String,
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+/// Runs Git in `root`. `None` means that no Git repository holds the folder.
+fn git(root: &Path, args: &[&str]) -> Result<Option<String>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()?;
-    if !out.status.success() {
-        bail!("git failed")
+        .env("LC_ALL", "C")
+        .output()
+        .context("cannot run git")?;
+    if out.status.success() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        return Ok(Some(text.trim_end_matches('\n').to_owned()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .trim_end_matches('\n')
-        .to_owned())
+    let error = String::from_utf8_lossy(&out.stderr);
+    if error.contains("not a git repository (or any") {
+        return Ok(None);
+    }
+    bail!("git {}: {}", args.join(" "), error.trim())
+}
+/// The folder whose leases an agent in `dir` holds: its Git worktree root, or its project root
+/// outside Git.
+fn lease_root(dir: &Path) -> Result<PathBuf> {
+    match git(dir, &["rev-parse", "--show-toplevel"])? {
+        Some(top) => resolve(Path::new(&top)),
+        None => Ok(crate::find_root(dir)),
+    }
 }
 fn expand(path: &Path) -> PathBuf {
     if let Ok(rest) = path.strip_prefix("~") {
@@ -97,7 +113,7 @@ fn identity(s: &str) -> Result<()> {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_./:-".contains(&c))
     {
-        bail!("invalid owner")
+        bail!("invalid owner {s:?}: pass --owner with 1-160 letters, digits or _ . / : -")
     }
     Ok(())
 }
@@ -127,7 +143,7 @@ fn resolve_instances(root: &Path, place_id: Option<u64>, instances: &[String]) -
     let mut out = Vec::new();
     for spec in instances {
         // A malformed path is an invalid request; only an unresolved dot path is `refused`.
-        match parse_spec(spec).map_err(|_| anyhow!("invalid instance path"))? {
+        match parse_spec(spec).with_context(|| format!("invalid instance path {spec:?}"))? {
             PathSpec::Exact(path) => out.push(path),
             PathSpec::Dotted(_) => {
                 let places =
@@ -164,14 +180,15 @@ fn studio_scopes(place_id: Option<u64>, instances: &[String]) -> Result<Vec<Stri
             || path.chars().count() > 4096
             || path.split('/').any(|s| s.is_empty() || s == "..")
         {
-            bail!("instance scope must be a `/`-joined instance path")
+            bail!("invalid instance path {path:?}: join nonempty names with `/`")
         }
         result.push(format!("{STUDIO}{}/{path}", place_id.unwrap_or(0)));
     }
     Ok(result)
 }
 
-/// File scopes compare within one worktree; Studio scopes compare across all of them.
+/// File scopes compare within one worktree; Studio scopes compare across all of them and across
+/// projects.
 fn clashes(lease: &Lease, root: &str, paths: &[String]) -> bool {
     let split = |p: &[String]| -> (Vec<String>, Vec<String>) {
         p.iter().cloned().partition(|s| !s.starts_with(STUDIO))
@@ -190,10 +207,12 @@ fn scopes(root: &Path, paths: &[String]) -> Result<Vec<String>> {
             || p.is_absolute()
             || p.components().any(|c| c == Component::ParentDir)
         {
-            bail!("scope must be repo-relative")
+            bail!("invalid scope {name:?}: use a project-relative path without `..`")
         }
         let absolute = resolve(&root.join(p))?;
-        let rel = absolute.strip_prefix(root).context("outside root")?;
+        let rel = absolute
+            .strip_prefix(root)
+            .with_context(|| format!("scope {name:?} resolves outside {}", root.display()))?;
         let name = if rel.as_os_str().is_empty() {
             ".".to_owned()
         } else {
@@ -207,7 +226,7 @@ fn scopes(root: &Path, paths: &[String]) -> Result<Vec<String>> {
     result.sort();
     result.dedup();
     if result.is_empty() || result.len() > 100 {
-        bail!("provide 1..100 scopes")
+        bail!("name 1 to 100 scopes with --path, --instance or --drive")
     }
     Ok(result)
 }
@@ -247,56 +266,95 @@ struct Lease {
     pid: Option<i64>,
     expires: f64,
 }
-fn open(root: &Path, create: bool) -> Result<Option<Connection>> {
-    let top = resolve(Path::new(&git(root, &["rev-parse", "--show-toplevel"])?))?;
-    if top != root {
-        bail!("coord requires worktree root")
-    }
+/// Every store's leases on Studio places, so that they conflict across projects.
+const SHARED: &str = "shared.studio_leases";
+const TABLES: &str = "CREATE TABLE IF NOT EXISTS leases (lease INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT UNIQUE NOT NULL, parent TEXT, worktree TEXT NOT NULL, paths TEXT NOT NULL, pid INTEGER, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS shared.studio_leases (store TEXT NOT NULL, lease INTEGER NOT NULL, owner TEXT NOT NULL, parent TEXT, worktree TEXT NOT NULL, paths TEXT NOT NULL, pid INTEGER, expires REAL NOT NULL, PRIMARY KEY (store, lease));";
+
+fn cache_dir() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("the home folder is unavailable")?;
+    Ok(home.join(".cache/harness/coord"))
+}
+/// The lease store for `root`: in Git's common directory, which its worktrees share, or under
+/// `~/.cache/harness/coord/` by project root when no Git repository holds it.
+fn store_path(root: &Path) -> Result<PathBuf> {
+    let Some(top) = git(root, &["rev-parse", "--show-toplevel"])? else {
+        let key = hex::encode(Sha256::digest(root.to_string_lossy().as_bytes()));
+        return Ok(cache_dir()?.join(format!("{}.sqlite3", &key[..12])));
+    };
+    let top = resolve(Path::new(&top))?;
+    ensure!(
+        top == root,
+        "{} is not a Git worktree root; pass --root {}",
+        root.display(),
+        top.display()
+    );
     let common = git(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let path = PathBuf::from(common).join("harness/coord.sqlite3");
-    if !path.exists() && !create {
-        return Ok(None);
-    }
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
-        || fs::symlink_metadata(path.parent().unwrap()).is_ok_and(|m| m.file_type().is_symlink())
-    {
-        bail!("state symlink")
-    }
-    if !path.parent().unwrap().exists() {
-        fs::create_dir_all(path.parent().unwrap())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    let db = Connection::open(&path)?;
-    db.busy_timeout(Duration::from_secs(1))?;
-    if create {
-        db.execute_batch("CREATE TABLE IF NOT EXISTS leases (lease INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT UNIQUE NOT NULL, parent TEXT, worktree TEXT NOT NULL, paths TEXT NOT NULL, pid INTEGER, expires REAL NOT NULL)")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        }
-    }
-    Ok(Some(db))
+    )?
+    .context("Git's common directory is unavailable")?;
+    Ok(PathBuf::from(common).join("harness/coord.sqlite3"))
 }
-fn load(db: &Connection) -> Result<Vec<Lease>> {
-    let mut stmt = db.prepare("SELECT * FROM leases LIMIT 1001")?;
-    let mut columns = stmt.column_names();
-    columns.sort_unstable();
-    if columns
-        != [
-            "expires", "lease", "owner", "parent", "paths", "pid", "worktree",
-        ]
-    {
-        bail!("invalid schema")
+/// The database file to open for `path`, made ready when `create` is set. A file that does not
+/// exist yet reads as an empty database in memory.
+fn database(path: &Path, create: bool) -> Result<PathBuf> {
+    let dir = path.parent().context("the lease store has no folder")?;
+    for part in [path, dir] {
+        if fs::symlink_metadata(part).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("the lease store {} is a symlink", part.display())
+        }
     }
-    let mut rows = stmt.query([])?;
+    if path.exists() {
+        return Ok(path.to_path_buf());
+    }
+    if !create {
+        return Ok(PathBuf::from(":memory:"));
+    }
+    if !dir.exists() {
+        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(path.to_path_buf())
+}
+/// Opens the lease store for `root` with the shared Studio leases attached. Returns the
+/// connection and the store's name in the shared table.
+fn open(root: &Path, create: bool) -> Result<(Connection, String)> {
+    let path = store_path(root)?;
+    let shared = cache_dir()?.join("studio.sqlite3");
+    let db = Connection::open(database(&path, create)?)
+        .with_context(|| format!("cannot open the lease store {}", path.display()))?;
+    db.busy_timeout(Duration::from_secs(1))?;
+    db.execute(
+        "ATTACH DATABASE ? AS shared",
+        [database(&shared, create)?.to_string_lossy()],
+    )
+    .with_context(|| format!("cannot open the lease store {}", shared.display()))?;
+    db.execute_batch(TABLES)?;
+    #[cfg(unix)]
+    if create {
+        use std::os::unix::fs::PermissionsExt;
+        for file in [&path, &shared] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok((db, path.to_string_lossy().into_owned()))
+}
+/// Reads this store's leases, or with `except` the shared leases of every other store. Leases
+/// whose process died are dropped.
+fn load(db: &Connection, except: Option<&str>) -> Result<Vec<Lease>> {
+    let (table, filter) = match except {
+        Some(_) => (SHARED, "store <> ?1"),
+        None => ("leases", "?1 IS NULL"),
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT lease, owner, parent, worktree, paths, pid, expires FROM {table} WHERE {filter} LIMIT 1001"
+    ))?;
+    let mut rows = stmt.query([except])?;
     let mut out = Vec::new();
     let mut dead = Vec::new();
     while let Some(r) = rows.next()? {
@@ -320,7 +378,7 @@ fn load(db: &Connection) -> Result<Vec<Lease>> {
                     || Path::new(p).components().any(|c| c == Component::ParentDir)
             })
         {
-            bail!("invalid stored lease")
+            bail!("the stored lease {id} of {owner} is invalid")
         }
         identity(&owner)?;
         if let Some(p) = &parent {
@@ -328,10 +386,10 @@ fn load(db: &Connection) -> Result<Vec<Lease>> {
         }
         if let Some(p) = pid {
             if !(1..(1i64 << 31)).contains(&p) {
-                bail!("invalid pid")
+                bail!("the stored lease {id} of {owner} has an invalid pid")
             }
             if !alive(p) {
-                dead.push(id);
+                dead.push(p);
                 continue;
             }
         }
@@ -345,22 +403,86 @@ fn load(db: &Connection) -> Result<Vec<Lease>> {
             expires,
         });
         if out.len() + dead.len() > 1000 {
-            bail!("owner limit")
+            bail!("the lease store holds more than 1000 leases")
         }
     }
     drop(rows);
     drop(stmt);
-    for id in dead {
-        db.execute("DELETE FROM leases WHERE lease=?", [id])?;
+    for pid in dead {
+        db.execute(&format!("DELETE FROM {table} WHERE pid=?"), [pid])?;
     }
     Ok(out)
 }
+/// Reads the Studio leases of every other store. Leases of a store whose file is gone are dropped.
+fn load_shared(db: &Connection, store: &str) -> Result<Vec<Lease>> {
+    let stores: Vec<String> = db
+        .prepare(&format!("SELECT DISTINCT store FROM {SHARED}"))?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for gone in stores.iter().filter(|s| !Path::new(s).exists()) {
+        db.execute(&format!("DELETE FROM {SHARED} WHERE store=?"), [gone])?;
+    }
+    load(db, Some(store))
+}
+/// Rewrites this store's rows in the shared table from its leases that name a Studio place.
+/// The drive scope names none, so it stays within the store.
+fn publish(db: &Connection, store: &str) -> Result<()> {
+    db.execute(&format!("DELETE FROM {SHARED} WHERE store=?"), [store])?;
+    for lease in load(db, None)? {
+        let places: Vec<&String> = lease
+            .paths
+            .iter()
+            .filter(|p| p.starts_with(STUDIO) && *p != DRIVE)
+            .collect();
+        if places.is_empty() {
+            continue;
+        }
+        db.execute(
+            &format!("INSERT INTO {SHARED} (store,lease,owner,parent,worktree,paths,pid,expires) VALUES (?,?,?,?,?,?,?,?)"),
+            params![
+                store,
+                lease.id,
+                lease.owner,
+                lease.parent,
+                lease.worktree,
+                serde_json::to_string(&places)?,
+                lease.pid,
+                lease.expires
+            ],
+        )?;
+    }
+    Ok(())
+}
+/// The answer for scopes that `held` leases cover: the owners, and who holds what until when.
+/// An expired lease makes the state unknown, because its owner may still be writing.
+fn held_by(held: &[&Lease], now: f64) -> Value {
+    let expired = held.iter().any(|r| r.expires <= now);
+    let causes: Vec<String> = held
+        .iter()
+        .take(10)
+        .map(|r| {
+            let left = (r.expires - now).round() as i64;
+            let time = if r.expires <= now {
+                format!("expired {} s ago and was not ended", -left)
+            } else {
+                format!("expires in {left} s")
+            };
+            format!("{} holds {} from {}; its lease {time}", r.owner, r.paths.join(", "), r.worktree)
+        })
+        .collect();
+    json!({
+        "state": if expired {"unknown"} else {"busy"},
+        "owners": held.iter().take(10).map(|r| &r.owner).collect::<Vec<_>>(),
+        "omitted": held.len().saturating_sub(10),
+        "error": causes.join(". "),
+    })
+}
 fn operate(args: &Args, root: &Path) -> Result<Value> {
     if args.overlap && args.action != "check" {
-        bail!("invalid overlap")
+        bail!("--overlap goes with check")
     }
     if args.lease.is_some_and(|x| x < 1) {
-        bail!("invalid lease")
+        bail!("--lease must be the number that begin returned")
     }
     let owner = args
         .owner
@@ -390,7 +512,7 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
         all.sort();
         all.dedup();
         if all.is_empty() || all.len() > 100 {
-            bail!("provide 1..100 scopes")
+            bail!("name 1 to 100 scopes with --path, --instance or --drive")
         }
         Some(all)
     } else {
@@ -404,29 +526,26 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
             identity(p)?;
         }
     }
-    if args.action == "begin"
-        && (owner == args.parent
-            || !(30..=3600).contains(&args.ttl)
-            || args
-                .pid
-                .is_some_and(|p| !(1..(1i64 << 31)).contains(&p) || !alive(p)))
-    {
-        bail!("invalid parent, expiry or process")
+    if args.action == "begin" {
+        ensure!(owner != args.parent, "--parent must differ from --owner");
+        ensure!(
+            (30..=3600).contains(&args.ttl),
+            "--ttl must be 30 to 3600 seconds"
+        );
+        if let Some(p) = args.pid {
+            ensure!(
+                (1..(1i64 << 31)).contains(&p) && alive(p),
+                "--pid {p} is not a running process"
+            );
+        }
     }
     if args.action == "end" && args.lease.is_none() {
-        bail!("end requires lease")
+        bail!("end needs --lease")
     }
-    let Some(mut db) = open(root, args.action == "begin")? else {
-        return Ok(if args.lease.is_some() && args.action == "check" {
-            json!({"state":"stale"})
-        } else if args.action == "end" {
-            json!({"state":"ended"})
-        } else {
-            json!({"state":"clear","owners":[],"omitted":0})
-        });
-    };
+    let (mut db, store) = open(root, args.action == "begin")?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut rows = load(&tx)?;
+    let mut rows = load(&tx, None)?;
+    let shared = load_shared(&tx, &store)?;
     let root = root.to_string_lossy();
     let now = now();
     purge_expired_drive(&tx, &mut rows, now)?;
@@ -435,15 +554,19 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
             let owner = owner.as_deref().unwrap();
             let paths = selected.as_ref().unwrap();
             let existing = rows.iter().find(|r| r.owner == owner);
-            if existing.is_some_and(|r| r.worktree != root || r.parent != args.parent) {
-                json!({"state":"stale"})
+            if let Some(r) = existing.filter(|r| r.worktree != root || r.parent != args.parent) {
+                json!({"state":"stale","error":format!(
+                    "{owner} already holds lease {} in {} with parent {}; end it there or pass another --owner",
+                    r.id, r.worktree, r.parent.as_deref().unwrap_or("none")
+                )})
             } else {
                 let busy: Vec<_> = rows
                     .iter()
+                    .chain(&shared)
                     .filter(|r| r.owner != owner && clashes(r, &root, paths))
                     .collect();
                 if !busy.is_empty() {
-                    json!({"state": if busy.iter().any(|r| r.expires <= now) {"unknown"} else {"busy"},"owners":busy.iter().take(10).map(|r| &r.owner).collect::<Vec<_>>(),"omitted":busy.len().saturating_sub(10)})
+                    held_by(&busy, now)
                 } else if let Some(r) = existing.filter(|r| r.paths == *paths && r.pid == args.pid)
                 {
                     tx.execute(
@@ -455,7 +578,7 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
                     if let Some(r) = existing {
                         tx.execute("DELETE FROM leases WHERE lease=?", [r.id])?;
                     } else if rows.len() >= 1000 {
-                        bail!("owner limit")
+                        bail!("the lease store holds 1000 leases; end some first")
                     }
                     tx.execute("INSERT INTO leases (owner,parent,worktree,paths,pid,expires) VALUES (?,?,?,?,?,?)", params![owner,args.parent,root.as_ref(),serde_json::to_string(paths)?,args.pid,now + args.ttl as f64])?;
                     json!({"state":"owned","lease":tx.last_insert_rowid()})
@@ -475,40 +598,55 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
                     .iter()
                     .find(|r| Some(&r.owner) == owner.as_ref() && r.id == id && r.worktree == root)
                 {
-                    None => json!({"state":"stale"}),
-                    Some(r)
-                        if selected.as_ref().is_some_and(|s| {
-                            s.iter().any(|p| {
+                    None => json!({"state":"stale","error":format!(
+                        "{} holds no lease {id} in {root}: it was ended or replaced, or its process died; begin again",
+                        owner.as_deref().unwrap_or("this owner")
+                    )}),
+                    Some(r) => {
+                        let outside: Vec<&str> = selected
+                            .iter()
+                            .flatten()
+                            .filter(|p| {
                                 !r.paths.iter().any(|scope| {
                                     scope == "."
-                                        || p == scope
+                                        || *p == scope
                                         || p.strip_prefix(scope).is_some_and(|x| x.starts_with('/'))
                                 })
                             })
-                        }) =>
-                    {
-                        json!({"state":"outsideScope"})
-                    }
-                    Some(_) => {
-                        tx.execute(
-                            "UPDATE leases SET expires=? WHERE lease=?",
-                            params![now + 300.0, id],
-                        )?;
-                        json!({"state":"owned","lease":id})
+                            .map(String::as_str)
+                            .collect();
+                        if outside.is_empty() {
+                            tx.execute(
+                                "UPDATE leases SET expires=? WHERE lease=?",
+                                params![now + 300.0, id],
+                            )?;
+                            json!({"state":"owned","lease":id})
+                        } else {
+                            json!({"state":"outsideScope","error":format!(
+                                "lease {id} covers {}, not {}; begin again with every scope",
+                                r.paths.join(", "), outside.join(", ")
+                            )})
+                        }
                     }
                 }
             } else {
                 let busy: Vec<_> = rows
                     .iter()
+                    .chain(&shared)
                     .filter(|r| match selected.as_ref() {
                         Some(p) => clashes(r, &root, p),
                         None => r.worktree == root,
                     })
                     .collect();
-                json!({"state":if busy.iter().any(|r| r.expires <= now) {"unknown"} else if busy.is_empty() {"clear"} else {"busy"},"owners":busy.iter().take(10).map(|r| &r.owner).collect::<Vec<_>>(),"omitted":busy.len().saturating_sub(10)})
+                if busy.is_empty() {
+                    json!({"state":"clear","owners":[],"omitted":0})
+                } else {
+                    held_by(&busy, now)
+                }
             }
         }
     };
+    publish(&tx, &store)?;
     tx.commit()?;
     Ok(result)
 }
@@ -518,30 +656,28 @@ fn hook() -> Result<()> {
         .take(1024 * 1024 + 1)
         .read_to_end(&mut input)?;
     if input.len() > 1024 * 1024 {
-        bail!("input limit")
+        bail!("the hook event is over 1 MiB")
     }
     let event: Value = serde_json::from_slice(&input)?;
-    let obj = event.as_object().context("invalid event")?;
+    let obj = event.as_object().context("the hook event is not a JSON object")?;
     let owner = match obj.get("hook_event_name").and_then(Value::as_str) {
         Some("SubagentStop") => obj.get("agent_id"),
         Some("SessionEnd") => obj.get("session_id"),
         _ => return Ok(()),
     }
     .and_then(Value::as_str)
-    .context("missing owner")?;
+    .context("the hook event names no agent")?;
     identity(owner)?;
     let cwd = resolve(Path::new(
         obj.get("cwd")
             .and_then(Value::as_str)
-            .context("missing cwd")?,
+            .context("the hook event names no cwd")?,
     ))?;
-    let root = resolve(Path::new(&git(&cwd, &["rev-parse", "--show-toplevel"])?))?;
-    if let Some(mut db) = open(&root, false)? {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        load(&tx)?;
-        tx.execute("WITH RECURSIVE ended(owner) AS (SELECT ? UNION SELECT leases.owner FROM leases JOIN ended ON leases.parent = ended.owner) DELETE FROM leases WHERE owner IN ended",[owner])?;
-        tx.commit()?;
-    }
+    let (mut db, store) = open(&lease_root(&cwd)?, false)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("WITH RECURSIVE ended(owner) AS (SELECT ? UNION SELECT leases.owner FROM leases JOIN ended ON leases.parent = ended.owner) DELETE FROM leases WHERE owner IN ended",[owner])?;
+    publish(&tx, &store)?;
+    tx.commit()?;
     Ok(())
 }
 /// Studio MCP tools that drive Studio: play, input, character movement and opening or closing
@@ -567,15 +703,13 @@ fn drive(root: &Path, event: &Value) -> Result<Option<String>> {
     let agent = ["agent_id", "session_id"]
         .iter()
         .find_map(|key| event[*key].as_str().filter(|v| !v.is_empty()))
-        .context("missing owner")?;
+        .context("the hook event names no agent")?;
     identity(agent)?;
     let owner = format!("{agent}:drive");
-    let top = resolve(Path::new(&git(root, &["rev-parse", "--show-toplevel"])?))?;
-    let Some(mut db) = open(&top, true)? else {
-        return Ok(None);
-    };
+    let top = lease_root(root)?;
+    let (mut db, _) = open(&top, true)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut rows = load(&tx)?;
+    let mut rows = load(&tx, None)?;
     let now = now();
     purge_expired_drive(&tx, &mut rows, now)?;
     let drive = [DRIVE.to_string()];
@@ -606,7 +740,7 @@ Its lease ends within {left} s, or when it stops. Do other work and retry later;
         }
         None => {
             if rows.len() >= 1000 {
-                bail!("owner limit")
+                bail!("the lease store holds 1000 leases; end some first")
             }
             tx.execute(
                 "INSERT INTO leases (owner,parent,worktree,paths,pid,expires) VALUES (?,?,?,?,?,?)",
@@ -641,7 +775,10 @@ pub fn drive_hook(root: &Path) -> Result<i32> {
             json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                 "permissionDecision": "deny", "permissionDecisionReason": reason}})
         ),
-        Err(_) => println!("{{\"systemMessage\": \"Studio drive lease unavailable\"}}"),
+        Err(error) => println!(
+            "{}",
+            json!({"systemMessage": format!("Studio drive lease unavailable: {error:#}")})
+        ),
     }
     Ok(0)
 }
@@ -667,14 +804,17 @@ fn studio_snapshot(root: &Path, args: &Args) -> Value {
     }
 }
 
+/// `harness coord …`: runs one lease request and prints its state as JSON.
 pub fn run(args: &[OsString]) -> Result<i32> {
     let args =
         Args::try_parse_from(std::iter::once(OsString::from("coord")).chain(args.iter().cloned()))?;
     if args.action == "hook" {
-        if hook().is_ok() {
-            println!("{{}}");
-        } else {
-            println!("{{\"systemMessage\": \"coord cleanup unavailable\"}}");
+        match hook() {
+            Ok(()) => println!("{{}}"),
+            Err(error) => println!(
+                "{}",
+                json!({"systemMessage": format!("coord cleanup unavailable: {error:#}")})
+            ),
         }
         return Ok(0);
     }
@@ -708,9 +848,10 @@ pub fn run(args: &[OsString]) -> Result<i32> {
             println!("{}", json!({"state": "refused", "error": error.to_string()}));
             Ok(2)
         }
-        Err(_) => {
+        Err(error) => {
             println!(
-                "{{\"state\": \"unknown\", \"error\": \"coord unavailable or invalid request\"}}"
+                "{}",
+                json!({"state": "unknown", "error": format!("{error:#}")})
             );
             Ok(2)
         }

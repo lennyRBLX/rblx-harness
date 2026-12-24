@@ -193,6 +193,63 @@ fn regions<T: PartialEq>(a: &[T], b: &[T]) -> Vec<(usize, usize, usize, usize)> 
     out
 }
 
+/// Characters of hunk text a report may still print.
+pub(super) struct Budget(usize);
+
+impl Budget {
+    /// A budget of `max_chars` characters.
+    pub(super) fn new(max_chars: usize) -> Self {
+        Self(max_chars)
+    }
+
+    /// The part of `text` that fits, and the number of characters cut.
+    fn clip(&mut self, text: &str) -> (String, usize) {
+        let kept: String = text.chars().take(self.0).collect();
+        let count = kept.chars().count();
+        self.0 -= count;
+        (kept, text.chars().count() - count)
+    }
+}
+
+/// The hunks of two line lists and what was left out of them.
+pub(super) struct LineHunks {
+    pub hunks: Vec<Value>,
+    pub found: usize,
+    pub omitted_hunks: usize,
+    pub omitted_chars: usize,
+}
+
+/// Compares two line lists whose first lines have the number `first`.
+pub(super) fn line_hunks<T: PartialEq + std::fmt::Display>(
+    a: &[T],
+    b: &[T],
+    first: usize,
+    budget: &mut Budget,
+) -> LineHunks {
+    let found = regions(a, b);
+    let mut omitted_chars = 0;
+    let mut hunks = Vec::new();
+    for &(a0, a1, b0, b1) in found.iter().take(HUNKS) {
+        let mut text = String::new();
+        for line in &a[a0..a1] {
+            text.push_str(&format!("-{line}\n"));
+        }
+        for line in &b[b0..b1] {
+            text.push_str(&format!("+{line}\n"));
+        }
+        let (diff, lost) = budget.clip(&text);
+        omitted_chars += lost;
+        hunks.push(json!({"left_line": a0 + first, "right_line": b0 + first,
+            "removed": a1 - a0, "added": b1 - b0, "diff": diff}));
+    }
+    LineHunks {
+        hunks,
+        found: found.len(),
+        omitted_hunks: found.len().saturating_sub(HUNKS),
+        omitted_chars,
+    }
+}
+
 fn side(spec: &str, text: &str) -> Value {
     json!({"source": spec, "sha256": hex::encode(Sha256::digest(text.as_bytes())),
            "lines": text.lines().count()})
@@ -210,14 +267,7 @@ pub(crate) fn compare(
     let mut report = json!({"schema": "harness-pair-diff-v1",
         "mode": if by_tokens { "tokens" } else { "lines" },
         "left": side(left, &a), "right": side(right, &b)});
-    let mut remaining = max_chars;
-    let mut clip = |text: String| -> (String, usize) {
-        let total = text.chars().count();
-        let kept: String = text.chars().take(remaining).collect();
-        remaining -= kept.chars().count();
-        let omitted = total - kept.chars().count();
-        (kept, omitted)
-    };
+    let mut budget = Budget::new(max_chars);
     let mut hunks = Vec::new();
     let mut omitted_chars = 0;
     let found = if by_tokens {
@@ -233,8 +283,8 @@ pub(crate) fn compare(
                 .map_or("1:1".to_string(), |t| format!("{}:{}", t.line, t.column))
         };
         for &(a0, a1, b0, b1) in found.iter().take(HUNKS) {
-            let (removed, lost_removed) = clip(ka[a0..a1].join(" "));
-            let (added, lost_added) = clip(kb[b0..b1].join(" "));
+            let (removed, lost_removed) = budget.clip(&ka[a0..a1].join(" "));
+            let (added, lost_added) = budget.clip(&kb[b0..b1].join(" "));
             omitted_chars += lost_removed + lost_added;
             hunks.push(json!({"left": at(&ta, a0), "right": at(&tb, b0),
                 "removed": removed, "added": added}));
@@ -242,21 +292,10 @@ pub(crate) fn compare(
         found.len()
     } else {
         let (la, lb): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
-        let found = regions(&la, &lb);
-        for &(a0, a1, b0, b1) in found.iter().take(HUNKS) {
-            let mut text = String::new();
-            for line in &la[a0..a1] {
-                text.push_str(&format!("-{line}\n"));
-            }
-            for line in &lb[b0..b1] {
-                text.push_str(&format!("+{line}\n"));
-            }
-            let (diff, lost) = clip(text);
-            omitted_chars += lost;
-            hunks.push(json!({"left_line": a0 + 1, "right_line": b0 + 1,
-                "removed": a1 - a0, "added": b1 - b0, "diff": diff}));
-        }
-        found.len()
+        let lines = line_hunks(&la, &lb, 1, &mut budget);
+        hunks = lines.hunks;
+        omitted_chars = lines.omitted_chars;
+        lines.found
     };
     report["equal"] = json!(found == 0);
     report["changes"] = json!(found);

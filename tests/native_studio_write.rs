@@ -414,3 +414,52 @@ fn types_write_data_operation_stages_player_data() {
         .contains("export type Item"));
     fake.assert_no_files();
 }
+
+#[test]
+fn data_writes_use_the_manifest_player_data_path() {
+    if !lute_present() {
+        println!("UNRUN|studio data-write requires tools/bin/lute");
+        return;
+    }
+    let mut scripts = place();
+    let list = scripts.as_array_mut().unwrap();
+    list.retain(|s| s["path"] != "ServerScriptService/Services/PlayerData");
+    list.push(json!({"path": "ServerStorage/Game/PlayerData", "class": "ModuleScript",
+        "source": "return {}\n"}));
+    let fake = Fake::new(scripts, json!({}));
+    let write = ["data-write", "Coins.Amount", "--default", "0", "--dev", "100"];
+    let refused = |cause: &str| {
+        let out = fake.harness(&write);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        assert!(text(&out).contains(cause), "{}", text(&out));
+        assert_eq!(fake.commits(), 0);
+    };
+    let manifest = |path: Value| {
+        let body = json!({"schema": 1, "player_data": path}).to_string();
+        fs::write(fake.project.path().join("manifest.json"), body).unwrap()
+    };
+    // Each refusal names the path it looked at or what is wrong with the manifest entry.
+    refused("no PlayerData module at ServerScriptService/Services/PlayerData");
+    manifest(json!("ServerStorage/Data"));
+    refused("no PlayerData module at ServerStorage/Data");
+    manifest(json!(7));
+    refused("player_data must be an instance path");
+
+    manifest(json!("ServerStorage.Game.PlayerData"));
+    let out = fake.harness(&write);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains("ServerStorage/Game/PlayerData/Default:"), "{}", text(&out));
+    let default = fake.source("ServerStorage/Game/PlayerData/Default").unwrap();
+    assert!(default.contains("Amount = 0"), "{default}");
+    assert!(fake.source("ServerStorage/Game/PlayerData/Typed").is_some());
+
+    // The data scope of `types write` uses the same module.
+    let request = json!({"operations": [{"scope": "data", "action": "create", "owner": "Coins",
+        "field_path": "Bonus", "default_value": "5", "development_value": "6"}]})
+    .to_string();
+    let out = fake.harness(&["types", "write", "--request", &request]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let default = fake.source("ServerStorage/Game/PlayerData/Default").unwrap();
+    assert!(default.contains("Bonus = 5"), "{default}");
+    assert!(fake.source("ServerScriptService/Services/PlayerData/Default").is_none());
+}

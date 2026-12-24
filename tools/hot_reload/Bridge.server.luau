@@ -1,4 +1,5 @@
--- Hot reload bridge: patches, undoes and calls live modules in a playtest.
+-- Hot reload bridge: patches, undoes and calls live modules in a playtest, runs
+-- probe modules, lists GUI targets and watches instances.
 const OWNER_ATTRIBUTE = "HarnessHotReloadSession"
 const REQUEST_ATTRIBUTE = "RequestId"
 const REVISION_ATTRIBUTE = "Revision"
@@ -8,13 +9,14 @@ const STATUS_ATTRIBUTE = "Status"
 const SIDE_ATTRIBUTE = "Side"
 const GENERATION_LIMIT = 24
 const WATCHDOG_SECONDS = 8
-const DESCRIBE_DEPTH = 4
-const ENTRY_LIMIT = 64
 const CALL_LIMIT = 24
 
 const RunService = game:GetService("RunService")
 
+const GuiTargets = require(script.Parent.GuiTargets)
 const PatchCore = require(script.Parent.PatchCore)
+const Calls = require(script.Parent.Calls)
+const Watch = require(script.Parent.Watch)
 
 const root = script.Parent
 const command = root.Command
@@ -22,6 +24,7 @@ const records = {}
 const retained = {}
 const calls = {}
 const callOrder = {}
+const probes = {}
 local busy = false
 local faulted = false
 
@@ -161,38 +164,6 @@ local function undo(request)
 	return message
 end
 
--- A copy of a call result that crosses a BindableFunction: Instances become
--- their full names, other engine values their text, and tables stop at a depth
--- and size.
-local function describe(value, depth)
-	const kind = typeof(value)
-	if kind == "nil" or kind == "boolean" or kind == "string" then
-		return value
-	elseif kind == "number" then
-		return if value == value and math.abs(value) ~= math.huge then value else tostring(value)
-	elseif kind == "Instance" then
-		return { Instance = value:GetFullName(), ClassName = value.ClassName }
-	elseif kind ~= "table" then
-		return `{kind} {tostring(value)}`
-	elseif depth <= 0 then
-		return "table"
-	end
-
-	const out = {}
-	local count = 0
-	for key, item in value do
-		count += 1
-		if count > ENTRY_LIMIT then
-			out.__truncated = true
-			break
-		end
-
-		out[tostring(key)] = describe(item, depth - 1)
-	end
-
-	return out
-end
-
 local function forget()
 	while #callOrder > CALL_LIMIT do
 		const oldest = callOrder[1]
@@ -202,22 +173,11 @@ local function forget()
 
 		table.remove(callOrder, 1)
 		calls[oldest] = nil
+		if probes[oldest] then
+			probes[oldest]:Destroy()
+			probes[oldest] = nil
+		end
 	end
-end
-
-local function finish(call, results)
-	if not results[1] then
-		call.Status = "Failed"
-		call.Message = tostring(results[2])
-		return
-	end
-
-	call.Count = results.n - 1
-	for index = 2, results.n do
-		call.Values[tostring(index - 1)] = describe(results[index], DESCRIBE_DEPTH)
-	end
-
-	call.Status = "Returned"
 end
 
 local function invoke(request)
@@ -233,27 +193,23 @@ local function invoke(request)
 		type(request.Args) == "table" and type(request.ArgCount) == "number",
 		"Args are required"
 	)
-	const args = table.create(request.ArgCount)
-	for index = 1, request.ArgCount do
-		args[index] = request.Args[tostring(index)]
-	end
-
 	const call = { RequestId = request.RequestId, Status = "Running", Count = 0, Values = {} }
 	calls[request.RequestId] = call
 	table.insert(callOrder, request.RequestId)
+	-- A probe module lives in the bridge folder as long as its call record.
+	if target.Parent == root then
+		probes[request.RequestId] = target
+	end
+
 	forget()
 	task.spawn(function()
-		finish(call, table.pack(pcall(function()
-			const live = require(target)
-			const member = if type(live) == "table" then live[request.Member] else nil
-			if type(member) ~= "function" then
-				error(`{request.Member} is not a function of {target:GetFullName()}`, 2)
-			elseif request.Method then
-				return member(live, table.unpack(args, 1, request.ArgCount))
-			end
-
-			return member(table.unpack(args, 1, request.ArgCount))
-		end)))
+		Calls.Run(call, request, function()
+			const loaded, live = pcall(function()
+				return require(target)
+			end)
+			const cause = if loaded then nil else Calls.LoadErrorAsync(target.Name)
+			return loaded, if cause then `{target:GetFullName()}:{cause}` else live
+		end)
 	end)
 	return table.clone(call)
 end
@@ -265,19 +221,54 @@ local function result(request)
 end
 
 local function status(request)
-	const record = records[request.Target]
-	return {
+	const state = {
 		Status = root:GetAttribute(STATUS_ATTRIBUTE),
 		Message = root:GetAttribute(MESSAGE_ATTRIBUTE),
 		RequestId = root:GetAttribute(REQUEST_ATTRIBUTE),
-		Revision = if record then record.Revision else 0,
-		CanUndo = if record then record.CanUndo else false,
-		Mode = if record then record.Mode else nil,
-		Source = if record then record.Source else nil,
 		RetainedCandidates = #retained,
 		CandidateLimit = GENERATION_LIMIT,
 		Side = side(),
 	}
+	if request.Target then
+		const record = records[request.Target]
+		state.Revision = if record then record.Revision else 0
+		state.CanUndo = if record then record.CanUndo else false
+		state.Mode = if record then record.Mode else nil
+		state.Source = if record then record.Source else nil
+		return state
+	end
+
+	state.Session = root:GetAttribute(SESSION_ATTRIBUTE)
+	state.Pending = busy
+	state.Faulted = faulted
+	state.Targets = {}
+	for target, record in records do
+		table.insert(state.Targets, {
+			Path = target:GetFullName(),
+			Mode = record.Mode,
+			Revision = record.Revision,
+			CanUndo = record.CanUndo,
+		})
+	end
+
+	state.RunningCalls = {}
+	for _, requestId in callOrder do
+		if calls[requestId].Status == "Running" then
+			table.insert(state.RunningCalls, requestId)
+		end
+	end
+
+	return state
+end
+
+local function watch(request)
+	if request.Target then
+		return Watch.Start(request.Target, request)
+	elseif request.Stop then
+		Watch.Stop()
+	end
+
+	return Watch.Read(request.Since, request.Limit)
 end
 
 local function mutate(request)
@@ -327,6 +318,10 @@ command.OnInvoke = function(request)
 		return status(request)
 	elseif request.Action == "Result" then
 		return result(request)
+	elseif request.Action == "Gui" then
+		return GuiTargets.List(request)
+	elseif request.Action == "Watch" then
+		return watch(request)
 	end
 
 	assert(not faulted, "A request timed out; this bridge requires a new playtest")
@@ -340,5 +335,6 @@ command.OnInvoke = function(request)
 	return mutate(request)
 end
 
+root.Destroying:Connect(Watch.Stop)
 setAttribute(SIDE_ATTRIBUTE, side())
 setAttribute(STATUS_ATTRIBUTE, "Ready")

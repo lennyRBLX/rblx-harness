@@ -1,5 +1,7 @@
 -- Encodes HTB2 results and frames them for Studio output.
 const CHUNK_BYTES = 8192
+const FAILURE_LIMIT = 32
+const CASE_LIMIT = 64
 
 const m = {}
 
@@ -21,6 +23,16 @@ local function integer(value)
 		and value % 1 == 0
 	assert(valid, "invalid integer")
 	return string.format("%.0f", value)
+end
+
+-- One decimal, or `-` for a rate the run could not read.
+local function rate(value)
+	if value == nil then
+		return "-"
+	end
+
+	assert(value >= 0 and value < 1000000, "invalid rate")
+	return string.format("%.1f", value)
 end
 
 function m.reason(value)
@@ -87,10 +99,37 @@ function m.encode(result)
 		}, "\t"),
 	}
 	if result.status ~= "pass" and result.failures then
-		for index = 1, math.min(#result.failures, 16) do
+		for index = 1, math.min(#result.failures, FAILURE_LIMIT) do
 			const failure = result.failures[index]
-			table.insert(rows, table.concat({ "F", token(failure.id), failure.reason }, "\t"))
+			table.insert(rows, table.concat({
+				"F",
+				token(failure.id),
+				failure.reason,
+				failure.name,
+			}, "\t"))
 		end
+	end
+
+	if result.text == "editor" then
+		table.insert(rows, "T\teditor")
+	end
+
+	const cases = result.cases or {}
+	assert(#cases <= CASE_LIMIT, "case limit")
+	for _, case in cases do
+		table.insert(rows, table.concat({
+			"C",
+			token(case.id),
+			case.status,
+			rate(case.frameRate),
+			rate(case.worstRate),
+			rate(case.physicsRate),
+			rate(case.ping),
+			rate(case.target),
+			rate(case.tolerance),
+			integer(case.passed),
+			integer(case.failed),
+		}, "\t"))
 	end
 
 	for _, metric in result.metrics do
@@ -143,6 +182,7 @@ function m.encode(result)
 			integer(prefix),
 			string.sub(source.instance, prefix + 1),
 			digest,
+			if source.draft then "draft" else nil,
 		}, "\t"))
 		previous = source.instance
 	end

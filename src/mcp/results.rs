@@ -11,7 +11,8 @@ type Extra = Map<String, Value>;
 
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct AccessRecords {
-    /// One record per declaring class: member, class, restrictions, tags and provenance.
+    /// One short row per member, then the source; with context, the class context and full
+    /// records.
     pub records: Vec<Value>,
 }
 
@@ -52,9 +53,12 @@ pub(super) struct ProjectLayout {
     pub controllers: Vec<Value>,
     /// Service and controller names the harness can install.
     pub harness_assets: Value,
-    /// Present when a place was named: its services, controllers and modules read from the
-    /// open Studio's tree, each with an instance path, its line count and the top-level symbols
-    /// `lsp_symbols` returns, or `status` `place-not-connected` with the reason.
+    /// Present when a place was named: `scripts`, one row per script of the open Studio with
+    /// `path`, `lines` and, when asked, top-level `symbols` (40 at most, with `symbols_total`
+    /// when there are more); `total` scripts, `next_cursor` when rows are left,
+    /// `vendored_skipped` for the vendored scripts left out, `drafts`, `not_utf8`, `plugin` and
+    /// `stale` as the lsp tools return them. When the place cannot answer, `status` such as
+    /// `place-not-connected` with the reason in `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub studio: Option<Value>,
 }
@@ -65,22 +69,6 @@ pub(super) struct Boilerplate {
     pub path: String,
     /// False when an identical script already existed.
     pub created: bool,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub(super) struct AuditReport {
-    /// `clear`, `advisory`, `failed` or `blocked`.
-    pub status: String,
-    pub paths: Vec<String>,
-    /// Up to 200 findings: path, line, rule id, message and severity.
-    pub findings: Vec<Value>,
-    pub finding_count: usize,
-    /// True when more than 200 findings exist; report_path holds them all.
-    pub truncated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub report_path: Option<String>,
-    /// What a static finding proves.
-    pub scope: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -128,6 +116,10 @@ pub(super) struct FrameReport {
     /// Marker window and coverage, when a marker was supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<Value>,
+    /// Physics-step milliseconds per frame as engine, script and total time: mean and worst
+    /// frame over the window. `status` is `unavailable` when a scope in `missing_scopes` was
+    /// not captured.
+    pub physics: Value,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -162,8 +154,18 @@ pub(super) struct Flamegraph {
 
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct ScopeRows {
-    /// One row per label: scope, known and, when known, its description.
-    pub scopes: Vec<Value>,
+    /// With scopes, one row per label: scope, known and, when known, its description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<Value>>,
+    /// With query, one page of matches: scope, category and description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<Vec<Value>>,
+    /// Matches over all pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_count: Option<usize>,
+    /// Pass as start_match for the next page; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_match: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -173,6 +175,8 @@ pub(super) struct StatsCapture {
     /// `SERVER` or `CLIENT`.
     pub side: String,
     /// One snapshot per sample: memory by tag, instance count and frame counters.
+    /// `physics_step_with_scripts_ms` is the engine's step plus PreSimulation and PostSimulation
+    /// handlers.
     pub samples: Vec<Value>,
     #[serde(flatten)]
     pub extra: Extra,
@@ -184,6 +188,21 @@ pub(super) struct Snapshot {
     pub viewer_data_path: String,
     /// Project-relative HTML export for people.
     pub html_path: String,
+    /// Project-relative JSON report: every frame with its coverage by thread, the full scope
+    /// rows of the worst frames and every leaf memory counter.
+    pub report_path: String,
+    /// Counts of usable frames with every CPU or GPU event, and of paused and incomplete frames.
+    pub event_coverage: Value,
+    /// Set when too few frames have full CPU event coverage to fill worst_frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_warning: Option<String>,
+    /// The slowest usable frame, whatever its coverage; null when no frame is usable.
+    pub slowest_frame: Value,
+    /// Up to 5 of the slowest frames with full CPU event coverage: frame IDs, interval, coverage
+    /// flags and the top CPU, GPU and script scopes by inclusive milliseconds.
+    pub worst_frames: Vec<Value>,
+    /// The same block profile_frames returns for this capture.
+    pub physics: Value,
     pub datamodel: String,
     pub studio_id: String,
     /// Set when Studio did not release the staged capture.

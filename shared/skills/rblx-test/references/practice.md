@@ -26,7 +26,7 @@
 - <a name="timing"></a>State one-way timing with the measured clock offset between peers. Studio playtest timing is a loopback floor: back a live-network claim with emulated incoming lag or report it unrun. Time motion in physics steps with sample counts; a run below its minimum count is `unrun`.
 - Inject faults at the sender behind a setting. Assert sent − injected = received. Run once at zero injection and assert nothing was injected.
 - Stage each player as it joins; a short player count fails the row. Join late during change, at rest and after a second round of changes, and score the joiner field by field against a client that saw it live.
-- Record each client's drawn fps and physics Hz per case. Rerun cases below a floor set before the run. Keep wake-up calls out of measured windows.
+- Record each client's drawn fps and physics Hz per case with `context:case`, which marks a case `unrun` when its frame rate leaves the tolerance set before the run. Rerun those cases. Keep wake-up calls out of measured windows.
 
 ### Build a test
 
@@ -45,7 +45,7 @@
 
 Follow the [logging rules](../../rblx-writer/references/logging.md) for console lines.
 
-- On failure, state the check ID, observed, expected and limit, plus the worst reading's frame or time, the state around it and the run inputs.
+- On failure, state the check ID, observed, expected and limit, plus the worst reading's frame or time, the state around it and the run inputs. `context:series` and `context:sample` keep that reading for a quantity checked every frame.
 - Build failure messages only on failure.
 - Keep the first failure; count the rest.
 - Put the cause in the result, so no one needs the console.
@@ -66,8 +66,8 @@ Follow the [logging rules](../../rblx-writer/references/logging.md) for console 
 
 ### Run and report
 
-- Run affected specs through the [shared Jest driver](../../../../TOOLS.md#jest-driver) in stopped Edit, filtered with `testPathPattern` or `testNamePattern`. Run the full suite for broad changes or on request.
+- Run affected specs through the [shared Jest driver](../../../../TOOLS.md#jest-driver) in stopped Edit, filtered with `testPathPattern` or `testNamePattern`. Pass `drafts = true` to run specs and the modules they require from unsaved editor text; the result says which text ran. Run the full suite for broad changes or on request.
 - While iterating, run the target row and its direct controls. Before accepting, re-score every row and name any that got worse.
 - Report a check over several conditions per condition. Score every recorded item, and show a watched subset as its own column.
-- Judge acceptance from source on a fresh run. `test_decode` reports a run `stale` when its recorded spec or subject digests differ from the scripts in the Studio named by `studio_id`. Rerun a stale result; never restore old source to make a run pass.
-- Decode results with `test_decode`, then report them as the [shared rules](../../../CORE.md#reporting) direct.
+- Judge acceptance from source on a fresh run. A decode reports a run `stale` when its recorded spec or subject digests differ from the scripts in the Studio it names. Rerun a stale result; never restore old source to make a run pass.
+- Read the result `harness studio output` decodes, then report it as the [shared rules](../../../CORE.md#reporting) direct.

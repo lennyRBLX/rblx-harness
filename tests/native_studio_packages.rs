@@ -369,7 +369,7 @@ fn packages_status_reports_each_state_and_check_project_flags_missing_and_behind
 }
 
 #[test]
-fn check_project_without_recorded_packages_only_notes_the_conversion() {
+fn check_project_without_recorded_packages_prints_no_package_note() {
     let game = Game::new(1001);
     let mut manifest = game.manifest();
     manifest["layout"] = json!("studio");
@@ -386,11 +386,184 @@ fn check_project_without_recorded_packages_only_notes_the_conversion() {
         !errors.iter().any(|e| e.starts_with("packages")),
         "{errors:?}"
     );
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.starts_with("packages:Lobby|NONE-RECORDED")),
-        "{notes:?}"
-    );
+    assert!(!notes.iter().any(|n| n.starts_with("packages")), "{notes:?}");
     assert_eq!(game.calls("packages:"), probes, "no probe without records");
+}
+
+fn tagged(state: &Value) -> Vec<(String, String)> {
+    state["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| {
+            let tag = i["attributes"]["HarnessPackage"].as_str()?;
+            Some((tag.to_string(), i["path"].as_str().unwrap().to_string()))
+        })
+        .collect()
+}
+
+#[test]
+fn packages_push_jest_sends_one_set_and_packages_remove_takes_it_back() {
+    let game = Game::new(1001);
+    let studio = ["--studio-id", "fake"];
+    let run = |args: &[&str]| {
+        let out = game.run(&[&["packages"], args, &studio].concat());
+        (out.status.code(), text(&out))
+    };
+    let before = tagged(&game.state()).len();
+    let (code, log) = run(&["push", "Jest"]);
+    assert_eq!(code, Some(0), "{log}");
+    let packages = "ReplicatedStorage/Packages";
+    let set = [
+        ("_Index", format!("{packages}/_Index")),
+        ("jest", format!("{packages}/jest")),
+        ("JestGlobals", format!("{packages}/JestGlobals")),
+        ("jest.config", format!("{packages}/jest.config")),
+        ("TestSupport", "ReplicatedStorage/TestSupport".to_string()),
+    ];
+    let expected: Vec<(String, String)> =
+        set.iter().map(|(n, p)| (n.to_string(), p.clone())).collect();
+    assert_eq!(tagged(&game.state())[before..], expected, "{log}");
+    assert_eq!(log.matches("packages-push|PUSHED|").count(), 5, "{log}");
+    let (code, log) = run(&["push", "Jest", "--parent", "ReplicatedStorage"]);
+    assert_ne!(code, Some(0));
+    assert!(log.contains("--parent applies to one package, not a set"), "{log}");
+
+    // A second TestSupport makes the bare name ambiguous; the set still names its own copy.
+    let (code, log) = run(&["push", "TestSupport", "--parent", "ServerScriptService"]);
+    assert_eq!(code, Some(0), "{log}");
+    let (code, log) = run(&["remove", "TestSupport"]);
+    assert_eq!(code, Some(2), "{log}");
+    assert!(
+        log.contains("pass --parent: ReplicatedStorage.TestSupport, ServerScriptService.TestSupport"),
+        "{log}"
+    );
+    let (code, log) = run(&["remove", "Jest"]);
+    assert_eq!(code, Some(0), "{log}");
+    assert_eq!(log.matches("packages-remove|REMOVED|").count(), 5, "{log}");
+    assert_eq!(game.calls("remove"), 2, "one call per request");
+    assert_eq!(
+        tagged(&game.state())[before..],
+        [("TestSupport".to_string(), "ServerScriptService/TestSupport".to_string())]
+    );
+    let (code, log) = run(&["remove", "TestSupport", "--parent", "ServerScriptService"]);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(
+        log.contains("packages-remove|REMOVED|TestSupport|ServerScriptService.TestSupport|scripts=1"),
+        "{log}"
+    );
+
+    // Nothing left to remove is a failure, and an untagged instance is refused.
+    let (code, log) = run(&["remove", "TestSupport"]);
+    assert_eq!(code, Some(2), "{log}");
+    assert!(log.contains("packages-remove|MISSING|TestSupport"), "{log}");
+    game.edit(|state| {
+        state["instances"].as_array_mut().unwrap().push(
+            json!({"path": "ReplicatedStorage/TestSupport", "class": "Folder", "attributes": {}}),
+        );
+    });
+    let (code, log) = run(&["remove", "TestSupport"]);
+    assert_eq!(code, Some(2), "{log}");
+    assert!(
+        log.contains("packages-remove|FAILED|ReplicatedStorage.TestSupport does not carry"),
+        "{log}"
+    );
+    let (code, _) = run(&["remove"]);
+    assert_eq!(code, Some(2), "a name or --all is required");
+}
+
+/// Runs one connector call against the mock place in `transfer_place.luau`.
+struct LutePlace {
+    lute: PathBuf,
+    /// The connector call already holds a recording, as in Studio.
+    busy: bool,
+    output: String,
+}
+
+impl rblx_harness::transfer::Transport for LutePlace {
+    fn execute(&mut self, code: &str) -> anyhow::Result<String> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("place.luau");
+        let place = include_str!("fixtures/transfer_place.luau").replace("--@CODE", code);
+        fs::write(&script, format!("local BUSY = {}\n{place}", self.busy))?;
+        let out = Command::new(&self.lute).arg("run").arg(&script).output()?;
+        self.output = text(&out);
+        assert!(out.status.success(), "{}", self.output);
+        Ok(self.output.lines().next().unwrap().to_string())
+    }
+}
+
+#[test]
+fn packages_remove_unparents_only_tagged_roots_in_one_change() {
+    use rblx_harness::transfer::{remove, RemoveTarget};
+    let lute = rblx_harness::gates::bundled_tool("lute");
+    if !lute.is_file() {
+        println!("UNRUN|requires tools/bin/lute");
+        return;
+    }
+    let mut place = LutePlace { lute, busy: false, output: String::new() };
+    let target = |name: &str, parent: &str, exact: bool| RemoveTarget {
+        name: name.into(),
+        parent: parent.split('/').map(str::to_string).collect(),
+        exact,
+    };
+    let left = |output: &str| -> Vec<String> {
+        output.lines().filter_map(|l| l.strip_prefix("LEFT|")).map(str::to_string).collect()
+    };
+    let packages = "ReplicatedStorage/Packages";
+
+    let set = [
+        target("_Index", packages, true),
+        target("jest", packages, true),
+        target("JestGlobals", packages, true),
+        target("jest.config", packages, true),
+        target("TestSupport", "ReplicatedStorage", true),
+    ];
+    let result = remove(&mut place, &set, false).unwrap();
+    assert_eq!(result["removed"][0], json!({"name": "_Index", "path": "ReplicatedStorage.Packages._Index", "scripts": 1}));
+    assert_eq!(result["removed"].as_array().unwrap().len(), 4);
+    assert_eq!(result["missing"], json!(["jest.config"]));
+    assert_eq!(
+        left(&place.output),
+        [
+            "ReplicatedStorage.Packages",
+            "ReplicatedStorage.Packages.Shop",
+            "ReplicatedStorage.Packages.Signal",
+            "ServerScriptService.Tests",
+            "ServerScriptService.Tests.TestSupport",
+            "ServerScriptService.Tests.TestSupport.Codec",
+            "ServerStorage.before",
+            "ServerStorage.before.Signal",
+        ]
+    );
+    assert!(place.output.contains("RECORDINGS|began HarnessPackageRemove,committed"));
+
+    // Inside a connector call TryBeginRecording returns nil and the call's recording holds.
+    place.busy = true;
+    let result = remove(&mut place, &[target("Signal", packages, false)], false).unwrap();
+    assert_eq!(result["removed"].as_array().unwrap().len(), 1, "a backup copy does not count");
+    assert!(!left(&place.output).contains(&"ReplicatedStorage.Packages.Signal".to_string()));
+    let result = remove(&mut place, &[], true).unwrap();
+    assert_eq!(result["removed"].as_array().unwrap().len(), 6, "{result}");
+    assert_eq!(
+        left(&place.output),
+        [
+            "ReplicatedStorage.Packages",
+            "ReplicatedStorage.Packages.Shop",
+            "ServerScriptService.Tests",
+            "ServerStorage.before",
+            "ServerStorage.before.Signal",
+        ]
+    );
+
+    // A refusal removes nothing, the tagged part of the request included.
+    for (targets, cause) in [
+        (vec![target("jest", packages, true), target("Shop", packages, true)],
+         "ReplicatedStorage.Packages.Shop does not carry"),
+        (vec![target("TestSupport", "ReplicatedStorage", false)], "pass --parent: "),
+    ] {
+        let error = remove(&mut place, &targets, false).unwrap_err().to_string();
+        assert!(error.contains(cause), "{error}");
+        assert_eq!(left(&place.output).len(), 15, "{}", place.output);
+    }
 }

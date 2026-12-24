@@ -284,6 +284,10 @@ fn luau_programs_page_commit_and_roll_back_under_lute() {
                 include_str!("../src/studio_link/packages.luau"),
             ),
         )
+        .replace(
+            "--@PROGRAM_DRAFTS",
+            &wrap("draftsProgram", include_str!("../src/offline/drafts.luau")),
+        )
         .replace("DIGEST_EMPTY", &format!("\"{}\"", digest(b"")))
         .replace("DIGEST_PRINT2", &format!("\"{}\"", digest(b"print(2)\n")));
     let dir = tempfile::tempdir().unwrap();
@@ -307,6 +311,7 @@ fn luau_programs_page_commit_and_roll_back_under_lute() {
         format!("READ_OK"),
         format!("\t{}", digest(big.as_bytes())),
         "SCOPED_OK".into(),
+        "EDITOR_OK".into(),
         "DIGESTS_OK".into(),
         "REFUSED_OK".into(),
         "ROLLBACK_OK".into(),
@@ -320,6 +325,11 @@ fn luau_programs_page_commit_and_roll_back_under_lute() {
                 ("ReplicatedStorage/Shared/Round".into(), digest(b"return 3\n")),
                 ("ReplicatedStorage/Shared/Sub/Y".into(), digest(b"return 2\n")),
             ])
+        ),
+        format!(
+            "DRAFTS_OK\t{}\t{}",
+            digest(b"one\ntwo\nthree\n"),
+            digest(b"one\ntwo \"2\"\nthree\nfour\n")
         ),
     ] {
         assert!(text.contains(&line), "missing {line:?} in {text}");

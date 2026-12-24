@@ -153,3 +153,53 @@ fn session_start_runs_when_the_mcp_server_starts() {
     stop_broker(&root, &home);
     assert!(status);
 }
+
+#[test]
+fn session_start_names_hooks_that_differ_from_what_setup_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let root = root.canonicalize().unwrap();
+    project(&root);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(SOURCE, root.join("rblx-harness")).unwrap();
+    fs::write(root.join("manifest.json"), r#"{"places":["Lobby"],"assets":[]}"#).unwrap();
+    let out = Command::new(BIN)
+        .arg("--root")
+        .arg(&root)
+        .args(["setup", "--project", root.to_str().unwrap(), "--from-state"])
+        .env("HOME", &home)
+        .env("RBLX_HARNESS_TESTING", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let settings = root.join(".claude/settings.json");
+    let written = fs::read_to_string(&settings).unwrap();
+    // The project's own hooks and the order of entries do not count as a difference.
+    let mut doc: serde_json::Value = serde_json::from_str(&written).unwrap();
+    let post = doc["hooks"]["PostToolUse"].as_array_mut().unwrap();
+    post.reverse();
+    post.push(json!({"matcher": "^Bash$", "hooks": [{"type": "command", "command": "true"}]}));
+    fs::write(&settings, doc.to_string()).unwrap();
+    let current = hook(&root, &home);
+    assert!(!current.contains("hooks|"), "{current}");
+
+    // Hooks from an older setup, without `--root`, and a dropped event.
+    let old = written.replace(r#" --root \"${CLAUDE_PROJECT_DIR}\" hook coord"#, " hook coord");
+    assert_ne!(old, written);
+    let mut doc: serde_json::Value = serde_json::from_str(&old).unwrap();
+    doc["hooks"].as_object_mut().unwrap().remove("PreToolUse");
+    let old = doc.to_string();
+    fs::write(&settings, &old).unwrap();
+    let stale = hook(&root, &home);
+    let line = format!(
+        "hooks|STALE|.claude/settings.json PreToolUse, .claude/settings.json SessionEnd, \
+         .claude/settings.json SubagentStop|run `harness setup --project {} --from-state`",
+        root.display()
+    );
+    assert_eq!(stale.lines().filter(|l| l.starts_with("hooks|")).collect::<Vec<_>>(), [line.as_str()], "{stale}");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), old, "the check writes nothing");
+    stop_broker(&root, &home);
+}

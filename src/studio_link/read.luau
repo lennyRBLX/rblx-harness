@@ -1,12 +1,16 @@
 -- Paged script reads: `start` indexes a scope into `shared.__HarnessRead[id]`, `index` and
--- `texts` return pages under `Request.budget` encoded bytes, and `clear` drops the slot.
--- `digests` returns, without a slot, the digest of every script at each requested path.
+-- `texts` return pages under `Request.budget` encoded bytes, and `clear` drops the slot. With
+-- `Request.editor` the text is the one the script editor shows, an open draft or else the Source,
+-- and a draft's index row ends with the digest of its stored source.
+-- `digests` returns, without a slot, the digest of every script at each requested path, of the
+-- editor's text when `Request.editor` is set.
 local PLACE_SERVICES = {
 	"Workspace", "Lighting", "MaterialService", "ReplicatedFirst", "ReplicatedStorage",
 	"ServerScriptService", "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer",
 	"Teams", "SoundService", "Chat", "TextChatService", "LocalizationService", "TestService",
 }
 local SLOT_SECONDS = 900
+local ScriptEditorService = game:GetService("ScriptEditorService")
 
 local slots = shared.__HarnessRead or {}
 shared.__HarnessRead = slots
@@ -52,6 +56,14 @@ if Request.op == "start" then
 		if not ok or type(source) ~= "string" then
 			return
 		end
+		local storedDigest = nil
+		if Request.editor then
+			local shown, text = pcall(ScriptEditorService.GetEditorSource, ScriptEditorService, instance)
+			if shown and type(text) == "string" and text ~= source then
+				storedDigest = digest(source)
+				source = text
+			end
+		end
 		local sourceDigest = digest(source)
 		local runContext = nil
 		if instance:IsA("BaseScript") then
@@ -63,6 +75,7 @@ if Request.op == "start" then
 			runContext = runContext,
 			digest = sourceDigest,
 			utf8 = utf8.len(source) ~= nil,
+			stored = storedDigest,
 		})
 		if not texts[sourceDigest] then
 			texts[sourceDigest] = source
@@ -96,7 +109,8 @@ elseif Request.op == "index" then
 		local encoded = "["
 			.. quote(row.path) .. "," .. quote(row.class) .. ","
 			.. (if row.runContext then quote(row.runContext) else "null") .. ","
-			.. quote(row.digest) .. "," .. tostring(row.utf8) .. "]"
+			.. quote(row.digest) .. "," .. tostring(row.utf8) .. ","
+			.. (if row.stored then quote(row.stored) else "null") .. "]"
 		if used + #encoded + 1 > Request.budget then
 			assert(#rows > 0, "studio-read-budget: one index row exceeds the page budget")
 			break
@@ -176,6 +190,9 @@ elseif Request.op == "digests" then
 		for _, instance in current do
 			if instance ~= game and SCRIPT_CLASSES[instance.ClassName] then
 				local ok, source = pcall(function()
+					if Request.editor then
+						return game:GetService("ScriptEditorService"):GetEditorSource(instance)
+					end
 					return (instance :: any).Source
 				end)
 				if ok and type(source) == "string" then

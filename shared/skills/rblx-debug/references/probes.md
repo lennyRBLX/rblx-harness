@@ -21,6 +21,7 @@ For paired writer/observer tests, acknowledge write before sampling and sampling
 
 ## Design rounds
 
+- Run probes once every design question is answered and the user says to start. An order for one probe covers that probe.
 - Before a probe round on a design, write each probe's edit plan against quoted design lines. After each apply, recheck the quotes still pending.
 - Apply measured facts at once. Hold rule changes until follow-up probes settle them.
 - Propose each probe-measured engine fact as a [house overlay entry](../../rblx-writer/references/engine.md#access-and-provenance).

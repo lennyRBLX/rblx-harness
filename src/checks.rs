@@ -1,6 +1,9 @@
 use crate::gates;
+mod invariants;
+mod rows;
 mod source_set;
 pub mod studio;
+mod told;
 use anyhow::{Context, Result};
 use serde_json::Value;
 pub use source_set::{check_source_set, SourceCheck, SourceFamily, SourceFinding};

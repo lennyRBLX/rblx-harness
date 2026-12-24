@@ -6,6 +6,7 @@ mod mcp;
 
 use flate2::{write::GzEncoder, Compression};
 use rblx_harness::lsp::{port, probe_info, send, BrokerFiles};
+use rblx_harness::source_digest::digest;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
@@ -858,7 +859,7 @@ fn broker_baselines_feed_studio_diffs_checks_consoles_and_inspection() {
     let server = "ServerScriptService/Server";
     let checked = f
         .command()
-        .args(["check", "studio", "--studio-id", "fake", "--path", server, "--only", "replication"])
+        .args(["check", "studio", "--studio-id", "fake", "--path", server, "--only", "replication", "--json"])
         .output()
         .unwrap();
     let report: Value = serde_json::from_slice(&checked.stdout)
@@ -928,24 +929,217 @@ fn broker_baselines_feed_studio_diffs_checks_consoles_and_inspection() {
         &f.home,
         &envs,
         "project_inspect",
-        json!({"place": "Review"}),
+        json!({"place": "Review", "symbols": true}),
     );
     let studio = &inspected["structuredContent"]["studio"];
     assert_eq!(studio["status"], "connected", "{inspected}");
-    let inventory = studio["modules"]
+    let inventory = studio["scripts"]
         .as_array()
         .unwrap()
         .iter()
         .find(|m| m["path"] == "ReplicatedStorage/Inventory")
         .unwrap_or_else(|| panic!("{studio}"));
-    assert!(
-        inventory["symbols"].to_string().contains("add"),
+    assert_eq!(
+        inventory["symbols"],
+        json!(["Types", "Inventory", "Inventory.add", "Inventory.clear"]),
         "{inventory}"
     );
     assert!(inspected["structuredContent"]["places"]
         .as_array()
         .unwrap()
         .contains(&json!("Review")));
+    f.stop(broker);
+}
+
+/// Drafts are the text every answer describes, and one script Studio cannot send as UTF-8 stays
+/// closed and named while the rest of the place answers.
+#[test]
+fn broker_reads_drafts_and_leaves_out_scripts_that_are_not_utf_8() {
+    if !SUPPORTED {
+        println!("UNRUN|the custom luau-lsp build exists only for macOS arm64");
+        return;
+    }
+    const PLACE_TEXT: u64 = PLACE + 5;
+    const BROKEN: &str = "ServerScriptService/Broken";
+    let f = Fixture::new(&format!("Text|{PLACE_TEXT}"));
+    let mut list = scripts();
+    list.push((BROKEN, "Script", "print(1)\n"));
+    let mut state = studio_state(&list);
+    state["place_id"] = json!(PLACE_TEXT);
+    state["scripts"][4]["not_utf8"] = json!(true);
+    f.write_state(&state);
+    let broker = f.start();
+    connect_plugin_at(PLACE_TEXT, &list);
+
+    // The first sync, a full read, answers for the other scripts and names the broken one.
+    let place = f.ok("diagnostics", json!({}));
+    assert_eq!(place["checked"], 4, "{place}");
+    assert_eq!(place["not_utf8"], json!([BROKEN]), "{place}");
+    assert!(place.get("drafts").is_none(), "{place}");
+    for (tool, args) in [
+        ("diagnostics", json!({"paths": [BROKEN]})),
+        ("symbols", json!({"kind": "document", "path": "ServerScriptService.Broken"})),
+        ("script", json!({"path": BROKEN})),
+    ] {
+        let error = f.query(tool, args).unwrap_err().to_string();
+        assert!(error.contains("not-utf8:") && error.contains(BROKEN), "{tool}: {error}");
+    }
+
+    // A draft replaces the stored text for the language server, reads and rules. The stored
+    // source stays the one a write is checked against.
+    let util = "ReplicatedStorage/Util Kit";
+    let draft = UTIL.replace("Util.double", "Util.triple");
+    f.edit_state(|s| s["scripts"][2]["editor"] = json!(draft));
+    let outline = f.ok("symbols", json!({"kind": "document", "path": util}));
+    let names = outline["items"].to_string();
+    assert!(names.contains("Util.triple") && !names.contains("Util.double"), "{outline}");
+    assert_eq!(outline["drafts"], json!([util]), "{outline}");
+    assert_eq!(outline["sync"]["changed"], 1, "{outline}");
+    let read = f.ok("script", json!({"path": util, "find": "Util.triple"}));
+    assert_eq!((&read["draft"], &read["matches"]), (&json!(true), &json!(1)), "{read}");
+    assert_eq!(read["digest"], digest(UTIL.as_bytes()), "{read}");
+    let rules = send(
+        &f.socket(),
+        &json!({"op": "rules", "paths": [util, BROKEN], "families": ["correctness"]}),
+        Duration::from_secs(120),
+    )
+    .unwrap();
+    assert_eq!(rules["resolved"], json!([util]), "{rules}");
+    assert_eq!(rules["source"]["drafts"], json!([util]), "{rules}");
+    assert_eq!(rules["source"]["not_utf8"], json!([BROKEN]), "{rules}");
+    let reason = rules["missing"][0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("not-utf8:"), "{rules}");
+
+    // A script stored again as UTF-8 opens, one that breaks closes, and a discarded draft goes.
+    f.edit_state(|s| {
+        s["scripts"][4]["not_utf8"] = json!(false);
+        s["scripts"][3]["not_utf8"] = json!(true);
+        s["scripts"][2].as_object_mut().unwrap().remove("editor");
+    });
+    let after = f.ok("diagnostics", json!({}));
+    assert_eq!(after["not_utf8"], json!(["ServerScriptService/Server"]), "{after}");
+    assert!(after.get("drafts").is_none(), "{after}");
+    let sync = &after["sync"];
+    assert_eq!(
+        (&sync["opened"], &sync["changed"], &sync["closed"]),
+        (&json!(1), &json!(1), &json!(1)),
+        "{after}"
+    );
+    f.stop(broker);
+}
+
+/// An outline lists functions, types and top-level names in pages, and `name` stands in for a
+/// column: a wrong position is an error that names what the line holds.
+#[test]
+fn lsp_outlines_page_and_names_give_positions() {
+    if !SUPPORTED {
+        println!("UNRUN|the custom luau-lsp build exists only for macOS arm64");
+        return;
+    }
+    const PLACE_NAMES: u64 = PLACE + 6;
+    let f = Fixture::new(&format!("Names|{PLACE_NAMES}"));
+    let mut long = String::from("--!strict\nexport type Row = { id: number }\nlocal Long = {}\n");
+    for i in 1..=300 {
+        long += &format!("function Long.step{i}(row: Row): number\n\tlocal held{i} = row.id\n\treturn held{i}\nend\n");
+    }
+    long += "return Long\n";
+    let mut list = scripts();
+    list.push(("ServerScriptService/Long", "ModuleScript", long.as_str()));
+    let mut state = studio_state(&list);
+    state["place_id"] = json!(PLACE_NAMES);
+    f.write_state(&state);
+    let broker = f.start();
+    connect_plugin_at(PLACE_NAMES, &list);
+    f.ok("diagnostics", json!({}));
+
+    // Every page fits a result, the pages join up, and no local or parameter is among the rows.
+    let outline = |all: bool| {
+        let (mut rows, mut cursor, mut pages) = (Vec::new(), json!(0), 0);
+        while !cursor.is_null() {
+            let args = json!({"kind": "document", "path": "ServerScriptService/Long",
+                              "cursor": cursor, "all": all});
+            let page = f.ok("symbols", args);
+            assert!(page.to_string().chars().count() <= 12_000, "page {pages} is too long");
+            rows.extend(page["items"].as_array().unwrap().clone());
+            assert_eq!(page["path"], "ServerScriptService/Long", "{}", page["path"]);
+            cursor = page["next_cursor"].clone();
+            pages += 1;
+        }
+        assert!(pages > 1, "{pages} pages");
+        rows
+    };
+    let short = outline(false);
+    assert_eq!(short.len(), 302, "{:?}", &short[..3]);
+    assert_eq!(short[0], json!({"name": "Row", "kind": short[0]["kind"], "line": 2}));
+    assert_eq!(short[1], json!({"name": "Long", "kind": "variable", "line": 3}));
+    assert_eq!(
+        short[2],
+        json!({"name": "Long.step1", "kind": "function", "line": 4, "end_line": 7})
+    );
+    let full = outline(true);
+    assert_eq!(full.len(), 902, "{:?}", &full[..5]);
+    assert!(full.iter().any(|row| row["name"] == "held300" && row["container"] == "Long.step300"));
+
+    // A name with its line finds the column; a dotted one points at its last part.
+    let server = "ServerScriptService/Server";
+    let inventory = "ReplicatedStorage/Inventory";
+    for name in ["add", "Inventory.add"] {
+        let hover = f.ok("inspect", json!({"kind": "hover", "path": server, "line": 4, "name": name}));
+        assert!(hover["text"].as_str().unwrap().contains("Adds n to an item."), "{hover}");
+        assert_eq!(hover["at"], json!({"line": 4, "column": 33, "name": "add"}), "{hover}");
+    }
+    // A name alone starts at its declaration in the script.
+    let by_position = f.ok(
+        "navigate",
+        json!({"kind": "references", "path": inventory, "line": 5, "column": 20}),
+    );
+    let by_name = f.ok("navigate", json!({"kind": "references", "path": inventory, "name": "add"}));
+    assert_eq!(by_name["items"], by_position["items"], "{by_name}");
+    assert!(by_name["total"].as_u64().unwrap() >= 3, "{by_name}");
+    assert_eq!(by_name["at"], json!({"line": 5, "column": 20, "name": "add"}), "{by_name}");
+    let calls = f.ok("navigate", json!({"kind": "incoming_calls", "path": inventory, "name": "add"}));
+    assert!(calls["item"]["name"].is_string(), "{calls}");
+    // Signature help opens inside the call; completion completes the name.
+    let signature = f.ok(
+        "inspect",
+        json!({"kind": "signature_help", "path": server, "line": 4, "name": "add"}),
+    );
+    let label = signature["signatures"][0]["label"].as_str().unwrap_or("");
+    assert!(label.contains("item"), "{signature}");
+    let completion = f.ok(
+        "inspect",
+        json!({"kind": "completion", "path": server, "line": 5, "name": "Inventory"}),
+    );
+    assert_eq!(completion["prefix"], "inventory", "{completion}");
+
+    // A position off a name lists the names on its line.
+    let error = |tool: &str, args: Value| f.query(tool, args).unwrap_err().to_string();
+    for (tool, kind, column) in [("navigate", "references", 32), ("inspect", "hover", 1)] {
+        let args = json!({"kind": kind, "path": server, "line": 4, "column": column});
+        let error = error(tool, args);
+        assert!(error.starts_with("bad-position:"), "{error}");
+        assert!(error.contains("Inventory (column 23), add (column 33)"), "{error}");
+    }
+    let absent = error(
+        "navigate",
+        json!({"kind": "definition", "path": server, "line": 5, "name": "add"}),
+    );
+    assert!(absent.contains("Inventory (column 1), missing (column 11)"), "{absent}");
+    // A name the script only uses, one on several declarations and one it lacks say so.
+    let used = error("navigate", json!({"kind": "definition", "path": server, "name": "add"}));
+    assert!(used.starts_with("not-found:") && used.contains("that uses it: 4"), "{used}");
+    let many = error(
+        "inspect",
+        json!({"kind": "hover", "path": "ServerScriptService/Long", "name": "row"}),
+    );
+    assert!(many.starts_with("ambiguous:"), "{many}");
+    let none = error("inspect", json!({"kind": "hover", "path": server, "name": "Nowhere"}));
+    assert!(none.contains("no name Nowhere"), "{none}");
+    let both = error(
+        "inspect",
+        json!({"kind": "hover", "path": server, "line": 4, "column": 33, "name": "add"}),
+    );
+    assert!(both.starts_with("bad-request:"), "{both}");
     f.stop(broker);
 }
 

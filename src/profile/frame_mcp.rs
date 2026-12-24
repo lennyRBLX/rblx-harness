@@ -1,4 +1,7 @@
 mod memory_comparison;
+pub(crate) mod physics;
+pub(crate) mod scopes;
+pub(crate) mod summary;
 use memory_comparison::Readings;
 
 use super::{analyze, Coverage, LIMIT};
@@ -213,6 +216,42 @@ struct Edges {
     open: usize,
 }
 
+fn timer_names(data: &Value) -> Result<HashMap<u64, &str>> {
+    let mut timers = HashMap::new();
+    for timer in data["TimerInfo"]
+        .as_array()
+        .context("missing MicroProfiler TimerInfo array")?
+    {
+        let id = timer["id"].as_u64().context("invalid timer ID")?;
+        let name = timer["name"]
+            .as_str()
+            .filter(|s| s.len() <= 8192)
+            .context("invalid timer name")?;
+        ensure!(timers.insert(id, name).is_none(), "duplicate timer ID");
+    }
+    Ok(timers)
+}
+
+/// One thread's event kinds, timer IDs and times in a frame.
+fn thread_events(frame: &Value, thread: usize) -> Result<[&[Value]; 3]> {
+    let rows = |key: &str, error: &'static str| {
+        frame[key][thread]
+            .as_array()
+            .map(Vec::as_slice)
+            .context(error)
+    };
+    let events = [
+        rows("tt", "invalid event kinds")?,
+        rows("ti", "invalid event IDs")?,
+        rows("ts", "invalid event times")?,
+    ];
+    ensure!(
+        events[1..].iter().all(|row| row.len() == events[0].len()),
+        "incomplete frame event arrays"
+    );
+    Ok(events)
+}
+
 fn observe(
     frame: &Value,
     gpu_flags: &[Value],
@@ -220,19 +259,10 @@ fn observe(
     cpu_markers: &mut BTreeMap<String, Marker>,
     gpu_markers: &mut BTreeMap<String, Marker>,
 ) -> Result<Edges> {
-    let [kinds, ids, times] = ["tt", "ti", "ts"].map(|key| frame[key].as_array().unwrap());
     let mut edges = Edges::default();
-    for (i, ((kinds, ids), times)) in kinds.iter().zip(ids).zip(times).enumerate() {
-        let gpu = gpu_flags[i] == true;
-        let (kinds, ids, times) = (
-            kinds.as_array().context("invalid event kinds")?,
-            ids.as_array().context("invalid event IDs")?,
-            times.as_array().context("invalid event times")?,
-        );
-        ensure!(
-            kinds.len() == ids.len() && kinds.len() == times.len(),
-            "incomplete frame event arrays"
-        );
+    for (i, gpu) in gpu_flags.iter().enumerate() {
+        let gpu = gpu == true;
+        let [kinds, ids, times] = thread_events(frame, i)?;
         let partial = frame[if gpu { "gpu_partial" } else { "cpu_partial" }] == true;
         if frame["incomplete"] == true || frame["paused"] == true || partial {
             continue;
@@ -292,6 +322,19 @@ fn rank_markers(markers: BTreeMap<String, Marker>) -> (usize, Vec<Value>) {
     (count, rows)
 }
 
+/// Mean, median, 95th percentile and maximum of frame intervals in milliseconds, or null.
+fn interval_times(mut periods: Vec<f64>) -> Value {
+    if periods.is_empty() {
+        return Value::Null;
+    }
+    periods.sort_by(f64::total_cmp);
+    let percentile = |p: usize| periods[(periods.len() * p).div_ceil(100) - 1];
+    json!({
+        "mean": periods.iter().sum::<f64>() / periods.len() as f64,
+        "p50": percentile(50), "p95": percentile(95), "max": periods.last(),
+    })
+}
+
 pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
     let minimum = args.minimum_frames.unwrap_or(1);
     let spike = args.spike_ms.unwrap_or(20.0);
@@ -317,18 +360,7 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
         "wrong or unavailable PlaceId"
     );
     let frames = captured(&data)?;
-    let timer_list = data["TimerInfo"]
-        .as_array()
-        .context("missing MicroProfiler TimerInfo array")?;
-    let mut timers = HashMap::new();
-    for timer in timer_list {
-        let id = timer["id"].as_u64().context("invalid timer ID")?;
-        let name = timer["name"]
-            .as_str()
-            .filter(|s| s.len() <= 8192)
-            .context("invalid timer name")?;
-        ensure!(timers.insert(id, name).is_none(), "duplicate timer ID");
-    }
+    let timers = timer_names(&data)?;
     let mut cpu_markers = BTreeMap::new();
     let mut gpu_markers = BTreeMap::new();
     let gpu_flags = data["ThreadGpu"].as_array().unwrap();
@@ -382,8 +414,6 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
     );
     let (marker_count, markers) = rank_markers(cpu_markers);
     let (gpu_marker_count, gpu_markers) = rank_markers(gpu_markers);
-    periods.sort_by(f64::total_cmp);
-    let percentile = |p: usize| periods[(periods.len() * p).div_ceil(100) - 1];
     let window = if let Some(marker) = &args.marker {
         let mode = if args.expected_frames.is_some() {
             Coverage::Full
@@ -421,13 +451,15 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
     } else {
         None
     };
+    let physics = physics::split(&data, window.as_ref().map(|w| (w.first, w.last)))?;
     Ok(json!({
         "path":args.path, "source":"microprofiler","place_id":place_id,"side":data["Harness"]["Side"],"coverage":"sample","frame_count":frames.len(),
         "usable_timing_frames":periods.len(),"frames":intervals,
-        "frame_interval_ms":{"mean":periods.iter().sum::<f64>()/periods.len() as f64,"p50":percentile(50),"p95":percentile(95),"max":periods.last()},
+        "frame_interval_ms":interval_times(periods),
         "spike_threshold_ms":spike,"spike_count":spike_count,"spikes":spikes,
         "marker_metric":"Inclusive durations of matching enter/leave events within one thread and frame",
         "marker_count":marker_count,"markers":markers,"gpu_marker_count":gpu_marker_count,"gpu_markers":gpu_markers,"window":window,
+        "physics":physics,
     }))
 }
 

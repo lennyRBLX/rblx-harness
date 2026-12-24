@@ -1,9 +1,6 @@
-#[path = "support/mcp.rs"]
-mod mcp;
-
 use serde::Deserialize;
-use serde_json::json;
-use std::{collections::BTreeSet, fs, path::Path};
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
 #[derive(Deserialize)]
 struct Fixtures {
@@ -38,57 +35,84 @@ fn performance_audit_checks_microprofiler_capture_lifecycle() {
         .iter()
         .map(|case| format!("ReplicatedStorage/{}", case.name))
         .collect::<Vec<_>>();
-    let scripts: Vec<_> = fixtures
+    let mut scripts: Vec<_> = fixtures
         .cases
         .iter()
         .zip(&paths)
         .map(|(case, path)| json!({"path": path, "class": "ModuleScript", "source": case.source}))
         .collect();
+    let lookup = "ReplicatedStorage/Lookup";
+    let broken = "ReplicatedStorage/Broken";
+    for (path, source) in [
+        (lookup, "return table.find({1, 2}, 2)\n"),
+        (broken, "local unfinished =\n"),
+    ] {
+        scripts.push(json!({"path": path, "class": "ModuleScript", "source": source}));
+    }
     let state = temp.path().join("studio.json");
-    fs::write(&state, json!({"place_id": 4242, "scripts": scripts}).to_string()).unwrap();
-    let launcher = temp.path().join("studio-mcp");
     fs::write(
-        &launcher,
-        format!(
-            "#!/bin/sh\nexec /usr/bin/python3 '{}' '{}'\n",
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/studio_link/fake_studio.py")
-                .display(),
-            state.display()
-        ),
+        &state,
+        json!({"place_id": 4242, "scripts": scripts}).to_string(),
     )
     .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let launcher = launcher.to_string_lossy().into_owned();
-    let envs = [("ROBLOX_STUDIO_MCP", launcher.as_str()), ("RBLX_HARNESS_TESTING", "1")];
-    let response = mcp::call_env(
-        &root,
-        &home,
-        &envs,
-        "performance_audit",
-        json!({"studio_id": "fake", "paths": ["ReplicatedStorage"]}),
+    let studio = format!(
+        "/usr/bin/python3 '{}' '{}'",
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/guards/fake_studio.py")
+            .display(),
+        state.display()
     );
-    let report = &response["structuredContent"];
-    assert_eq!(report["status"], "failed", "{response}");
-    let findings = report["findings"].as_array().unwrap();
+    let check = |paths: &[&str]| -> Value {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
+        command
+            .arg("--root")
+            .arg(&root)
+            .args(["check", "studio", "--only", "performance", "--json"])
+            .args(["--studio-id", "fake", "--mcp-cmd", &studio])
+            .env("HOME", &home)
+            .env("RBLX_HARNESS_TESTING", "1");
+        for path in paths {
+            command.args(["--path", path]);
+        }
+        let out = command.output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
+    };
+    let mut named: Vec<&str> = paths.iter().map(String::as_str).collect();
+    named.push(lookup);
+    let report = check(&named);
+    assert_eq!(report["blocked"], true, "{report}");
+    assert_eq!(report["rules"][0]["family"], "performance", "{report}");
+    let findings = report["rules"][0]["findings"].as_array().unwrap();
     for (case, path) in fixtures.cases.iter().zip(&paths) {
         let mut observed = BTreeSet::new();
-        for finding in findings.iter().filter(|finding| finding["path"] == *path) {
+        for finding in findings
+            .iter()
+            .filter(|finding| finding["instance_path"] == *path)
+        {
             let id = finding["id"].as_str().unwrap();
-            let severity = match id {
-                "OPT24" | "OPT25" => "error",
-                "OPT26" => "advisory",
+            let error = match id {
+                "OPT24" | "OPT25" => true,
+                "OPT26" => false,
                 "GATE4" => panic!("{}: {finding}", case.name),
                 _ => continue,
             };
-            assert_eq!(finding["severity"], severity, "{finding}");
+            assert_eq!(finding["error"], error, "{finding}");
             observed.insert(id.to_owned());
         }
         assert_eq!(observed, case.rules, "{}: {report}", case.name);
     }
+    let found = |id: &str| {
+        findings
+            .iter()
+            .find(|f| f["instance_path"] == lookup && f["id"] == id)
+    };
+    assert_eq!(
+        found("OPT21").map(|f| &f["error"]),
+        Some(&json!(false)),
+        "{report}"
+    );
+    // A script the checker cannot parse blocks instead of reading clear.
+    let report = check(&[broken]);
+    assert_eq!(report["blocked"], true, "{report}");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }

@@ -4,6 +4,25 @@ local function log(call)
 	table.insert(calls, call)
 end
 
+-- Stands in for JSONEncode, which refuses a string that is not UTF-8 and writes a non-finite
+-- number as invalid JSON.
+local function encode(value)
+	local function check(item)
+		if type(item) == "string" then
+			assert(utf8.len(item), "Can't convert to JSON")
+		elseif type(item) == "number" then
+			assert(math.abs(item) < math.huge, "invalid JSON number")
+		elseif type(item) == "table" then
+			for key, child in item do
+				check(key)
+				check(child)
+			end
+		end
+	end
+	check(value)
+	return json.serialize(value)
+end
+
 local function frame(id, start, duration)
 	return {
 		FrameId = id,
@@ -16,16 +35,19 @@ local function frame(id, start, duration)
 	}
 end
 
-local frames = { frame(100, 10, 16), frame(101, 26, 30) }
+-- Frames 102 and 103 are the slowest, and their CPU events are missing in part or in full.
+local frames = { frame(100, 10, 16), frame(101, 26, 30), frame(102, 56, 40), frame(103, 96, 50) }
 local data = {
 	Frames = frames,
-	DetailedFrames = frames,
+	DetailedFrames = { frames[1], frames[2], frames[3] },
 	RequestedDurationSeconds = 0.5,
 	ActualDurationSeconds = 0.53,
 	TickToMsCpu = 1,
 	EventCoverageByFrameAbsoluteId = {
 		[200] = { HasCpuData = true, HasGpuData = false, IsPartial = false, IsGpuPartial = true },
 		[201] = { HasCpuData = true, HasGpuData = true, IsPartial = false, IsGpuPartial = false },
+		[202] = { HasCpuData = true, HasGpuData = true, IsPartial = true, IsGpuPartial = false },
+		[203] = { HasCpuData = false, HasGpuData = false, IsPartial = true, IsGpuPartial = false },
 	},
 	Counters = {
 		Counters = {
@@ -41,6 +63,24 @@ local data = {
 		},
 	},
 }
+
+local timer = { TimerId = 7, Name = "Script_Move", GroupId = 1 }
+data.Descriptors = {
+	Timers = { timer },
+	TimersById = { [7] = timer },
+	Groups = { { GroupId = 1, Name = "Script" } },
+	Threads = { { ThreadId = 2, Name = "RBX Main" } },
+	ScriptNamesByTimerId = { [7] = "Move" },
+}
+if unreadable then
+	-- Names cut inside a character, and a counter sample that is not a number.
+	timer.Name = "Script_Caf\xC3"
+	data.Descriptors.ScriptNamesByTimerId[7] = "Caf\xC3"
+	data.Descriptors.Groups[1].Name = "\xFF"
+	data.Descriptors.Threads[1].Name = "\xFF"
+	data.Counters.Counters[3].Name = "\xFF"
+	table.insert(data.Counters.SeriesById[2].Samples, 1, { FrameId = 100, Value = 0 / 0 })
+end
 
 local client = {}
 function client:CaptureAsync(seconds, count)
@@ -59,16 +99,24 @@ function client:AnalyzeFrame(capture, id)
 	return {
 		Scopes = { { Name = "CPU" } },
 		GpuScopes = { { Name = "GPU" } },
-		ScriptScopes = { { Name = "Script" } },
+		ScriptScopes = {
+			{ Name = "Script" },
+			{ Name = timer.Name, ScriptName = data.Descriptors.ScriptNamesByTimerId[7] },
+		},
 		HasGpuData = id == 201,
 		GpuActiveMilliseconds = 5,
 		UnmatchedExitCount = 1,
 		OpenScopeCount = 2,
 	}
 end
-function client:ExportRobloxViewerData()
+function client:ExportRobloxViewerData(capture)
 	log("viewer")
 	if failure == "export" then error("export error") end
+	local descriptors = capture.Descriptors
+	encode({ descriptors.Timers, descriptors.Groups, descriptors.Threads, capture.Counters.Counters })
+	for _, series in capture.Counters.SeriesById do
+		encode(series.Samples)
+	end
 	return 'function InitDataImpl() {\n\tvar CaptureData = {"Format":"RobloxMicroProfiler.InitData.v1"};\n\twindow.DumpHost'
 end
 function client:ExportHtml(_, options)
@@ -101,7 +149,7 @@ local packages = { FindFirstChild = function(_, name) assert(name == "MicroProfi
 local services = {
 	MicroProfilerService = service,
 	ReplicatedStorage = { FindFirstChild = function(_, name) assert(name == "Packages") return packages end },
-	HttpService = { JSONEncode = function(_, data) return json.serialize(data) end },
+	HttpService = { JSONEncode = function(_, data) return encode(data) end },
 	EncodingService = { Base64Encode = function(_, data) return data end },
 }
 local game = {

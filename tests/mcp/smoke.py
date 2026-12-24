@@ -19,13 +19,12 @@ HERE = Path(__file__).resolve().parent
 FAKE_STUDIO = HERE.parent / "fixtures/studio_link/fake_studio.py"
 MANIFEST = {"schema": 1, "places": ["Lobby"], "assets": [],
             "services": "shared: Inventory", "controllers": "Lobby: Movement"}
-SERIALIZE = 'return game:GetService("HttpService"):JSONEncode({})\n'
 TOOLS = {
     "api_access", "project_inspect", "test_decode", "write_boilerplate",
     "lsp_diagnostics", "lsp_symbols", "lsp_navigate", "lsp_inspect", "lsp_edit",
-    "performance_audit", "debug_console", "test_compare", "profile_frames",
+    "debug_console", "test_compare", "profile_frames",
     "profile_memory", "script_hotspots", "profile_flamegraph", "microprofiler_scopes",
-    "studio_stats", "microprofiler_snapshot",
+    "studio_stats", "microprofiler_snapshot", "search_scripts", "read_script", "edit_script",
 }
 
 
@@ -52,7 +51,7 @@ async def exercise(client, rpc_error, cache, root, state):
     assert "harness api --sync" in unavailable["content"][0]["text"], unavailable
     print("PASS missing API cache: recovery command returned")
     shutil.copyfile(HERE / "fixtures/API-Dump.json", cache / "API-Dump.json")
-    access = await call("api_access", query)
+    access = await call("api_access", {**query, "context": True})
     context, member = access["structuredContent"]["records"]
     assert context["record"] == "class-context", context
     assert member["schema"] == "roblox-evidence-v1", member
@@ -121,6 +120,11 @@ async def exercise(client, rpc_error, cache, root, state):
     repeated = (await call("write_boilerplate", query))["structuredContent"]
     assert repeated == {**created, "created": False}, repeated
     await call("write_boilerplate", {**query, "name": "../Outside"}, expected_error=True)
+    query = {"kind": "module", "name": "Sword", "parent": "ServerScriptService.Services.Shop", "studio_id": "fake"}
+    created = (await call("write_boilerplate", query))["structuredContent"]
+    assert created == {"path": "ServerScriptService/Services/Shop/Sword", "created": True}, created
+    assert "return m" in studio_source(created["path"]), state.read_text()
+    await call("write_boilerplate", {**query, "kind": "service"}, expected_error=True)
     assert project_files() == before, "write_boilerplate wrote a project file"
     print("PASS write_boilerplate: creates the service in Studio, supports retries and writes no file")
 
@@ -235,12 +239,10 @@ async def exercise_profiling(call, root):
     assert group["delta_us"] == -20 and group["delta_percent"] == -40, timing
     print("PASS test_compare: paired workload timing and percentage delta")
 
-    audit = await report("performance_audit", {"studio_id": "fake", "paths": ["ServerScriptService/Serialize"]})
-    assert any(f["id"] == "OPT21" and f["path"] == "ServerScriptService/Serialize" for f in audit["findings"]), audit
     await call("script_hotspots", {"path": "../fixtures/API-Dump.json"}, expected_error=True)
     await call("studio_stats", {"studio_id": "", "side": "CLIENT"}, expected_error=True)
     await call("microprofiler_snapshot", {"studio_id": "", "datamodel": "Edit"}, expected_error=True)
-    print("PASS performance_audit, project boundaries and Studio target validation")
+    print("PASS project boundaries and Studio target validation")
 
 
 async def main(binary, profiles):
@@ -250,9 +252,7 @@ async def main(binary, profiles):
         (root / "manifest.json").write_text(json.dumps(MANIFEST))
         shutil.copyfile(HERE / "fixtures/results.log", root / "results.log")
         state = Path(tmp) / "studio.json"
-        state.write_text(json.dumps({"place_id": 4242, "scripts": [
-            {"path": "ServerScriptService/Serialize", "class": "ModuleScript", "source": SERIALIZE},
-        ]}))
+        state.write_text(json.dumps({"place_id": 4242, "scripts": []}))
         launcher = Path(tmp) / "studio-mcp"
         launcher.write_text(f"#!/bin/sh\nexec /usr/bin/python3 '{FAKE_STUDIO}' '{state}'\n")
         launcher.chmod(0o755)

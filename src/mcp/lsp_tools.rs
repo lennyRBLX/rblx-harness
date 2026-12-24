@@ -22,6 +22,12 @@ pub(super) struct LspReport {
     pub plugin: String,
     /// Documents opened, changed and closed by this call's Studio sync, the open count and ms.
     pub sync: Value,
+    /// Scripts read as open editor drafts, which differ from the stored source. Absent without
+    /// any; at most 50, with `drafts_total` when there are more.
+    pub drafts: Option<Vec<String>>,
+    /// Scripts left out because their text is not UTF-8. Absent without any; at most 50, with
+    /// `not_utf8_total` when there are more.
+    pub not_utf8: Option<Vec<String>>,
     /// Feature fields: `items` rows name scripts by instance path with 1-based line and column.
     #[serde(flatten)]
     pub fields: Map<String, Value>,
@@ -54,7 +60,8 @@ enum SymbolKind {
     /// Symbols across the place matching query, after the scripts whose name contains it
     /// (with their line counts).
     Workspace,
-    /// The outline of one script.
+    /// The outline of one script: its functions, types and top-level names, in short rows
+    /// that page with cursor.
     Document,
     /// Foldable line ranges of one script.
     Folding,
@@ -72,7 +79,13 @@ struct Symbols {
     /// Name fragment for workspace; empty lists every symbol.
     #[serde(skip_serializing_if = "Option::is_none")]
     query: Option<String>,
-    /// Rows to return, 1 to 500. Default 100.
+    /// For document: list every symbol, local variables and parameters included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    all: Option<bool>,
+    /// For document: the next_cursor of the page before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<usize>,
+    /// Rows to return, 1 to 500. Default 100; for document, as many as fit a page.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 500))]
     limit: Option<usize>,
@@ -101,11 +114,16 @@ struct Navigate {
     kind: NavigateKind,
     /// Script instance path, such as ReplicatedStorage/Modules/Inventory.
     path: String,
+    /// The symbol's name, such as add or Inventory.add: with line, its use on that line;
+    /// alone, its declaration in the script. Not with column or links.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 256))]
+    name: Option<String>,
     /// 1-based line of the symbol. Not with links.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     line: Option<usize>,
-    /// 1-based column, counted in characters. Not with links.
+    /// 1-based column, counted in characters, instead of name. It must stand on a name.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     column: Option<usize>,
@@ -139,12 +157,19 @@ struct Inspect {
     kind: InspectKind,
     /// Script instance path.
     path: String,
+    /// A name at the position, such as add or Inventory.add, instead of column. With line, its
+    /// use on that line; alone, its declaration in the script. signature_help takes the line
+    /// of a call; completion completes the name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 256))]
+    name: Option<String>,
     /// 1-based line: the position for hover, signature_help and completion, the first line
     /// for inlay_hints and semantic_tokens (default 1).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     line: Option<usize>,
-    /// 1-based column in characters, for hover, signature_help and completion.
+    /// 1-based column in characters, for hover, signature_help and completion. For hover it
+    /// must stand on a name.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     column: Option<usize>,
@@ -249,7 +274,8 @@ impl Harness {
 
     /// Use to find where a function, type or table is declared across a place, to outline one
     /// script, or to get its foldable ranges. Kind workspace searches by name; document and
-    /// folding need a script path. Returns symbols with name, kind, container and location.
+    /// folding need a script path. Returns symbols with name, kind, container and location; an
+    /// outline pages with next_cursor. To find text use search_scripts.
     #[tool(
         annotations(
             read_only_hint = true,
@@ -264,8 +290,10 @@ impl Harness {
     }
 
     /// Use before changing a function or type, to follow it: definition, type definition,
-    /// references, incoming or outgoing calls at a position, or a script's require links.
-    /// Returns locations by instance path with 1-based line, column and the line's text.
+    /// references, incoming or outgoing calls of a symbol given by name or position, or a
+    /// script's require links. Returns locations by instance path with 1-based line, column and
+    /// the line's text, and `at`, the name the call resolved to. A position off a name is an
+    /// error that lists the names on its line.
     #[tool(
         annotations(
             read_only_hint = true,
@@ -279,9 +307,9 @@ impl Harness {
         self.lsp_call("navigate", input, |_| false).await
     }
 
-    /// Use to read what the type checker knows at a spot: hover types with doc comments,
-    /// signature help, completions, inlay hints, Color3 values or semantic tokens. Returns the
-    /// hover text, signatures, or rows by 1-based line and column.
+    /// Use to read what the type checker knows at a name or position: hover types with doc
+    /// comments, signature help, completions, inlay hints, Color3 values or semantic tokens.
+    /// Returns the hover text, signatures, or rows by 1-based line and column.
     #[tool(
         annotations(
             read_only_hint = true,

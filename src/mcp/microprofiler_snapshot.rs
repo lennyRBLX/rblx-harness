@@ -1,4 +1,7 @@
-use crate::studio::StudioRpc;
+use crate::{
+    profile::frame_mcp::{physics, summary},
+    studio::StudioRpc,
+};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use schemars::JsonSchema;
@@ -58,6 +61,33 @@ pub(super) struct Snapshot {
 }
 
 pub(super) fn capture(root: &Path, input: Snapshot) -> Result<Value> {
+    let mut connection = None;
+    capture_with(root, input, |id, side, request| {
+        let rpc = match &mut connection {
+            Some(rpc) => rpc,
+            None => connection.insert(StudioRpc::new(None, 20)?),
+        };
+        let request_json = serde_json::to_string(&request)?;
+        let mut delimiter = String::from("==");
+        while request_json.contains(&format!("]{delimiter}]")) {
+            delimiter.push('=');
+        }
+        let code = format!(
+            "local capture = (function()\n{CAPTURE}\nend)()\nlocal handle = (function()\n{TRANSPORT}\nend)()\nreturn handle(capture, game:GetService(\"HttpService\"):JSONDecode([{delimiter}[{request_json}]{delimiter}]))"
+        );
+        rpc.call(
+            "execute_luau",
+            json!({"code": code, "datamodel_type": side}),
+            Some(id),
+        )
+    })
+}
+
+fn capture_with(
+    root: &Path,
+    input: Snapshot,
+    mut call: impl FnMut(&str, &str, Value) -> Result<String>,
+) -> Result<Value> {
     ensure!(
         !input.studio_id.trim().is_empty() && input.studio_id.len() <= 256,
         "supply a Studio instance ID"
@@ -106,22 +136,6 @@ pub(super) fn capture(root: &Path, input: Snapshot) -> Result<Value> {
 
     let side = input.datamodel.name();
     let token = uuid::Uuid::new_v4().simple().to_string();
-    let mut rpc = StudioRpc::new(None, 20)?;
-    let mut call = |request: Value| -> Result<String> {
-        let request_json = serde_json::to_string(&request)?;
-        let mut delimiter = String::from("==");
-        while request_json.contains(&format!("]{delimiter}]")) {
-            delimiter.push('=');
-        }
-        let code = format!(
-            "local capture = (function()\n{CAPTURE}\nend)()\nlocal handle = (function()\n{TRANSPORT}\nend)()\nreturn handle(capture, game:GetService(\"HttpService\"):JSONDecode([{delimiter}[{request_json}]{delimiter}]))"
-        );
-        rpc.call(
-            "execute_luau",
-            json!({"code": code, "datamodel_type": side}),
-            Some(&input.studio_id),
-        )
-    };
     let request = json!({
         "token": token,
         "side": side,
@@ -138,7 +152,7 @@ pub(super) fn capture(root: &Path, input: Snapshot) -> Result<Value> {
             args["first"] = json!(first);
             args["last"] = json!(last);
         }
-        call(args)
+        call(&input.studio_id, side, args)
     };
     if input.runner_path.is_none() {
         ensure!(
@@ -157,7 +171,8 @@ pub(super) fn capture(root: &Path, input: Snapshot) -> Result<Value> {
         })
     };
 
-    let mut report: Value = serde_json::from_slice(&read("report")?)
+    let report_data = read("report")?;
+    let report: Value = serde_json::from_slice(&report_data)
         .context("Studio did not return a MicroProfiler report")?;
     ensure!(
         report["schema"] == "roblox-microprofiler-frames-v2"
@@ -166,6 +181,7 @@ pub(super) fn capture(root: &Path, input: Snapshot) -> Result<Value> {
                 .is_some_and(|frames| (1..=256).contains(&frames.len())),
         "Studio returned an incomplete MicroProfiler report"
     );
+    let mut result = summary::summarize(&report)?;
     let directory = capture_directory(root)?;
     let viewer_data = read("viewer_data")?;
     let viewer: Value =
@@ -183,17 +199,18 @@ pub(super) fn capture(root: &Path, input: Snapshot) -> Result<Value> {
         "Invalid MicroProfiler HTML export"
     );
     fs::write(directory.path().join("capture.html"), html)?;
+    fs::write(directory.path().join("report.json"), report_data)?;
     let saved = directory.keep();
-    report["viewer_data_path"] = json!(crate::relative_source_path(
-        root,
-        &saved.join("viewer-data.json")
-    )?);
-    report["html_path"] = json!(crate::relative_source_path(
-        root,
-        &saved.join("capture.html")
-    )?);
-    report["datamodel"] = json!(side);
-    report["studio_id"] = json!(input.studio_id);
+    for (key, name) in [
+        ("viewer_data_path", "viewer-data.json"),
+        ("html_path", "capture.html"),
+        ("report_path", "report.json"),
+    ] {
+        result[key] = json!(crate::relative_source_path(root, &saved.join(name))?);
+    }
+    result["physics"] = physics::report(viewer);
+    result["datamodel"] = json!(side);
+    result["studio_id"] = json!(input.studio_id);
     let released = execute("release", None).and_then(|reply| {
         ensure!(
             reply.trim() == "released",
@@ -202,9 +219,9 @@ pub(super) fn capture(root: &Path, input: Snapshot) -> Result<Value> {
         Ok(())
     });
     if let Err(error) = released {
-        report["release_warning"] = json!(error.to_string());
+        result["release_warning"] = json!(error.to_string());
     }
-    Ok(report)
+    Ok(result)
 }
 
 fn wait_for_capture(mut status: impl FnMut() -> Result<String>) -> Result<Value> {
@@ -271,4 +288,67 @@ fn capture_directory(root: &Path) -> Result<tempfile::TempDir> {
         .prefix("capture-")
         .tempdir_in(output)?;
     Ok(directory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::frame_mcp::{self, physics::fixture};
+
+    #[test]
+    fn physics_split_matches_profile_frames_on_the_saved_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let viewer = fixture::viewer(&[0., 4., 16.], fixture::STEP);
+        let frames: Vec<_> = viewer["Frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| {
+                let interval =
+                    frame["FrameEnd"].as_f64().unwrap() - frame["FrameStart"].as_f64().unwrap();
+                json!({
+                    "frame_id": frame["Id"], "cpu_ms": interval, "paused": false,
+                    "incomplete": false, "cpu_partial": false, "gpu_partial": false,
+                })
+            })
+            .collect();
+        let report = json!({
+            "schema": "roblox-microprofiler-frames-v2", "frames": frames,
+            "worst_frames": [], "memory_counters": [],
+        });
+        let exports = json!({
+            "report": STANDARD.encode(report.to_string()),
+            "viewer_data": STANDARD.encode(viewer.to_string()),
+            "html": STANDARD.encode("<!doctype html>"),
+        });
+        let input = serde_json::from_value(json!({
+            "studio_id": format!("test-{}", uuid::Uuid::new_v4()), "datamodel": "Server",
+        }))
+        .unwrap();
+        let snapshot = capture_with(&root, input, |_, side, request| {
+            assert_eq!(side, "Server");
+            Ok(match request["action"].as_str().unwrap() {
+                "start" => "started".into(),
+                "status" => json!({"status": "complete", "sizes": {
+                    "report": exports["report"].as_str().unwrap().len(),
+                    "viewer_data": exports["viewer_data"].as_str().unwrap().len(),
+                    "html": exports["html"].as_str().unwrap().len(),
+                }})
+                .to_string(),
+                "read" => {
+                    let bound = |key: &str| request[key].as_u64().unwrap() as usize;
+                    let text = exports[request["kind"].as_str().unwrap()].as_str().unwrap();
+                    text[bound("first") - 1..bound("last")].to_owned()
+                }
+                "release" => "released".into(),
+                action => panic!("{action}"),
+            })
+        })
+        .unwrap();
+        let args = json!({"path": snapshot["viewer_data_path"]});
+        let saved = frame_mcp::frames(&root, &serde_json::from_value(args).unwrap()).unwrap();
+        assert_eq!(snapshot["physics"]["status"], "available", "{snapshot}");
+        assert_eq!(snapshot["physics"], saved["physics"]);
+    }
 }

@@ -1,6 +1,7 @@
 """Fake StudioMCP for the language-server broker: the studio_link fake's place, reads and
 commits, plus `list_roblox_studios` and the broker's `shared.__HarnessLsp` diff program. An
-instance with the attribute `HarnessBackup` true hides the scripts below it from the diff."""
+instance with the attribute `HarnessBackup` true hides the scripts below it from the diff. A
+script's optional `editor` is its draft, and `not_utf8` marks one whose text is not UTF-8."""
 import json, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -21,20 +22,27 @@ def sync(state, req):
         states[req["key"]] = st
     if st["pending"] and req.get("ack") == st["pending"]["gen"]:
         st["known"] = st["pending"]["map"]
-    counts, sources = {}, {}
+    counts, sources, drafts, broken = {}, {}, {}, set()
     for s in state["scripts"]:
         if any(s["path"] == r or s["path"].startswith(r + "/") for r in roots):
             continue
         counts[s["path"]] = counts.get(s["path"], 0) + 1
-        sources[s["path"]] = s["source"]
+        if s.get("not_utf8"):
+            broken.add(s["path"])
+            continue
+        sources[s["path"]] = s.get("editor", s["source"])
+        if sources[s["path"]] != s["source"]:
+            drafts[s["path"]] = digest(s["source"])
     ambiguous = sorted(p for p, n in counts.items() if n > 1)
     for p in ambiguous:
-        del sources[p]
+        sources.pop(p, None)
+        drafts.pop(p, None)
     st["gen"] += 1
     st["pending"] = {"gen": st["gen"], "map": sources}
     state.setdefault("diff_calls", 0)
     state["diff_calls"] += 1
-    head = {"gen": st["gen"], "place_id": state["place_id"], "ambiguous": ambiguous, "backups": roots}
+    head = {"gen": st["gen"], "place_id": state["place_id"], "ambiguous": ambiguous, "backups": roots,
+            "not_utf8": sorted(broken - set(ambiguous))}
     if req.get("reset"):
         st["known"] = {}
         return reply(dict(head, reset=True))
@@ -42,7 +50,7 @@ def sync(state, req):
     added = sorted(p for p in sources if p not in known)
     changed = sorted(p for p in sources if p in known and known[p] != sources[p])
     removed = sorted(p for p in known if p not in sources)
-    body = dict(head, added=added, changed=changed, removed=removed)
+    body = dict(head, drafts=sorted([p, d] for p, d in drafts.items()), added=added, changed=changed, removed=removed)
     if enc(body) > req["budget"]:
         return reply(dict(head, overflow=True))
     return reply(body)

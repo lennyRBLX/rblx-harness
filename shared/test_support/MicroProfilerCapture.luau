@@ -158,7 +158,7 @@ local function reportCapture(client, capture, side)
 			GpuPartial = gpuPartial,
 			Coverage = coverage,
 		}
-		if not frame.IsPaused and not frame.IsIncomplete then
+		if not frame.IsPaused and not frame.IsIncomplete and not cpuPartial then
 			table.insert(candidates, i)
 		end
 	end
@@ -233,8 +233,46 @@ local function encode(text)
 	return buffer.tostring(EncodingService:Base64Encode(buffer.fromstring(text)))
 end
 
+-- The package reads names as raw bytes and counter samples as raw doubles.
+-- JSONEncode refuses a name that is not UTF-8 and writes a non-finite
+-- sample as invalid JSON. Give such a name the package's label for an
+-- unknown ID, and drop the sample.
+local function clearUnreadable(capture)
+	const descriptors, counters = capture.Descriptors, capture.Counters
+	const lists = {
+		Timer = descriptors.Timers,
+		Group = descriptors.Groups,
+		Thread = descriptors.Threads,
+		Counter = counters.Counters,
+	}
+	for kind, list in lists do
+		for _, descriptor in list do
+			if not utf8.len(descriptor.Name) then
+				descriptor.Name = `{kind} #{descriptor[kind .. "Id"]}`
+			end
+		end
+	end
+
+	const scriptNames = descriptors.ScriptNamesByTimerId
+	for id, name in scriptNames do
+		if not utf8.len(name) then
+			scriptNames[id] = `Timer #{id}`
+		end
+	end
+
+	for _, series in counters.SeriesById do
+		for i = #series.Samples, 1, -1 do
+			const value = series.Samples[i].Value
+			if value ~= value or math.abs(value) == math.huge then
+				table.remove(series.Samples, i)
+			end
+		end
+	end
+end
+
 local function writeExportsAsync(client, capture, side)
 	assert(#capture.Frames > 0, "MicroProfiler captured no frames")
+	clearUnreadable(capture)
 	const report, metadata = reportCapture(client, capture, side)
 	const options = { DumpHost = game.Name .. " / " .. side, Compress = true }
 	const viewerScript = client:ExportRobloxViewerData(capture, options)

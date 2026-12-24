@@ -1,3 +1,6 @@
+#[path = "support/bridge.rs"]
+mod bridge;
+
 use rblx_harness::source_digest::digest;
 use serde_json::{json, Value};
 use std::{
@@ -111,6 +114,8 @@ fn hot_reload_and_source_persistence_refuse_stale_state_and_preserve_callers() {
         "--revision",
         "0",
         "--audited",
+        "--wait",
+        "0",
     ];
     let patch = generate_in(dir, &args, Some(new_bytes));
     assert_eq!(
@@ -175,6 +180,18 @@ fn hot_reload_and_source_persistence_refuse_stale_state_and_preserve_callers() {
     assert!(!snapshot.contains("Stored = Target.Source,"));
     assert_empty(dir);
 
+    // Several paths share one read-only call.
+    let several = generate_in(
+        dir,
+        &[
+            "studio", "source", "snapshot", "--side", "Edit", "--path", target, "--path",
+            r#"["ReplicatedStorage", "Other"]"#,
+        ],
+        None,
+    );
+    assert_eq!(several.matches("table.insert(Scripts, Snapshot(Target))").count(), 2);
+    drive_flat_bridge(dir, &patch, target, &old_digest, old_bytes, new_bytes);
+
     // Persist goes through the batch writer and needs a Studio target.
     let persist = run_in(
         Some(dir),
@@ -224,6 +241,169 @@ fn hot_reload_and_source_persistence_refuse_stale_state_and_preserve_callers() {
         assert!(result.stdout.is_empty(), "invalid {name} printed Luau");
     }
     assert_empty(dir);
+}
+
+/// Runs the flat patch, its undo, the watchdog and the candidate limit against the real bridge.
+fn drive_flat_bridge(
+    dir: &Path,
+    patch: &str,
+    target: &str,
+    old_digest: &str,
+    old: &[u8],
+    new: &[u8],
+) {
+    let Some(lute) = lute_or_unrun("flat hot reload fixture") else {
+        return;
+    };
+    let gen = |action: &str, side: &str, extra: &[&str], stdin: Option<&[u8]>| {
+        let mut args = vec!["studio", "reload", action, "--side", side, "--session", "HR1"];
+        args.extend(extra);
+        generate_in(dir, &args, stdin)
+    };
+    let patch2 = gen(
+        "patch",
+        "Server",
+        &[
+            "--path", target, "--source", "-", "--expected-digest", old_digest, "--revision", "2",
+            "--audited", "--wait", "0",
+        ],
+        Some(new),
+    );
+    let commands = [
+        ("client", gen("bootstrap", "Client", &["--wait", "0"], None)),
+        ("bootstrap", gen("bootstrap", "Server", &["--wait", "0"], None)),
+        ("bridge", gen("status", "Server", &[], None)),
+        ("status", gen("status", "Server", &["--path", target], None)),
+        ("patch", patch.to_string()),
+        ("patch2", patch2),
+        (
+            "undo",
+            gen("undo", "Server", &["--path", target, "--revision", "1", "--wait", "0"], None),
+        ),
+    ];
+    let sources = json!({
+        "PatchCore": include_str!("../tools/hot_reload/PatchCore.luau"),
+        "Calls": include_str!("../tools/hot_reload/Calls.luau"),
+        "GuiTargets": include_str!("../tools/hot_reload/GuiTargets.luau"),
+        "Watch": include_str!("../tools/hot_reload/Watch.luau"),
+        "Runner": include_str!("../tools/hot_reload/Bridge.server.luau"),
+    });
+    let text = bridge::run(
+        &lute,
+        include_str!("fixtures/hot_reload.luau"),
+        &commands,
+        json!({
+            "old": String::from_utf8_lossy(old), "new": String::from_utf8_lossy(new),
+            "sources": sources,
+        }),
+    );
+    assert!(text.contains("HR1 pass"), "{text}");
+}
+
+/// With a Studio target the reload and source verbs send their Luau themselves: one call per
+/// window, in the datamodel `--side` names, and the decoded reply on stdout.
+#[test]
+fn hot_reload_and_source_verbs_run_in_the_chosen_studio_windows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("AGENTS.md"), "<!-- BEGIN rblx-harness project guidance -->\n## places\n\nGame|7\n<!-- END rblx-harness project guidance -->\n").unwrap();
+    let log = root.join("calls.jsonl");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hot_reload_studio.py");
+    let windows = json!({
+        "edit": {"mode": "Edit", "reply": {"Scripts": [], "Status": "Failed"}},
+        "good": {"mode": "Play", "reply": {"Status": "Returned", "Count": 1, "Values": {"1": 5}}},
+        "bad": {"mode": "Held", "reply": {"Status": "Failed", "Message": "boom"}},
+        "refused": {"mode": "Held", "reply": {"error": "Bootstrap this side first"}},
+        "probe": {"mode": "Held", "reply": {"Status": "Failed", "Message": "ServerScriptService.X.@probe@:4: boom"}},
+    });
+    let cmd = format!("/usr/bin/python3 '{}' '{}' '{windows}'", script.display(), log.display());
+    let call = |args: &[&str]| -> (Option<i32>, Value, Vec<Value>) {
+        let _ = fs::remove_file(&log);
+        let mut full = vec!["--root", root.to_str().unwrap(), "studio"];
+        full.extend(args);
+        full.extend(["--mcp-cmd", &cmd]);
+        let output = run_in(Some(root), &full, None);
+        let calls = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let reply = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{e}: {text}{}", String::from_utf8_lossy(&output.stderr)));
+        (output.status.code(), reply, calls)
+    };
+    let shop = r#"["ReplicatedStorage", "Shop"]"#;
+    let buy = [
+        "reload", "invoke", "--side", "Client", "--session", "W1", "--path", shop, "--method",
+        "Buy",
+    ];
+    let invoke = |ids: &[&str]| {
+        let mut args = buy.to_vec();
+        for id in ids {
+            args.extend(["--studio-id", id]);
+        }
+        call(&args)
+    };
+
+    // One window prints its reply as it is.
+    let (code, reply, calls) = invoke(&["good"]);
+    assert_eq!((code, &reply), (Some(0), &windows["good"]["reply"]));
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["tool"], "execute_luau");
+    assert_eq!(calls[0]["datamodel_type"], "Client");
+    let sent = calls[0]["code"].as_str().unwrap();
+    assert!(sent.contains("Member = \"Buy\", Method = true"));
+    before(sent, "Reply.Source = nil", "JSONEncode(Reply)");
+
+    // Several windows print one row each, and a failed call or a raised error exits 2.
+    let (code, reply, calls) = invoke(&["good", "bad", "refused"]);
+    assert_eq!(code, Some(2), "{reply}");
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    let ids: Vec<&str> = reply.as_array().unwrap().iter().filter_map(|r| r["studio_id"].as_str()).collect();
+    assert_eq!(ids, ["good", "bad", "refused"]);
+    assert_eq!(reply[0]["Values"]["1"], 5);
+    assert_eq!(reply[1]["Message"], "boom");
+    assert_eq!(reply[2]["Status"], "Refused");
+    assert_eq!(reply[2]["Message"], "Bootstrap this side first");
+    assert_eq!(invoke(&["bad"]).0, Some(2));
+
+    // Snapshot reads every path in one call, and its reply is never judged.
+    let (code, reply, calls) = call(&[
+        "source", "snapshot", "--side", "Edit", "--path", shop, "--path",
+        r#"["ReplicatedStorage", "Other"]"#, "--studio-id", "edit",
+    ]);
+    assert_eq!((code, &reply), (Some(0), &windows["edit"]["reply"]));
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["datamodel_type"], "Edit");
+
+    // `--place` finds the window in the mode the side needs.
+    let status = ["reload", "status", "--session", "W1", "--place", "Game", "--side", "Server"];
+    let (code, _, calls) = call(&status);
+    assert_eq!((code, &calls[0]["studio_id"]), (Some(0), &json!("good")));
+    let (_, _, calls) =
+        call(&["source", "snapshot", "--side", "Edit", "--path", shop, "--place", "Game"]);
+    assert_eq!(calls[0]["studio_id"], "edit");
+
+    // A probe's error names the file and line it came from.
+    fs::create_dir(root.join(".probes")).unwrap();
+    fs::write(root.join(".probes/a.luau"), "local a = 1\nlocal b = 2\n").unwrap();
+    fs::write(root.join(".probes/b.luau"), "error(\"boom\")\n").unwrap();
+    let (code, reply, calls) = call(&[
+        "reload", "run", "--side", "Server", "--session", "W1", "--file", ".probes/a.luau",
+        "--file", ".probes/b.luau", "--config", r#"{"Rounds": 3}"#, "--studio-id", "probe",
+    ]);
+    assert_eq!((code, &reply["Message"]), (Some(2), &json!(".probes/b.luau:1: boom")));
+    assert!(calls[0]["code"].as_str().unwrap().contains("[\"Rounds\"] = 3"));
+
+    // Without a connection the verb exits 3.
+    let mut args = buy.to_vec();
+    args.extend(["--studio-id", "good", "--mcp-cmd", "/usr/bin/false"]);
+    let lost = run_in(Some(root), &[&["studio"][..], &args].concat(), None);
+    assert_eq!(lost.status.code(), Some(3));
+    let reply: Value = serde_json::from_slice(&lost.stdout).unwrap();
+    assert_eq!(reply["Status"], "Unavailable", "{reply}");
 }
 
 /// A fake StudioMCP over a JSON state file (tests/fixtures/studio_link/fake_studio.py).
@@ -532,15 +712,19 @@ fn hot_reload_singleton_patch_undo_and_refused_pairs() {
             "patch",
             &[
                 "--mode", "singleton", "--pairs", "-", "--expected-digest", &expected,
-                "--revision", revision, "--audited",
+                "--revision", revision, "--audited", "--wait", "0",
             ],
             Some(pairs.as_bytes()),
         )
     };
-    let undo = |revision: &str| with_target("undo", &["--revision", revision], None);
+    let undo = |revision: &str| with_target("undo", &["--revision", revision, "--wait", "0"], None);
     let commands = [
-        ("bootstrap", gen(base("bootstrap"), None)),
-        ("poll", gen(base("poll"), None)),
+        ("bootstrap", {
+            let mut args = base("bootstrap");
+            args.extend(["--wait".into(), "0".into()]);
+            gen(args, None)
+        }),
+        ("bridge", gen(base("status"), None)),
         ("status", with_target("status", &[], None)),
         ("patch", patch("0", &pairs("return 10", "return 25"))),
         ("undo", undo("1")),
@@ -583,28 +767,12 @@ fn hot_reload_singleton_patch_undo_and_refused_pairs() {
 
     // The driver holds only harness assets; the generated commands and the module sources
     // arrive over loopback, so no script source is written to disk.
-    let core = include_str!("../tools/hot_reload/PatchCore.luau");
-    let bridge = include_str!("../tools/hot_reload/Bridge.server.luau");
-    let fixture = include_str!("fixtures/hot_reload_singleton.luau");
-    let driver = format!(
-        "local json = require(\"@std/json\")\nlocal luau = require(\"@std/luau\")\nlocal net = require(\"@std/net\")\nlocal ARGS = {{ ... }}\nlocal response = net.request(ARGS[3] .. \"/input\")\nassert(response.ok, \"loopback input unavailable\")\nlocal input = json.deserialize(response.body) :: any\nlocal Core = (function()\n{core}\nend)()\nlocal Bridge = function(game, script, require, typeof, task)\n{bridge}\nend\nlocal commands = {{}}\nfor name, code in input.commands do\n\tif type(name) == \"string\" then\n\t\tcommands[name] = luau.load(luau.compile(\"return function(game, Instance)\\n\" .. code .. \"\\nend\"), name, setmetatable({{}}, {{ __index = _G }}))()\n\tend\nend\nlocal run = (function()\n{fixture}\nend)()\nrun(Core, Bridge, commands, input.old, input.patched, input.second)\n"
-    );
-    let scratch = tempfile::tempdir().unwrap();
-    let path = scratch.path().join("singleton_driver.luau");
-    fs::write(&path, driver).unwrap();
-    let input = json!({
-        "commands": commands.iter().map(|(n, c)| (n.to_string(), json!(c))).collect::<serde_json::Map<_, _>>(),
-        "old": old, "patched": patched, "second": second,
-    });
-    let result = rblx_harness::studio_write::run_lute_loopback(
+    let text = bridge::run(
         &lute,
-        &path,
-        &input,
-        std::time::Duration::from_secs(60),
-    )
-    .unwrap();
-    let text = format!("{}{}", result.stdout, result.stderr);
-    assert!(result.success, "{text}");
+        include_str!("fixtures/hot_reload_singleton.luau"),
+        &commands,
+        json!({"old": old, "patched": patched, "second": second}),
+    );
     for marker in [
         "HRS patch pass",
         "HRS undo pass",
@@ -704,6 +872,165 @@ end)
     assert!(records[1].result.failures.is_empty());
     assert_eq!(records[2].result.failed, 17);
     assert_eq!(records[2].result.failures.len(), 16);
+}
+
+/// Runs `tests/fixtures/test_support/<name>.luau` under Lute and returns its console and results.
+fn support_fixture(
+    lute: &Path,
+    name: &str,
+) -> (String, std::collections::BTreeMap<String, rblx_harness::buffer::BufferResult>) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new(lute)
+        .arg("run")
+        .arg(root.join(format!("tests/fixtures/test_support/{name}.luau")))
+        .arg(root)
+        .output()
+        .unwrap();
+    let console = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(console.contains("SCENARIOS|done"), "{console}");
+    let mut collector = rblx_harness::buffer::Collector::new(None);
+    collector.feed(&console);
+    let records = collector.finish().unwrap();
+    let results = records.into_iter().map(|r| (r.run, r.result)).collect();
+    (console, results)
+}
+
+#[test]
+fn jest_driver_lists_every_failing_test_and_runs_editor_drafts() {
+    let Some(lute) = lute_or_unrun("Jest driver") else {
+        return;
+    };
+    let (_, runs) = support_fixture(&lute, "jest");
+    let failed = &runs["failures"];
+    assert_eq!((failed.passed, failed.failed), (1, 5), "{failed:?}");
+    let names: Vec<_> = failed.failures.iter().map(|f| f.name.as_deref().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "Shop prices two",
+            "Shop prices three",
+            "Shop raises",
+            "Failing/Thrown.spec",
+            "Failing/Broken.spec",
+        ]
+    );
+    assert_eq!(
+        failed.reason,
+        "Shop prices two: Error: expect(received).toBe(expected) -- Object.is equality"
+    );
+    assert_eq!(
+        failed.failures[2].reason,
+        "Error: ReplicatedStorage.Failing.Shop.spec:15: boom"
+    );
+    assert_eq!(
+        failed.failures[3].reason,
+        "error: ReplicatedStorage.Failing.Thrown.spec:1: no shop"
+    );
+    let many = &runs["many"];
+    assert_eq!((many.failed, many.failures.len()), (40, 32));
+
+    // Without `drafts` the stored text runs, before and after a run with it.
+    for run in ["stored", "stored-again"] {
+        let result = &runs[run];
+        assert_eq!((result.status.as_str(), result.passed), ("pass", 1), "{result:?}");
+        assert_eq!(result.text, "stored");
+        assert!(result.sources.iter().all(|s| !s.draft));
+    }
+    let drafts = &runs["drafts"];
+    assert_eq!((drafts.text.as_str(), drafts.passed, drafts.failed), ("editor", 2, 1));
+    let sources: Vec<_> = drafts
+        .sources
+        .iter()
+        .map(|s| (s.instance.as_str(), s.draft))
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            ("ReplicatedStorage/Modules/Price", true),
+            ("ReplicatedStorage/Modules/Shop", false),
+            ("ReplicatedStorage/Modules/Shop.spec", true),
+        ],
+        "the module two requires deep is recorded"
+    );
+    assert_eq!(
+        drafts.sources[0].digest,
+        rblx_harness::source_digest::digest(b"return 7\n")
+    );
+    let broken = &runs["broken-draft"];
+    assert!(
+        broken.failures[0]
+            .reason
+            .starts_with("draft does not compile: ReplicatedStorage.Modules.Price:1: "),
+        "{broken:?}"
+    );
+    assert!(runs["line-endings"].sources.iter().all(|s| !s.draft));
+}
+
+#[test]
+fn runner_records_worst_samples_rated_cases_and_runs_without_a_driver() {
+    let Some(lute) = lute_or_unrun("Runner scenarios") else {
+        return;
+    };
+    let (console, runs) = support_fixture(&lute, "runner");
+    let reasons = |run: &str| -> Vec<(String, String)> {
+        let failures = &runs[run].failures;
+        failures.iter().map(|f| (f.id.clone(), f.reason.clone())).collect()
+    };
+    let pair = |id: &str, reason: &str| (id.to_string(), reason.to_string());
+    assert_eq!(
+        reasons("series"),
+        [
+            pair("DISTANCE", "DISTANCE Δ=5 limit 2 at frame 9: slope=40"),
+            pair("DRIFT", "DRIFT 0.731 limit 0.5 at 2: track=Walk"),
+            pair("SILENT", "SILENT has no samples"),
+        ]
+    );
+    assert_eq!(runs["series"].passed, 1);
+    assert_eq!(reasons("invalid"), [pair("RATIO", "RATIO nan limit 1 at 1")]);
+
+    // A case that leaves its tolerance is unrun and its failure does not count.
+    let rates = &runs["rates"];
+    assert_eq!((rates.status.as_str(), rates.passed, rates.failed, rates.skipped), ("unrun", 2, 0, 1));
+    assert_eq!(rates.reason, "dips-60 ran at 57.6 fps, worst second 24.0, target 60±5");
+    let steady = &rates.cases[0];
+    assert_eq!((steady.id.as_str(), steady.status.as_str()), ("steady-30", "pass"));
+    assert_eq!((steady.frame_rate, steady.physics_rate, steady.ping_ms), (Some(30.0), Some(240.0), Some(120.4)));
+    assert_eq!((rates.cases[1].status.as_str(), rates.cases[1].failed), ("unrun", 1));
+    assert_eq!((rates.cases[2].status.as_str(), rates.cases[2].target), ("pass", None));
+
+    let failed = reasons("case-failure");
+    assert_eq!(failed[0].0, "throws/error");
+    assert!(failed[0].1.ends_with("no character"), "{failed:?}");
+    assert_eq!(failed[1], pair("drifts/DRIFT", "drifts: DRIFT 0.9 limit 0.5 at 1: track=Run"));
+    let timeout = &runs["case-timeout"];
+    assert_eq!((timeout.status.as_str(), timeout.cases[0].status.as_str()), ("timeout", "unrun"));
+
+    let attributes = |run: &str| -> Vec<String> {
+        let prefix = format!("LOG|{run}|");
+        let line = console.lines().find_map(|l| l.strip_prefix(&prefix)).unwrap();
+        let folder = format!("HarnessRun_{run}");
+        line.split('|').map(|a| a.trim_start_matches(&folder).to_string()).collect()
+    };
+    assert!(console.contains("SERVER|Runner|BUF|2|free-1|"), "{console}");
+    let log = attributes("free-1");
+    let at = |entry: &str| log.iter().position(|a| a == entry).unwrap_or_else(|| panic!("{entry}: {log:?}"));
+    let order = [
+        ".RunId=free-1",
+        ".Progress=measurement",
+        ".Progress=jump 1 of 2",
+        ".Progress=jump",
+        ".Error=jump: too low",
+        ".Done=fail",
+        " destroyed",
+    ];
+    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{log:?}");
+    let log = attributes("free-2");
+    assert!(log.contains(&".Done=pass".to_string()));
+    assert!(!log.iter().any(|a| a.starts_with(".Error=")), "{log:?}");
 }
 
 #[test]

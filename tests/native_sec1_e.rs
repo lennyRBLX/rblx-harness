@@ -126,6 +126,85 @@ fn hook_root_check_studio_changed_from_a_subfolder_resolves_the_place() {
 }
 
 #[test]
+fn hook_says_once_that_a_check_cannot_run() {
+    if !rblx_harness::gates::bundled_tool("lute").is_file() {
+        println!("UNRUN|the hook's rules need tools/bin/lute");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("game");
+    let cache = home.join(".cache/harness");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("api_globals.luau"), r#"return { services = { "ReplicatedStorage" } }"#).unwrap();
+    fs::write(project.join("manifest.json"), r#"{"schema":1}"#).unwrap();
+    // The block maps another place, so the rules run and the language server cannot.
+    fs::write(project.join("AGENTS.md"), "# Game\n\n## places\n\nOther|7\n").unwrap();
+    let studio = guard_studio(
+        &tmp.path().join("studio.json"),
+        json!([{"path": "ReplicatedStorage/Shop", "class": "ModuleScript", "source": "return tick()\n"}]),
+    );
+    let hook = |session: &str, cmd: &str| {
+        let event = json!({"hook_event_name": "PostToolUse", "session_id": session,
+            "tool_name": "mcp__Roblox_Studio__multi_edit",
+            "tool_input": {"file_path": "game.ReplicatedStorage.Shop", "studio_id": "fake",
+                           "datamodel_type": "Edit", "edits": []}})
+        .to_string();
+        let args = ["check", "studio", "--changed", "--studio-id", "fake", "--mcp-cmd", cmd];
+        hook_json(&run_in(&project, &home, &args, Some(&event)))
+    };
+    let said = |answer: &Value| {
+        answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").to_string()
+    };
+
+    // Studio does not answer: the first edit says so, later ones return nothing.
+    let first = hook("one", "/usr/bin/false");
+    assert!(said(&first).contains("harness check studio unavailable: "), "{first}");
+    assert!(said(&first).contains("Later edits in this session go unchecked"), "{first}");
+    assert!(first.get("decision").is_none(), "{first}");
+    assert_eq!(hook("one", "/usr/bin/false"), json!({}));
+    assert!(said(&hook("two", "/usr/bin/false")).contains("unavailable"));
+
+    // Studio answers again. The next edit still returns at once and has the check tried again
+    // beside it; a recheck is due again once the last one is a minute old.
+    let memory = |session: &str| {
+        fs::read_dir(cache.join("hook"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| {
+                let key = format!("{}\n{session}", project.canonicalize().unwrap().display());
+                let name = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(key.as_bytes()));
+                path.file_stem().unwrap().to_string_lossy() == name[..16]
+            })
+            .unwrap()
+    };
+    let path = memory("one");
+    let state = || -> Value { serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap_or_default() };
+    let mut waited = state();
+    waited["stopped"] = json!(0);
+    fs::write(&path, waited.to_string()).unwrap();
+    assert_eq!(hook("one", &studio), json!({}));
+    let start = std::time::Instant::now();
+    while !state()["stopped"].is_null() || state()["returned"].is_null() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(60), "{}", state());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    // The check runs again: new errors block each time, the missing half is named once.
+    let third = hook("one", &studio);
+    assert_eq!(third["decision"], "block", "{third}");
+    assert!(said(&third).contains("BC8"), "{third}");
+    assert!(said(&third).contains("lsp unavailable: "), "{third}");
+    let fourth = hook("one", &studio);
+    assert_eq!(fourth["decision"], "block", "{fourth}");
+    assert!(said(&fourth).contains("BC8"), "{fourth}");
+    assert!(!said(&fourth).contains("lsp unavailable"), "{fourth}");
+    let kept = fs::read_to_string(&path).unwrap();
+    assert!(!kept.contains("tick") && !kept.contains("Shop"), "{kept}");
+}
+
+#[test]
 fn setup_installs_rooted_hooks_the_spill_guard_and_the_studio_drive_hook() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -170,7 +249,7 @@ fn setup_installs_rooted_hooks_the_spill_guard_and_the_studio_drive_hook() {
         assert_eq!(ours.len(), 1, "{event}: {settings}");
         assert!(ours[0].ends_with(&format!("{rooted} {words}")), "{ours:?}");
     }
-    let read = commands("PreToolUse", Some("^mcp__Roblox_Studio__script_read$"));
+    let read = commands("PreToolUse", Some("^mcp__Roblox_Studio__(script_read|multi_edit)$"));
     assert_eq!(read.len(), 1, "{settings}");
     assert!(read[0].ends_with(&format!("{rooted} hook spill-guard")), "{read:?}");
     let spill = commands(
@@ -449,10 +528,16 @@ fn mcp_tool_output_schemas_validate_structured_results() {
 #[test]
 fn spill_guard_refuses_whole_reads_of_long_scripts_and_deletes_spills() {
     let tmp = tempfile::tempdir().unwrap();
-    let long: String = (1..=400).map(|i| format!("local x{i} = {i}\n")).collect();
+    let script = |lines: usize| -> String {
+        (1..=lines).map(|i| format!("local x{i} = {i}\n")).collect()
+    };
+    let (long, middle) = (script(1500), script(600));
     let cmd = guard_studio(
         &tmp.path().join("studio.json"),
         json!([
+            {"path": "ServerScriptService/Services/Middle", "class": "ModuleScript", "source": middle},
+            {"path": "ServerScriptService/Services/Blob", "class": "ModuleScript",
+             "source": format!("return \"{}\"\n", "x".repeat(30_000))},
             {"path": "ServerScriptService/Services/Long", "class": "ModuleScript", "source": long},
             {"path": "ServerScriptService/Services/Short", "class": "ModuleScript", "source": "return 1\n"},
         ]),
@@ -477,11 +562,29 @@ fn spill_guard_refuses_whole_reads_of_long_scripts_and_deletes_spills() {
     let output = &denied["hookSpecificOutput"];
     assert_eq!(output["permissionDecision"], "deny", "{denied}");
     let reason = output["permissionDecisionReason"].as_str().unwrap();
-    assert!(reason.contains("has 400 lines") && reason.contains("start_line_one_indexed"), "{reason}");
+    assert!(reason.contains("has 1500 lines") && reason.contains("start_line_one_indexed"), "{reason}");
+    assert!(reason.contains("at most 24000 characters"), "{reason}");
     assert!(!reason.contains("local x1"), "{reason}");
-    let ranged = json!({"should_read_entire_file": false, "start_line_one_indexed": 1,
-                        "end_line_one_indexed_inclusive": 200});
-    assert_eq!(guard(&read("game.ServerScriptService.Services.Long", ranged)), json!({}));
+    // The size of the text decides: 600 short lines fit whole, and a range too large does not.
+    // The refusal names the lines that fit, and that read passes.
+    assert_eq!(guard(&read("game.ServerScriptService.Services.Middle", json!({}))), json!({}));
+    let range = |first: u64, last: u64| {
+        json!({"should_read_entire_file": false, "start_line_one_indexed": first,
+               "end_line_one_indexed_inclusive": last})
+    };
+    let long = "game.ServerScriptService.Services.Long";
+    assert_eq!(guard(&read(long, range(1, 200))), json!({}));
+    let denied = guard(&read(long, range(2, 1500)));
+    let reason = denied["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.starts_with("Lines 2 to 1500 of"), "{reason}");
+    let fits = reason.split("Lines 2 to ").nth(2).and_then(|rest| rest.split(' ').next());
+    let fits: u64 = fits.unwrap().parse().unwrap();
+    assert!((1000..1500).contains(&fits), "{reason}");
+    assert_eq!(guard(&read(long, range(2, fits))), json!({}));
+    assert_ne!(guard(&read(long, range(2, fits + 1))), json!({}));
+    let blob = guard(&read("game.ServerScriptService.Services.Blob", range(1, 1)));
+    let reason = blob["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("Line 1 alone is longer"), "{reason}");
     assert_eq!(guard(&read("game.ServerScriptService.Services.Short", json!({}))), json!({}));
 
     // After the call: spill files of the Studio text tools go; other files stay.
@@ -512,6 +615,8 @@ fn spill_guard_refuses_whole_reads_of_long_scripts_and_deletes_spills() {
     assert!(other.exists(), "an unrelated tool's file was deleted");
     // A small result with no spill passes; an oversized one is flagged without a file.
     assert_eq!(guard(&post("execute_luau", "ok")), json!({}));
+    // The text is measured, not its JSON, so a result the guard let through is not flagged.
+    assert_eq!(guard(&post("script_read", &"\"\n".repeat(11_000))), json!({}));
     let big = "x".repeat(30_000);
     let answer = guard(&post("execute_luau", &big));
     assert_eq!(answer["decision"], "block", "{answer}");
@@ -661,23 +766,23 @@ fn api_notes_notreplicated_tags_units_house_entries_and_the_logservice_topic() {
     assert_eq!(api(home, tmp.path(), &["api", "--check-overlay"]).status.code(), Some(0));
 
     // Inventory gives units from the docs and notes the NotReplicated tag.
-    let inventory = records(&api(home, tmp.path(), &["api", "inventory", "Stats"]));
+    let inventory = records(&api(home, tmp.path(), &["api", "inventory", "Stats", "--json"]));
     let send = inventory.iter().find(|r| r["member"] == "DataSendKbps").unwrap();
     assert_eq!(send["unit"], "kilobytes per second", "{send}");
     assert!(send["notes"][0].as_str().unwrap().contains("not proof"), "{send}");
-    let camera = records(&api(home, tmp.path(), &["api", "access", "Camera"]));
+    let camera = records(&api(home, tmp.path(), &["api", "access", "Camera", "--json"]));
     assert!(camera[0]["classes"][0]["notes"][0].as_str().unwrap().contains("NotReplicated"), "{camera:?}");
     assert!(camera[0]["classes"][0]["house"].as_str().unwrap().contains("own camera"), "{camera:?}");
 
     // api_access carries the house note beside the tag note.
-    let result = mcp::call(tmp.path(), home, "api_access", json!({"class_name": "Humanoid", "member": "Health"}));
+    let result = mcp::call(tmp.path(), home, "api_access", json!({"class_name": "Humanoid", "member": "Health", "context": true}));
     let member = &result["structuredContent"]["records"][1];
     assert!(member["house"].as_str().unwrap().contains("Replicates to every client"), "{member}");
     assert!(member["notes"][0].as_str().unwrap().contains("NotReplicated"), "{member}");
 
     // The LogService behavior topic answers by topic and by API.
     for query in ["logservice", "LogService.MessageOut"] {
-        let rows = records(&api(home, tmp.path(), &["api", "behavior", query]));
+        let rows = records(&api(home, tmp.path(), &["api", "behavior", query, "--json"]));
         assert!(rows.iter().any(|r| r["id"] == "logservice-history-and-capture"), "{query}: {rows:?}");
     }
 }
@@ -821,18 +926,66 @@ fn lsp_symbols_finds_scripts_by_name_and_project_inspect_counts_lines() {
     let all = query(json!({"kind": "workspace", "query": ""}));
     assert!(!all["items"].as_array().unwrap().iter().any(|r| r.get("lines").is_some()), "{all}");
 
-    // project_inspect lists each script with its line count, symbols or not.
+    // project_inspect lists each script with its line count and, when asked, its symbols.
     let studio_mcp = wrapper.to_str().unwrap();
     let envs = [("ROBLOX_STUDIO_MCP", studio_mcp), ("RBLX_HARNESS_TESTING", "1")];
-    let result = mcp::call_env(&project, &home, &envs, "project_inspect", json!({"place": "Fixture"}));
+    let inspect = |args: Value| {
+        let result = mcp::call_env(&project, &home, &envs, "project_inspect", args);
+        assert!(result["structuredContent"].to_string().chars().count() <= 12_000, "a page is too long");
+        result
+    };
+    let result = inspect(json!({"place": "Fixture"}));
     let studio = &result["structuredContent"]["studio"];
     assert_eq!(studio["status"], "connected", "{result}");
-    let lines_of = |category: &str, name: &str| {
-        studio[category].as_array().into_iter().flatten()
-            .find(|s| s["name"] == name).map(|s| s["lines"].clone())
-    };
-    assert_eq!(lines_of("modules", "Movement"), Some(json!(7)), "{studio}");
-    assert_eq!(lines_of("services", "Combat"), Some(json!(3)), "{studio}");
+    let movement = json!({"path": "ReplicatedStorage/Movement", "lines": 7});
+    let combat = json!({"path": "ServerScriptService/Services/Combat", "lines": 3});
+    assert_eq!(studio["scripts"], json!([movement, combat]), "{studio}");
+    assert!(studio.get("next_cursor").is_none(), "{studio}");
+    let result = inspect(json!({"place": "Fixture", "root": "ReplicatedStorage", "symbols": true}));
+    let scripts = &result["structuredContent"]["studio"]["scripts"];
+    assert_eq!(scripts.as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(scripts[0]["symbols"], json!(["m", "clamp"]), "{result}");
+
+    // A large place pages, by whole rows, and leaves vendored code to a root inside it.
+    let mut place: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+    let rows = place["scripts"].as_array_mut().unwrap();
+    for i in 0..400 {
+        rows.push(json!({"path": format!("ServerScriptService/Modules/Generated/Module{i:03}"),
+                         "class": "ModuleScript", "source": "return {}\n"}));
+    }
+    for name in ["_Index/signal/Signal", "Cmdr/Shared/Util"] {
+        rows.push(json!({"path": format!("ReplicatedStorage/Packages/{name}"),
+                         "class": "ModuleScript", "source": "return {}\n"}));
+    }
+    fs::write(&state, place.to_string()).unwrap();
+    let (mut paths, mut cursor, mut pages) = (Vec::new(), Value::Null, 0);
+    loop {
+        let result = inspect(json!({"place": "Fixture", "cursor": cursor}));
+        let studio = &result["structuredContent"]["studio"];
+        assert_eq!((&studio["total"], &studio["vendored_skipped"]), (&json!(402), &json!(2)), "{studio}");
+        paths.extend(studio["scripts"].as_array().unwrap().iter().map(|s| s["path"].to_string()));
+        cursor = studio["next_cursor"].clone();
+        pages += 1;
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert!(pages > 1, "{pages} pages");
+    assert_eq!(paths.len(), 402);
+    paths.dedup();
+    assert_eq!(paths.len(), 402, "pages overlap");
+    for (root, path) in [
+        ("ReplicatedStorage/Packages/_Index", "ReplicatedStorage/Packages/_Index/signal/Signal"),
+        ("ReplicatedStorage.Packages.Cmdr", "ReplicatedStorage/Packages/Cmdr/Shared/Util"),
+    ] {
+        let result = inspect(json!({"place": "Fixture", "root": root}));
+        let rows = &result["structuredContent"]["studio"]["scripts"];
+        assert_eq!(*rows, json!([{"path": path, "lines": 1}]), "{result}");
+    }
+    let absent = inspect(json!({"place": "Fixture", "root": "ServerStorage"}));
+    assert_eq!(absent["structuredContent"]["studio"]["status"], "not-found", "{absent}");
+    let placeless = inspect(json!({"symbols": true}));
+    assert_eq!(placeless["isError"], true, "{placeless}");
 }
 
 // ---------------------------------------------------------------------------------------------

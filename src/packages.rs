@@ -563,7 +563,7 @@ fn status(
 
 /// `check project` findings for one open place: errors for missing, behind, foreign and
 /// place-code roots; notes for changed, ahead and current ones. Without recorded packages it
-/// probes nothing and returns one note.
+/// probes nothing and returns nothing.
 pub fn project_findings(
     rpc: &mut StudioRpc,
     manifest: &Value,
@@ -571,14 +571,7 @@ pub fn project_findings(
     expected: u64,
 ) -> (Vec<String>, Vec<String>) {
     match recorded(manifest) {
-        Ok(r) if r.is_empty() => {
-            return (
-                Vec::new(),
-                vec![format!(
-                    "packages:{place}|NONE-RECORDED|convert P1–P8 to Roblox Packages in Studio, then run `harness packages record --place {place}`"
-                )],
-            )
-        }
+        Ok(r) if r.is_empty() => return (Vec::new(), Vec::new()),
         Ok(_) => {}
         Err(e) => return (vec![format!("{e:#}")], Vec::new()),
     }

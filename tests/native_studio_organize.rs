@@ -1,6 +1,6 @@
 //! `studio organize`, Studio-layout `check project` and Studio test specs against a fake
 //! StudioMCP whose place lives in a state file.
-use rblx_harness::project_gate::{validate_report, StudioOptions};
+use rblx_harness::project_gate::{report_lines, validate_report, StudioOptions};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -314,6 +314,17 @@ fn studio_check_project_reads_the_studio_tree_and_session_start() {
     assert!(notes.iter().any(|n| n.starts_with("studio:Lobby|READY")), "{notes:?}");
     assert!(notes.iter().any(|n| n.starts_with("studio:Match|SKIPPED")), "{notes:?}");
     assert!(errors.iter().any(|e| e == "file guard: the Studio layout keeps scripts in Studio only: Stray.luau"));
+    // With nothing wrong the result is one line that keeps the Studio id. A failure prints every
+    // note and closes with FAILED on stdout.
+    let ready = report_lines(&[], &notes);
+    assert_eq!(ready.len(), 1, "{ready:?}");
+    assert!(ready[0].starts_with("project-gate|READY|studio:Lobby READY studio=fake|"), "{ready:?}");
+    assert!(ready[0].contains("|studio:Match SKIPPED"), "{ready:?}");
+    let stale = ["studio:Lobby|PLAY-MODE-STALE|x".to_string()];
+    assert_eq!(report_lines(&[], &stale), ["project-gate|NOTE|studio:Lobby|PLAY-MODE-STALE|x", "project-gate|READY"]);
+    let failed = report_lines(&errors, &notes);
+    assert_eq!(failed.len(), notes.len() + 1);
+    assert_eq!(failed.last(), Some(&format!("project-gate|FAILED|errors={}", errors.len())));
 
     fs::write(&status, json!({"blockers": ["luau-lsp|BLOCKED|x"]}).to_string()).unwrap();
     let mut state = game.state();

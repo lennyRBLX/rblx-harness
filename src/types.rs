@@ -645,7 +645,7 @@ fn studio_data_op(writes: &mut StudioWrites<'_>, number: usize, op: &Value) -> R
         "updated"
     };
     Ok(
-        json!({"number":number,"outcome":status,"name":format!("PlayerData.{owner}"),"declaration":after.map(|d| d.text),"path":studio_write::child(studio_write::PLAYER_DATA, "Default"),"source":null,"show_declaration":action!="delete","type_name":owner}),
+        json!({"number":number,"outcome":status,"name":format!("PlayerData.{owner}"),"declaration":after.map(|d| d.text),"path":applied.path,"source":null,"show_declaration":action!="delete","type_name":owner}),
     )
 }
 
@@ -656,7 +656,7 @@ fn write_types_studio(
     parent: Option<&str>,
 ) -> Result<Vec<Value>> {
     let mut rpc = target.connect()?;
-    let set = studio_write::read_write_roots(&mut rpc)?;
+    let set = studio_write::read_write_roots(&mut rpc, Some(&studio_write::player_data()?))?;
     let (outcomes, batch) = plan_types_studio(&set, ops, parent)?;
     studio_write::commit(&mut rpc, &batch)?;
     let root = std::env::current_dir()?;

@@ -2,8 +2,8 @@
 
 Load before relying on engine access, timing, replication, startup or cleanup.
 
-1. Reuse scoped evidence for the caller, operation and environment. When member access is uncertain, call `api_access` on `rblx_harness` with the requested class and exact member name, for example `{"class_name":"BasePart","member":"CFrame"}`. Use `harness api behavior TOPIC` for behavior and `harness api inventory CLASS` to discover inherited properties.
-2. Read embedded behavior records first. Follow returned routes for unresolved questions. On a miss, use Creator Docs and linked primary guides. State unknowns and the smallest next check.
+1. Reuse scoped evidence for the caller, operation and environment. When member access is uncertain, call `api_access` on `rblx_harness` with the class and exact member names, for example `{"class_name":"BasePart","members":["CFrame","Anchored"]}`. Use `harness api behavior TOPIC` for behavior, `harness api inventory CLASS` for inherited properties, `harness api find WORD` when the name is unknown and `harness api doc Class.Member` for a member's docs text.
+2. Read embedded behavior records first. Follow returned routes for unresolved questions. A miss lists the topics and the closest docs passages; search further with `harness api docs TEXT`, then linked primary guides. State unknowns and the smallest next check.
 3. Record caller, datamodel, operation, restrictions, exceptions, source revision and recheck conditions. Distinguish engine limits, tool limits and project rules.
 
 ## Access and provenance
@@ -16,6 +16,6 @@ Load before relying on engine access, timing, replication, startup or cleanup.
 - Before reusing rules for a package said to match another's API, read its public functions and types and list the differences.
 - When a probe contradicts a requested rule, keep the behavior that meets the rule's purpose, test that purpose, and report the deviation with the measurement.
 - A Studio connector action that needs a permission waits for the user to grant it on the experience's own permission set. List the Studios again before retrying.
-- Keep human `house_overlay.txt` entries separate from sourced records; propose exact additions with evidence. Batch `$ref` resolves through `shared`, then sibling fields; retain referenced evidence.
+- Keep human `house_overlay.txt` entries separate from sourced records; propose exact additions with evidence. With `--json`, batch `$ref` resolves through `shared`, then sibling fields; retain referenced evidence.
 
 Author Script/LocalScript/ModuleScript source in stopped Edit. Distinguish authoring, cloning prepared code, object creation and activation. For unresolved behavior, use [probes.md](../../rblx-debug/references/probes.md).

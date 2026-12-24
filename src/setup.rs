@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     io::{ErrorKind, Write},
@@ -399,19 +399,32 @@ fn merge_claude_mcp(existing: &str, command: &str, args: &[&str]) -> Result<Stri
     json_text(&doc)
 }
 
-pub(crate) fn project_executable(project: &Path) -> Result<PathBuf> {
+/// The running executable, and the path a project's configuration names for it: itself, or the
+/// project's own copy when Cargo built it.
+fn executable_paths(project: &Path) -> Result<(PathBuf, PathBuf)> {
     let exe = std::env::current_exe()?.canonicalize()?;
     // Cargo keeps the profile lock beside its executable, including custom target dirs.
-    if !exe
+    let built = exe
         .parent()
-        .is_some_and(|dir| dir.join(".cargo-lock").is_file() || dir.join(".fingerprint").is_dir())
-    {
+        .is_some_and(|dir| dir.join(".cargo-lock").is_file() || dir.join(".fingerprint").is_dir());
+    let named = if built {
+        project
+            .join(".agents/bin")
+            .join(format!("harness{}", std::env::consts::EXE_SUFFIX))
+    } else {
+        exe.clone()
+    };
+    Ok((exe, named))
+}
+
+pub(crate) fn project_executable(project: &Path) -> Result<PathBuf> {
+    let (exe, dest) = executable_paths(project)?;
+    if exe == dest {
         return Ok(exe);
     }
     let bin = project.join(".agents/bin");
     require_project_path(project, &bin)?;
     fs::create_dir_all(&bin)?;
-    let dest = bin.join(format!("harness{}", std::env::consts::EXE_SUFFIX));
     let source = fs::metadata(&exe)?;
     if fs::symlink_metadata(&dest).is_ok_and(|m| {
         m.is_file() && m.len() == source.len() && m.modified().ok() == source.modified().ok()
@@ -843,10 +856,11 @@ fn hook_words(entry: &Value) -> Vec<String> {
         .map(|args| unrooted(args).into_iter().skip(1).collect())
         .unwrap_or_default()
 }
-const SPILL_READ_MATCHER: &str = "^mcp__Roblox_Studio__script_read$";
+const SPILL_READ_MATCHER: &str = "^mcp__Roblox_Studio__(script_read|multi_edit)$";
 const SPILL_MATCHER: &str = "^mcp__Roblox_Studio__(script_read|execute_luau|script_grep)$";
-/// Install the Claude Code spill guard: a PreToolUse hook that refuses whole reads of long
-/// scripts and a PostToolUse hook that deletes spill files holding Studio text.
+/// Install the Claude Code spill guard: a PreToolUse hook that fixes a misnamed range, refuses
+/// reads too large to return and routes dotted names to the harness tools, and a PostToolUse
+/// hook that deletes spill files holding Studio text.
 fn spill_hooks(p: &Path, exe: &Path) -> Result<()> {
     let command = hook_command(&rooted(exe, &["hook", "spill-guard"]));
     let ours = |x: &Value| hook_words(x) == ["hook", "spill-guard"];
@@ -867,6 +881,79 @@ fn drive_hook(p: &Path, exe: &Path) -> Result<()> {
     let entry = json!({"matcher": matcher,
         "hooks":[{"type":"command","command":command,"timeout":10}]});
     guard_hook(p, "PreToolUse", entry, |x| hook_words(x) == ["hook", "drive"])
+}
+/// Writes the Codex hook file: drops retired entries and installs the lease cleanup.
+fn codex_hooks(p: &Path, exe: &Path) -> Result<()> {
+    if p.exists() {
+        let mut doc: Value = serde_json::from_str(&text(p))?;
+        if migrate_hooks(&mut doc, false)? {
+            if doc == json!({"hooks":{}}) {
+                fs::remove_file(p)?
+            } else {
+                put_json(p, &doc)?
+            }
+        }
+    }
+    coord_hooks(p, exe, false)
+}
+/// Installs every Claude Code hook in a settings file whose retired entries are gone.
+fn claude_hooks(p: &Path, exe: &Path) -> Result<()> {
+    coord_hooks(p, exe, true)?;
+    session_start_hook(p, exe)?;
+    studio_edit_hook(p, exe)?;
+    spill_hooks(p, exe)?;
+    drive_hook(p, exe)
+}
+/// The hook files and events whose entries differ from what setup writes today, such as
+/// `.claude/settings.json SessionEnd`. It runs setup's writers on a temporary copy of the hook
+/// entries alone and leaves the project unchanged. Entry order does not count.
+pub(crate) fn stale_hooks(project: &Path) -> Result<Vec<String>> {
+    let project = project.canonicalize()?;
+    let (_, exe) = executable_paths(&project)?;
+    let scratch = tempfile::tempdir()?;
+    let mut stale = Vec::new();
+    for (name, claude) in [(".claude/settings.json", true), (".codex/hooks.json", false)] {
+        let raw = text(&project.join(name));
+        let doc: Value = if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw).with_context(|| format!("{name} is malformed"))?
+        };
+        let installed = json!({"hooks": doc.get("hooks").cloned().unwrap_or_else(|| json!({}))});
+        let copy = scratch.path().join("hooks.json");
+        let mut written = installed.clone();
+        if claude {
+            migrate_hooks(&mut written, true)?;
+        }
+        put_json(&copy, &written)?;
+        if claude {
+            claude_hooks(&copy, &exe)?;
+        } else {
+            codex_hooks(&copy, &exe)?;
+        }
+        let written: Value = serde_json::from_str(&text(&copy))?;
+        let entries = |doc: &Value, event: &str| {
+            let mut rows: Vec<String> = doc["hooks"][event]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|entry| sorted(entry).to_string())
+                .collect();
+            rows.sort();
+            rows
+        };
+        let events: BTreeSet<&String> = [&installed, &written]
+            .into_iter()
+            .filter_map(|doc| doc["hooks"].as_object())
+            .flat_map(|hooks| hooks.keys())
+            .collect();
+        for event in events {
+            if entries(&installed, event) != entries(&written, event) {
+                stale.push(format!("{name} {event}"));
+            }
+        }
+    }
+    Ok(stale)
 }
 fn support(project: &Path, checkout: bool) -> Result<()> {
     let h = harness();
@@ -906,18 +993,7 @@ fn support(project: &Path, checkout: bool) -> Result<()> {
             )?;
         }
         if host == "codex" {
-            let hp = root.join("hooks.json");
-            if hp.exists() {
-                let mut d: Value = serde_json::from_str(&text(&hp))?;
-                if migrate_hooks(&mut d, false)? {
-                    if d == json!({"hooks":{}}) {
-                        fs::remove_file(&hp)?
-                    } else {
-                        put_json(&hp, &d)?
-                    }
-                }
-            }
-            coord_hooks(&hp, &exe, false)?;
+            codex_hooks(&root.join("hooks.json"), &exe)?;
         } else {
             let p = root.join("settings.json");
             let raw = text(&p);
@@ -936,11 +1012,7 @@ fn support(project: &Path, checkout: bool) -> Result<()> {
                 &fs::read_to_string(h.join("anthropic/config/settings.json"))?,
             )?;
             put(&p, &merged)?;
-            coord_hooks(&p, &exe, true)?;
-            session_start_hook(&p, &exe)?;
-            studio_edit_hook(&p, &exe)?;
-            spill_hooks(&p, &exe)?;
-            drive_hook(&p, &exe)?;
+            claude_hooks(&p, &exe)?;
         }
         let skills = if host == "codex" {
             project.join(".agents/skills")

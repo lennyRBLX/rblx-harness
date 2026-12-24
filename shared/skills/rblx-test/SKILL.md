@@ -9,7 +9,7 @@ Follow project `AGENTS.md` and use the [shared rules](../../CORE.md) when it lac
 
 Test only the affected execution sides. Use shared `TestSupport` for lifecycle and output. Decode the full result before applying display limits or reporting a pass.
 
-Use the project’s `rblx_harness` MCP tools for saved test results, logs and profiles. For a live Studio session, select its `studio_id` with Roblox Studio MCP `list_roblox_studios`.
+Use the project’s `rblx_harness` MCP tools for saved test results, logs and profiles. For a live Studio session, select its `studio_id` with Roblox Studio MCP `list_roblox_studios`. Start long or recording work through the connector as [connector calls](references/procedure.md#connector-calls) describes.
 
 | Task | Load |
 |---|---|

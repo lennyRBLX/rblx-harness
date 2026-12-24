@@ -3,7 +3,7 @@ pub(crate) mod script_mcp;
 
 use anyhow::{anyhow, Result};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
@@ -369,7 +369,7 @@ fn hotspot(args: &[OsString]) -> Result<i32> {
 }
 pub fn run(args: &[OsString]) -> Result<i32> {
     let Some((family, rest)) = args.split_first() else {
-        return Err(anyhow!("profile requires luau or results"));
+        return Err(anyhow!("profile requires luau"));
     };
     let family = family.to_string_lossy();
     match family.as_ref() {
@@ -380,68 +380,6 @@ pub fn run(args: &[OsString]) -> Result<i32> {
                 Ok(2)
             }
         },
-        "results" => crate::buffer::run(rest),
         _ => Err(anyhow!("unknown profile command '{family}'")),
     }
-}
-
-const SCOPE_REFERENCE: &str = "tools/frame_census/reference/ALL-SCOPES.md";
-const SCOPES: &str = include_str!("../tools/frame_census/reference/ALL-SCOPES.md");
-
-fn scope_label_matches(label: &str, heading: &str) -> bool {
-    fn normalize(value: &str) -> &str {
-        let value = value.trim_matches('`').trim_start_matches('$');
-        value.strip_suffix("()").unwrap_or(value)
-    }
-    let label = normalize(label);
-    heading.split(" / ").any(|part| {
-        let part = normalize(part);
-        part == label
-            || part
-                .strip_suffix("*Name*")
-                .is_some_and(|prefix| label.starts_with(prefix) && label.len() > prefix.len())
-    })
-}
-
-pub fn scope_lookup(scope: &str) -> Option<Value> {
-    let mut category = "";
-    let mut lines = SCOPES.lines();
-    while let Some(line) = lines.next() {
-        if let Some(group) = line.strip_prefix("# ") {
-            category = group.split_once(" — ").map_or(group, |(_, name)| name);
-            continue;
-        }
-        let description = if let Some(heading) = line
-            .strip_prefix("### ")
-            .or_else(|| line.strip_prefix("## "))
-            .filter(|heading| scope_label_matches(scope, heading))
-        {
-            let body = lines
-                .by_ref()
-                .take_while(|line| {
-                    let line = line.trim();
-                    line != "---" && !line.starts_with('#') && !line.starts_with('<')
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let body = body.trim();
-            if body.is_empty() {
-                heading.to_owned()
-            } else {
-                body.to_owned()
-            }
-        } else if let Some((_, description)) = line
-            .strip_prefix("- `")
-            .and_then(|line| line.split_once("` — "))
-            .filter(|(label, _)| scope_label_matches(scope, label))
-        {
-            description.to_owned()
-        } else {
-            continue;
-        };
-        return Some(
-            json!({"category":category, "description":description, "source":SCOPE_REFERENCE}),
-        );
-    }
-    None
 }

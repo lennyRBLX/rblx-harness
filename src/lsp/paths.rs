@@ -210,6 +210,11 @@ pub fn resolve_with<'a>(
     }
 }
 
+/// Whether `path` is `root` or stands below it.
+pub fn under(path: &str, root: &str) -> bool {
+    path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// `resolve_with` in strict form, for paths a caller typed.
 pub fn resolve<'a>(spec: &PathSpec, known: impl IntoIterator<Item = &'a str>) -> Result<String> {
     resolve_with(spec, known, true)

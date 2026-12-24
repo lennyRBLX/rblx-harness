@@ -1,0 +1,11 @@
+<plist version="1.0">
+<dict>
+	<key>IOConsoleUsers</key>
+	<array>
+		<dict>
+			<key>kCGSSessionOnConsoleKey</key>
+			<true/>
+		</dict>
+	</array>
+</dict>
+</plist>

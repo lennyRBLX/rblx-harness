@@ -9,7 +9,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Deserialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::Path;
 
 #[derive(Deserialize, JsonSchema)]
@@ -43,14 +43,6 @@ struct Hotspots {
     limit: Option<usize>,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct ScopeNames {
-    /// 1 to 32 exact timer labels from a capture, each 1 to 256 bytes; a leading `$` is ignored.
-    #[schemars(length(min = 1, max = 32))]
-    scopes: Vec<String>,
-}
-
 impl Harness {
     async fn project_report<T: DeserializeOwned + 'static>(
         &self,
@@ -63,33 +55,6 @@ impl Harness {
 
 #[tool_router(router = profiling_tools, vis = "pub(super)")]
 impl Harness {
-    /// Use after editing Luau on a hot path, or when reviewing performance, to flag costly source
-    /// patterns in chosen Studio scripts. Static rules only: measure with a capture before
-    /// claiming a cost or a gain, and use `harness check studio` for correctness and style.
-    /// Returns findings with instance path, line, rule ID and severity, up to 200 inline and the
-    /// rest in report_path.
-    #[tool(
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        ),
-        output_schema = schema_for_output::<results::AuditReport>()
-    )]
-    async fn performance_audit(
-        &self,
-        Parameters(input): Parameters<diagnostics_mcp::PerformanceAudit>,
-    ) -> CallToolResult {
-        let root = self.root.clone();
-        native_call(move || {
-            let report = diagnostics_mcp::performance_audit(&root, input)?;
-            let failed = matches!(report["status"].as_str(), Some("blocked" | "failed"));
-            reply::<results::AuditReport>(report, failed)
-        })
-        .await
-    }
-
     /// Use when a saved Studio output log holds errors or warnings to trace, such as after a
     /// failed playtest. Groups identical events and gives first/last log lines, counts, and
     /// Luau frames as instance path and line; with a place open in Studio, each frame names its
@@ -140,7 +105,8 @@ impl Harness {
     /// Use first on a saved MicroProfiler viewer-data capture, to find frame spikes or measure a
     /// marked workload window. Supply a marker to bound the window and check its coverage. To
     /// attribute a frame's time next, use profile_flamegraph. Returns frame intervals in
-    /// milliseconds, spikes with frame IDs, markers and the window.
+    /// milliseconds, spikes with frame IDs, markers, the window, and a physics block that splits
+    /// the physics step into engine and script time.
     #[tool(
         annotations(
             read_only_hint = true,
@@ -244,9 +210,11 @@ impl Harness {
         .await
     }
 
-    /// Use when a capture shows engine timer labels you cannot explain. Looks each up in the
-    /// vendored MicroProfiler scope reference. For your own code's cost use profile_flamegraph.
-    /// Returns, per label, whether it is known and what it measures.
+    /// Use when a capture shows engine timer labels you cannot explain. Pass exact labels as
+    /// scopes, or words as query to find scopes in the vendored MicroProfiler scope reference by
+    /// name or explanation. For your own code's cost use profile_flamegraph. Returns, per label,
+    /// whether it is known and what it measures; per query, a page of matching scopes with what
+    /// each measures.
     #[tool(
         annotations(
             read_only_hint = true,
@@ -258,35 +226,21 @@ impl Harness {
     )]
     async fn microprofiler_scopes(
         &self,
-        Parameters(input): Parameters<ScopeNames>,
+        Parameters(input): Parameters<profile::frame_mcp::scopes::ScopeArgs>,
     ) -> CallToolResult {
         native_call(move || {
-            ensure!(
-                (1..=32).contains(&input.scopes.len()),
-                "supply 1 to 32 scope names"
-            );
-            let mut rows = Vec::new();
-            for scope in input.scopes {
-                ensure!(
-                    !scope.trim().is_empty() && scope.len() <= 256,
-                    "scope names must be 1 to 256 bytes"
-                );
-                let label = scope.strip_prefix('$').unwrap_or(&scope);
-                let reference = profile::scope_lookup(label);
-                let mut row = reference.unwrap_or_else(|| json!({}));
-                row["known"] = json!(row.get("description").is_some());
-                row["scope"] = json!(scope);
-                rows.push(row);
-            }
-            reply::<results::ScopeRows>(json!({"scopes": rows}), false)
+            reply::<results::ScopeRows>(profile::frame_mcp::scopes::report(input)?, false)
         })
         .await
     }
 
     /// Use during a running Studio session to sample memory, instance count and frame counters
     /// for trends across checkpoints. Needs the studio_id from the Studio MCP and the side. For
-    /// per-category memory inside a profiling window use microprofiler_snapshot. Returns one
-    /// snapshot per sample.
+    /// per-category memory inside a profiling window capture with microprofiler_snapshot and read
+    /// its saved file with profile_memory. Returns one
+    /// snapshot per sample. physics_step_with_scripts_ms also counts PreSimulation and
+    /// PostSimulation handlers; for engine and script time apart, read the physics block of
+    /// microprofiler_snapshot.
     #[tool(
         annotations(
             read_only_hint = true,
@@ -310,9 +264,11 @@ impl Harness {
 
     /// Use during a running Studio session to capture a frame-time window, or to save a test
     /// runner's window. Needs the studio_id from the Studio MCP; limits are 0.05 to 5 seconds and
-    /// 1 to 256 frames, or runner_path and run_id. Saves viewer-data JSON and HTML under
-    /// .harness/captures; read them with profile_frames. Returns both paths, frame intervals,
-    /// worst-frame scope analysis and leaf memory counters.
+    /// 1 to 256 frames, or runner_path and run_id. Saves viewer-data JSON, HTML and the full
+    /// report under .harness/captures; read every frame with profile_frames and every counter
+    /// with profile_memory. Returns a summary: the paths, frame intervals, event coverage counts,
+    /// the worst frames that have every CPU event with their top scopes, the largest memory
+    /// counters, and a physics block that splits the physics step into engine and script time.
     #[tool(
         annotations(
             read_only_hint = false,

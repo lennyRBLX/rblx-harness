@@ -7,3 +7,4 @@
 - Before porting a formula or algorithm, keep a parity table: each reference term, its code location and a verdict of same, partly or differs. Check the key rows against source. Write candidates only for terms marked partly or differs.
 - Tag each claim derived, guess, unknown or relayed. A relayed claim names who said it and when, and ranks below measured and documented evidence. Without sources, say before the content how far the answer can be trusted.
 - When a reference term has several readings, list them and mark the chosen one as this design's rule. Settle it with recordings or the user.
+- Before asking the user a design question, check their earlier answers, the source and the approved designs. Ask only what those leave open and a player would notice, and put it as a gameplay moment.

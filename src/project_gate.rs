@@ -1,3 +1,4 @@
+//! `harness check project`: checks a project's scaffold, guidance files and open mapped places.
 use crate::gates;
 use serde_json::Value;
 use std::{
@@ -23,6 +24,7 @@ pub struct StudioOptions {
     pub home: Option<PathBuf>,
 }
 
+/// The errors of `validate_report` with default options.
 pub fn validate(root: &Path) -> Vec<String> {
     validate_report(root, &StudioOptions::default()).0
 }
@@ -377,6 +379,31 @@ pub fn validate_report(root: &Path, options: &StudioOptions) -> (Vec<String>, Ve
     studio_checks(&root, &manifest, options, &mut errors, &mut notes);
     (errors, notes)
 }
+/// The stdout lines of a check. Without errors, the notes that only name a place's normal state
+/// join one READY line. With errors, every note prints and a FAILED line closes the output, so a
+/// pipe that hides the exit code still shows the result.
+pub fn report_lines(errors: &[String], notes: &[String]) -> Vec<String> {
+    let normal = |note: &&String| {
+        errors.is_empty() && matches!(note.split('|').nth(1), Some("READY" | "SKIPPED" | "CURRENT"))
+    };
+    let (normal, other): (Vec<&String>, Vec<&String>) = notes.iter().partition(normal);
+    let mut lines: Vec<String> = other
+        .iter()
+        .map(|note| format!("project-gate|NOTE|{note}"))
+        .collect();
+    lines.push(if errors.is_empty() {
+        let mut line = "project-gate|READY".to_string();
+        for note in normal {
+            line.push_str(&format!("|{}", note.replace('|', " ")));
+        }
+        line
+    } else {
+        format!("project-gate|FAILED|errors={}", errors.len())
+    });
+    lines
+}
+
+/// `harness check project [--studio-id <id>]`: prints the report; errors go to stderr.
 pub fn run(args: &[OsString]) -> anyhow::Result<i32> {
     let mut root = std::env::current_dir()?;
     let mut options = StudioOptions::default();
@@ -392,16 +419,11 @@ pub fn run(args: &[OsString]) -> anyhow::Result<i32> {
         i += 2;
     }
     let (errors, notes) = validate_report(&root, &options);
-    for note in notes {
-        println!("project-gate|NOTE|{note}");
+    for error in &errors {
+        eprintln!("project-gate|ERROR|{error}");
     }
-    if errors.is_empty() {
-        println!("project-gate|READY");
-        Ok(0)
-    } else {
-        for e in errors {
-            eprintln!("project-gate|ERROR|{e}");
-        }
-        Ok(2)
+    for line in report_lines(&errors, &notes) {
+        println!("{line}");
     }
+    Ok(if errors.is_empty() { 0 } else { 2 })
 }

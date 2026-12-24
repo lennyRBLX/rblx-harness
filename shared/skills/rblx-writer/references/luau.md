@@ -6,14 +6,15 @@ Call these tools on the project's `rblx_harness` MCP server. Scripts are named b
 
 | Tool | Inputs and use |
 |---|---|
-| `lsp_symbols` | Kind `workspace` with `query` finds functions, types and tables across a place by name; kind `document` with a script's instance `path` outlines it, and the row whose line range holds a line names the function there. |
-| `lsp_navigate` | Follow a symbol at an instance `path`, 1-based `line` and `column`: `definition`, `type_definition`, `references`, `incoming_calls`, `outgoing_calls`, or a script's require `links`. |
-| `lsp_inspect` | Kind `hover` reads the inferred type and Moonwave doc comments at a position, which includes a module's header. |
-| `write_boilerplate` | Supply a template `kind`, a bare `name` and the `studio_id`, such as `{"kind":"service","name":"Inventory","studio_id":"…"}`. Omit `place` for shared code. A service, controller, GUI or tool handler can target an existing place. Use the returned instance path. If the script already holds edits, read it before changing it. |
+| `lsp_symbols` | Kind `workspace` with `query` finds functions, types and tables across a place by name; kind `document` with a script's instance `path` outlines its functions, types and top-level names, and the row whose line range holds a line names the function there. `all` adds locals and parameters; continue with `cursor`. |
+| `search_scripts` | Find text across a place: 1–16 `queries`, optional `root`, `regex` and `context` lines. Hits carry path and line. Vendored code is skipped and counted. |
+| `lsp_navigate` | Follow a symbol at an instance `path` by `name`, with a 1-based `line` or alone for its declaration, or by `line` and `column`: `definition`, `type_definition`, `references`, `incoming_calls`, `outgoing_calls`, or a script's require `links`. |
+| `lsp_inspect` | Kind `hover` reads the inferred type and Moonwave doc comments at a `name` or position, which includes a module's header. |
+| `write_boilerplate` | Supply a template `kind`, a bare `name` and the `studio_id`, such as `{"kind":"service","name":"Inventory","studio_id":"…"}`. Omit `place` for shared code. A service, controller, GUI or tool handler can target an existing place. A `module`, `server-script` or `client-script` takes an optional `parent` instance path. Use the returned instance path. If the script already holds edits, read it before changing it. |
 | `lsp_edit` | Kind `rename` with `new_name`, or `code_actions` then one listed `action` title, at an instance `path`, `line` and `column`. It previews; `apply: true` writes every touched script in one Studio batch. |
 | `lsp_diagnostics` | Pass the affected scripts' instance paths in `paths`, and `place` when the project has several. Follow each diagnostic to its reported line and column. Report `place-not-connected` as an unrun check. |
 
-Read the lines a lookup returns with the Studio MCP's `script_read`. A closed place answers `place-not-connected`; open it in Studio and retry. Sibling scripts with the same name answer `ambiguous`; rename one.
+Read the lines a lookup returns with `read_script`. A closed place answers `place-not-connected`; open it in Studio and retry. Sibling scripts with the same name answer `ambiguous`; rename one. These tools read the text the script editor shows and list scripts with unsaved drafts under `drafts`. A script whose text is not UTF-8 is listed under `not_utf8` and stays out of results; fix its text in Studio.
 
 <a name="renames"></a>Rename identifiers with `lsp_edit` kind `rename`. Use `multi_edit` `replace_all` only for dot-free text: with a `.` in `old_string` it can leave matches in the editor draft while reporting success, and the edit hook blocks when any remain.
 

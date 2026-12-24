@@ -13,7 +13,7 @@ local function sampleStats(dataModel: DataModel, side: string, count: number, in
 			elapsed_s = os.clock() - start,
 			total_mb = stats:GetTotalMemoryUsageMb(),
 			instance_count = stats.InstanceCount,
-			physics_step_ms = stats.PhysicsStepTime * 1000,
+			physics_step_with_scripts_ms = stats.PhysicsStepTime * 1000,
 		}
 		if side == "CLIENT" then
 			row.frame_ms = stats.FrameTime * 1000

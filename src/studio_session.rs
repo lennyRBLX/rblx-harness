@@ -1,20 +1,28 @@
-//! `studio session`, `studio wait`, `studio sessions` and `studio window`: multi-client test
-//! sessions started from an Edit Studio, attribute waits in a test datamodel, Studio test
-//! processes addressed by pid, and Studio windows checked by title. Every Studio call is short;
+//! `studio session`, `studio wait`, `studio sessions` and `studio window`: test sessions
+//! started from an Edit Studio, attribute waits in their windows, and Studio processes and
+//! windows addressed by the tags the language-server broker holds. Every Studio call is short;
 //! the launch and EndTest run in spawned threads inside Studio.
-use crate::studio_link::{check_writable, decode_reply, luau_request, StudioRpc};
+use crate::studio_link::{
+    check_writable, decode_reply, is_transport_error, luau_request,
+    screen::{harness, hold_lease, Lease},
+    StudioRpc,
+};
 use anyhow::{anyhow, bail, ensure, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ffi::OsString,
     fs,
     path::PathBuf,
     process::Command,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
+
+pub mod collect;
+mod logs;
+mod network;
 
 const SESSION_LUAU: &str = include_str!("studio_link/session.luau");
 /// Seconds a Studio connector call may take; each call stays well under 40.
@@ -75,10 +83,41 @@ fn studio_ids(rpc: &mut StudioRpc) -> Result<Vec<String>> {
 }
 
 /// The datamodel a test window shows: `Server` or `Client`, from `get_studio_state`.
-fn focused_datamodel(rpc: &mut StudioRpc, studio_id: &str) -> Option<String> {
+fn focused_datamodel(rpc: &mut StudioRpc, studio_id: &str) -> Option<Side> {
     let text = rpc.call("get_studio_state", json!({}), Some(studio_id)).ok()?;
     let re = Regex::new(r"Focused DataModel[^:\n]*:\s*(Server|Client)").unwrap();
-    re.captures(&text).map(|c| c[1].to_string())
+    re.captures(&text).and_then(|c| Side::from_str(&c[1], false).ok())
+}
+
+/// A datamodel of a Studio window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "PascalCase")]
+pub(crate) enum Side {
+    Server,
+    Client,
+    Edit,
+}
+
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Side::Server => "Server",
+            Side::Client => "Client",
+            Side::Edit => "Edit",
+        }
+    }
+}
+
+/// The datamodels a window has, from `get_studio_state`.
+fn datamodels(rpc: &mut StudioRpc, studio_id: &str) -> Result<Vec<Side>> {
+    let text = rpc.call("get_studio_state", json!({}), Some(studio_id))?;
+    let line = Regex::new(r"Available DataModels[^:\n]*:([^\n]*)").unwrap();
+    let listed = line.captures(&text).map_or("", |c| c.get(1).unwrap().as_str());
+    let sides = [Side::Server, Side::Client, Side::Edit];
+    Ok(sides
+        .into_iter()
+        .filter(|side| listed.split(',').any(|name| name.trim() == side.name()))
+        .collect())
 }
 
 /// Accepts a JSON array of instance names or an escaped `/`-joined path.
@@ -130,13 +169,35 @@ fn remove_record(studio_id: &str) {
     let _ = fs::remove_file(record_path(studio_id));
 }
 
-fn flag_list(record: &Value) -> Vec<Value> {
-    record["flags"].as_array().cloned().unwrap_or_default()
+/// The session record that holds the window `studio_id`, with its Edit id.
+fn recorded(studio_id: &str) -> Option<(String, Value)> {
+    if let Some(record) = read_record(studio_id) {
+        return Some((studio_id.to_string(), record));
+    }
+    fs::read_dir(".harness/sessions").ok()?.flatten().find_map(|entry| {
+        let record: Value = serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
+        let holds = record_windows(&record).iter().any(|w| w.studio_id == studio_id);
+        holds.then(|| (record["studio_id"].as_str().unwrap_or_default().to_string(), record))
+    })
+}
+
+fn record_windows(record: &Value) -> Vec<Target> {
+    let windows = record["windows"].as_array().into_iter().flatten();
+    windows
+        .filter_map(|w| {
+            Some(Target {
+                studio_id: w["studio_id"].as_str()?.to_string(),
+                tag: None,
+                side: Side::from_str(w["side"].as_str()?, false).ok()?,
+                player: w["player"].as_str().map(str::to_string),
+            })
+        })
+        .collect()
 }
 
 /// Restores the recorded Enabled flags in Edit.
 fn restore_flags(rpc: &mut StudioRpc, studio_id: &str, record: &Value) -> Result<usize> {
-    let flags = flag_list(record);
+    let flags = record["flags"].as_array().cloned().unwrap_or_default();
     if flags.is_empty() {
         return Ok(0);
     }
@@ -157,22 +218,32 @@ fn restore_flags(rpc: &mut StudioRpc, studio_id: &str, record: &Value) -> Result
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StudioProcess {
     pub pid: u32,
+    /// Start time as `ps` prints it; with the pid it names one process. Empty when not listed.
+    pub start: String,
     pub etime: String,
-    /// `edit`, `server`, `client` or `other`.
+    /// `server` or `client` for a test process, else `edit`.
     pub role: String,
     pub editpid: Option<u32>,
     pub place_id: Option<u64>,
 }
 
-/// Studio processes in `ps -axo pid=,etime=,command=` output. StudioMCP and crash handlers
-/// are left out.
+/// Studio processes in `ps -axo pid=,lstart=,etime=,command=` output, with or without `lstart`.
+/// StudioMCP and crash handlers are left out. An Edit Studio opened by hand has a command line
+/// without arguments, so a process is Edit when it carries no test task or when a test process
+/// names it as its `editpid`.
 pub fn parse_ps(text: &str) -> Vec<StudioProcess> {
     let editpid = Regex::new(r"-editpid\s+(\d+)").unwrap();
     let place = Regex::new(r#"(?i)placeId"?[:=\s]+(\d+)"#).unwrap();
     let mut out = Vec::new();
     for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(pid), Some(etime)) = (parts.next(), parts.next()) else {
+        let mut parts = line.split_whitespace().peekable();
+        let Some(pid) = parts.next() else {
+            continue;
+        };
+        // `Wed Dec 23 13:39:54 2026`
+        let dated = parts.peek().is_some_and(|w| w.starts_with(|c: char| c.is_ascii_uppercase()));
+        let start = parts.by_ref().take(if dated { 5 } else { 0 }).collect::<Vec<_>>().join(" ");
+        let Some(etime) = parts.next() else {
             continue;
         };
         let Ok(pid) = pid.parse::<u32>() else {
@@ -190,18 +261,21 @@ pub fn parse_ps(text: &str) -> Vec<StudioProcess> {
             "server"
         } else if command.contains("-task StartClient") {
             "client"
-        } else if command.contains("EditPlace") || command.contains("launchmode:edit") {
-            "edit"
         } else {
-            "other"
+            "edit"
         };
         out.push(StudioProcess {
             pid,
+            start,
             etime: etime.to_string(),
             role: role.to_string(),
             editpid: editpid.captures(&command).and_then(|c| c[1].parse().ok()),
             place_id: place.captures(&command).and_then(|c| c[1].parse().ok()),
         });
+    }
+    let named: BTreeSet<u32> = out.iter().filter_map(|p| p.editpid).collect();
+    for process in out.iter_mut().filter(|p| named.contains(&p.pid)) {
+        process.role = "edit".into();
     }
     out
 }
@@ -232,12 +306,19 @@ impl ProcessControl {
     }
 
     pub fn list(&self) -> Result<Vec<StudioProcess>> {
+        Ok(parse_ps(&self.listing()?))
+    }
+
+    fn listing(&self) -> Result<String> {
         let output = match &self.ps_cmd {
             Some(argv) => Command::new(&argv[0]).args(&argv[1..]).output()?,
-            None => Command::new("ps").args(["-axo", "pid=,etime=,command="]).output()?,
+            None => Command::new("ps")
+                .args(["-axo", "pid=,lstart=,etime=,command="])
+                .env("LC_ALL", "C")
+                .output()?,
         };
         ensure!(output.status.success(), "ps-failed: the process listing failed");
-        Ok(parse_ps(&String::from_utf8_lossy(&output.stdout)))
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     fn signal(&self, pid: u32, kill: bool) -> Result<()> {
@@ -259,14 +340,21 @@ impl ProcessControl {
         Ok(())
     }
 
-    /// Stops the test server and clients that `editpid` launched; never the Edit process.
-    /// Returns the pids ended and those still running.
-    pub fn end_tests(&self, editpid: u32, grace: Duration) -> Result<(Vec<u32>, Vec<u32>)> {
-        let listed = self.list()?;
-        let edit = listed.iter().find(|p| p.pid == editpid);
+    /// Stops the test server and clients that the Edit window `edit` launched; never the Edit
+    /// process. Returns the pids ended and those still running.
+    fn end_tests(&self, edit: &Tagged, grace: Duration) -> Result<(Vec<u32>, Vec<u32>)> {
+        let editpid = edit.pid;
         ensure!(
-            edit.is_some_and(|p| p.role == "edit"),
-            "not-edit: {editpid} is not a Studio Edit process; list them with `harness studio sessions`"
+            edit.role == "edit",
+            "not-edit: {} is a {} window; name the Edit window that started the test",
+            edit.tag,
+            edit.role
+        );
+        let listed = self.list()?;
+        ensure!(
+            listed.iter().any(|p| p.pid == editpid && p.start == edit.start),
+            "ended-tag: the window {} has closed",
+            edit.tag
         );
         let targets: Vec<u32> = listed
             .iter()
@@ -305,37 +393,409 @@ impl ProcessControl {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Tags
+
+/// A living Studio window, from the broker's tag table.
+struct Tagged {
+    tag: String,
+    pid: u32,
+    start: String,
+    role: String,
+    studio_id: Option<String>,
+    why: String,
+}
+
+impl Tagged {
+    fn new(row: &Value) -> Self {
+        let text = |key: &str| row[key].as_str().unwrap_or_default().to_string();
+        Self {
+            tag: text("tag"),
+            pid: row["pid"].as_u64().unwrap_or_default() as u32,
+            start: text("start"),
+            role: text("role"),
+            studio_id: row["studio_id"].as_str().map(str::to_string),
+            why: text("why"),
+        }
+    }
+}
+
+/// The broker's windows as they are now.
+fn windows(tag: Option<&str>) -> Result<Value> {
+    crate::lsp::windows(&std::env::current_dir()?, tag)
+}
+
+fn rows(windows: &Value) -> &[Value] {
+    windows["windows"].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// The living window `tag` names and every living window, or the exit code of a printed refusal
+/// that lists the living tags.
+fn tagged_row(tag: &str) -> Result<std::result::Result<(Value, Value), i32>> {
+    let windows = windows(Some(tag))?;
+    if let Some(row) = rows(&windows).iter().find(|r| r["tag"] == tag).cloned() {
+        return Ok(Ok((row, windows)));
+    }
+    let (cause, detail) = if windows["ended"] == true {
+        ("ended-tag", "the window this tag named has closed")
+    } else {
+        ("unknown-tag", "no window has this tag; tags are new after the broker restarts")
+    };
+    let living: Vec<Value> = rows(&windows)
+        .iter()
+        .map(|r| json!({"tag": r["tag"], "role": r["role"], "place": r["place"], "studio_id": r["studio_id"]}))
+        .collect();
+    Ok(Err(refuse(
+        "refused",
+        json!({"cause": cause, "tag": tag, "detail": detail, "living": living}),
+    )))
+}
+
+/// The living window `tag` names, or the exit code of a printed refusal.
+fn tagged(tag: &str) -> Result<std::result::Result<Tagged, i32>> {
+    Ok(tagged_row(tag)?.map(|(row, _)| Tagged::new(&row)))
+}
+
+/// The living window tied to `studio_id`, or the exit code of a printed refusal.
+fn tied(studio_id: &str) -> Result<std::result::Result<Tagged, i32>> {
+    let windows = windows(None)?;
+    if let Some(row) = rows(&windows).iter().find(|r| r["studio_id"] == studio_id) {
+        return Ok(Ok(Tagged::new(row)));
+    }
+    let untied = windows["untied"].as_array().into_iter().flatten();
+    let why = untied.clone().find(|u| u["studio_id"] == studio_id).map(|u| u["why"].clone());
+    Ok(Err(refuse("refused", json!({"cause": "unsure-match", "studio_id": studio_id,
+        "detail": why.unwrap_or_else(|| json!("no window is tied to this studio_id"))}))))
+}
+
+/// The Edit Studio a session command names, with its `studio_id`, or the exit code of a
+/// printed refusal.
+fn edit_studio(name: &EditName) -> Result<std::result::Result<(Tagged, String), i32>> {
+    let found = match (&name.tag, &name.studio_id) {
+        (Some(tag), _) => tagged(tag)?,
+        (None, Some(id)) => tied(id)?,
+        (None, None) => bail!("--tag names the Edit window; list tags with `harness studio sessions`"),
+    };
+    let edit = match found {
+        Ok(edit) => edit,
+        Err(code) => return Ok(Err(code)),
+    };
+    if matches!(edit.role.as_str(), "server" | "client") {
+        return Ok(Err(refuse("refused", json!({"cause": "not-edit", "tag": edit.tag,
+            "role": edit.role, "detail": "name the Edit window, not a test window"}))));
+    }
+    Ok(match edit.studio_id.clone() {
+        Some(id) => Ok((edit, id)),
+        None => Err(refuse("refused", json!({"cause": "unsure-match", "tag": edit.tag,
+            "detail": edit.why}))),
+    })
+}
+
+#[derive(clap::Args)]
+struct EditName {
+    /// The Edit window's tag from `harness studio sessions`.
+    #[arg(long)]
+    tag: Option<String>,
+    /// What `--place <Name>` becomes before the command runs.
+    #[arg(long, hide = true, conflicts_with = "tag")]
+    studio_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows a command names
+
+/// One window and the datamodel to use in it.
+#[derive(Clone, Debug, PartialEq)]
+struct Target {
+    studio_id: String,
+    tag: Option<String>,
+    side: Side,
+    player: Option<String>,
+}
+
+impl Target {
+    fn new(studio_id: &str, tag: Option<&str>, side: Side) -> Self {
+        Self {
+            studio_id: studio_id.to_string(),
+            tag: tag.map(str::to_string),
+            side,
+            player: None,
+        }
+    }
+
+    /// The window as replies name it.
+    fn row(&self) -> Value {
+        let mut row = json!({"studio_id": self.studio_id, "tag": self.tag, "side": self.side.name()});
+        if self.side == Side::Client {
+            row["player"] = json!(self.player);
+        }
+        row
+    }
+}
+
+/// Runs one session op in a window's datamodel.
+fn ask(rpc: &mut StudioRpc, target: &Target, request: Value) -> Result<Value> {
+    op(rpc, &target.studio_id, target.side.name(), request)
+}
+
+/// A running test. Its windows are those of its own processes, or the Edit window itself for a
+/// server-only run and a solo playtest.
+#[derive(Clone)]
+struct Test {
+    /// The Edit window's Studio ID; empty when the connector entry is not matched.
+    edit: String,
+    windows: Vec<Target>,
+    /// Test windows whose Studio ID is not known, as reply rows.
+    unmatched: Vec<Value>,
+    /// What `session start` recorded, when it started the test.
+    record: Option<Value>,
+}
+
+impl Test {
+    fn on(&self, side: Side) -> Vec<Target> {
+        self.windows.iter().filter(|w| w.side == side).cloned().collect()
+    }
+}
+
+/// The test a broker row belongs to: the row's own test, or the one its Edit window runs.
+fn test_of(rpc: &mut StudioRpc, row: &Value, windows: &Value) -> Result<Option<Test>> {
+    let pid = if row["editpid"].is_null() { &row["pid"] } else { &row["editpid"] };
+    let edit = rows(windows).iter().find(|r| r["pid"] == *pid).unwrap_or(&Value::Null);
+    let edit_id = edit["studio_id"].as_str().unwrap_or_default().to_string();
+    let mut test = Test { edit: edit_id, windows: Vec::new(), unmatched: Vec::new(), record: None };
+    for r in rows(windows).iter().filter(|r| r["editpid"] == *pid) {
+        let side = match r["role"].as_str() {
+            Some("server") => Side::Server,
+            Some("client") => Side::Client,
+            _ => continue,
+        };
+        match r["studio_id"].as_str() {
+            Some(id) => test.windows.push(Target::new(id, r["tag"].as_str(), side)),
+            None => test.unmatched.push(
+                json!({"studio_id": null, "tag": r["tag"], "side": side.name(), "why": r["why"]}),
+            ),
+        }
+    }
+    if test.windows.is_empty() && test.unmatched.is_empty() && !test.edit.is_empty() {
+        for side in datamodels(rpc, &test.edit)? {
+            if side != Side::Edit {
+                test.windows.push(Target::new(&test.edit, edit["tag"].as_str(), side));
+            }
+        }
+    }
+    if let Some((_, record)) = recorded(&test.edit) {
+        let mut known = record_windows(&record);
+        let same = |a: &Target, b: &Target| a.studio_id == b.studio_id && a.side == b.side;
+        // The record names windows the broker could not match. A matched window it lacks belongs to
+        // a later test.
+        if !known.is_empty() && test.windows.iter().all(|w| known.iter().any(|k| same(k, w))) {
+            for window in &mut known {
+                window.tag = test.windows.iter().find(|w| same(w, window)).and_then(|w| w.tag.clone());
+            }
+            test.windows = known;
+            test.unmatched.clear();
+            test.record = Some(record);
+        }
+    }
+    test.windows.sort_by_key(|w| w.side != Side::Server);
+    Ok(Some(test).filter(|t| !t.windows.is_empty() || !t.unmatched.is_empty()))
+}
+
+#[derive(clap::Args)]
+struct WindowNames {
+    /// Window tag from `harness studio sessions`; repeat it for several windows. An Edit tag
+    /// stands for the test that Edit window runs.
+    #[arg(long, required_unless_present = "studio_id")]
+    tag: Vec<String>,
+    /// Studio ID in place of a tag; repeat it for several windows.
+    #[arg(long)]
+    studio_id: Vec<String>,
+}
+
+/// A window a command names, with the test it belongs to.
+struct Named {
+    window: Target,
+    test: Option<Test>,
+}
+
+fn named_by_tag(rpc: &mut StudioRpc, tag: &str) -> Result<std::result::Result<Named, i32>> {
+    let (row, windows) = match tagged_row(tag)? {
+        Ok(found) => found,
+        Err(code) => return Ok(Err(code)),
+    };
+    let Some(id) = row["studio_id"].as_str() else {
+        return Ok(Err(refuse("refused", json!({"cause": "unsure-match", "tag": tag, "detail": row["why"]}))));
+    };
+    let side = match row["role"].as_str() {
+        Some("server") => Side::Server,
+        Some("client") => Side::Client,
+        _ => Side::Edit,
+    };
+    let test = test_of(rpc, &row, &windows)?;
+    Ok(Ok(Named { window: Target::new(id, Some(tag), side), test }))
+}
+
+/// A window named by Studio ID. The session record and the connector tell a test window apart;
+/// the broker is asked only when there is no record and `side` is not the Edit datamodel.
+fn named_by_id(rpc: &mut StudioRpc, id: &str, side: Option<Side>) -> Result<Named> {
+    if !studio_ids(rpc)?.iter().any(|open| open == id) {
+        bail!("unknown-studio: {id} is not in the Studio list");
+    }
+    if let Some((edit, record)) = recorded(id) {
+        let windows = record_windows(&record);
+        let own = windows.iter().find(|w| w.studio_id == id && id != edit).cloned();
+        return Ok(Named {
+            window: own.unwrap_or_else(|| Target::new(id, None, Side::Edit)),
+            test: Some(Test { edit, windows, unmatched: Vec::new(), record: Some(record) }),
+        });
+    }
+    if side == Some(Side::Edit) {
+        return Ok(Named { window: Target::new(id, None, Side::Edit), test: None });
+    }
+    let listed = windows(None).unwrap_or(Value::Null);
+    if let Some(row) = rows(&listed).iter().find(|r| r["studio_id"] == id) {
+        let side = match row["role"].as_str() {
+            Some("server") => Side::Server,
+            Some("client") => Side::Client,
+            _ => Side::Edit,
+        };
+        let test = test_of(rpc, row, &listed)?;
+        return Ok(Named { window: Target::new(id, row["tag"].as_str(), side), test });
+    }
+    // Without a broker the window's own datamodels are all there is to go by.
+    let sides = datamodels(rpc, id)?;
+    let test_window = !sides.is_empty() && !sides.contains(&Side::Edit);
+    let own: Vec<Target> = sides
+        .into_iter()
+        .filter(|side| *side != Side::Edit)
+        .map(|side| Target::new(id, None, side))
+        .collect();
+    Ok(Named {
+        window: Target::new(id, None, if test_window { own[0].side } else { Side::Edit }),
+        test: (!own.is_empty()).then(|| Test {
+            edit: if test_window { String::new() } else { id.to_string() },
+            windows: own,
+            unmatched: Vec::new(),
+            record: None,
+        }),
+    })
+}
+
+/// The windows `names` stand for, and the tests they belong to, or the exit code of a printed
+/// refusal. A test window stands for itself. An Edit window stands for its test's windows on
+/// `side`, by default the server; with `every`, for all of them; for itself on `Edit`, or when
+/// it runs no test and no side is asked for.
+fn targets(
+    rpc: &mut StudioRpc,
+    names: &WindowNames,
+    side: Option<Side>,
+    every: bool,
+) -> Result<std::result::Result<(Vec<Target>, Vec<Test>), i32>> {
+    let mut found: Vec<Target> = Vec::new();
+    let mut tests: Vec<Test> = Vec::new();
+    let mut all = Vec::new();
+    for tag in &names.tag {
+        match named_by_tag(rpc, tag)? {
+            Ok(named) => all.push(named),
+            Err(code) => return Ok(Err(code)),
+        }
+    }
+    for id in &names.studio_id {
+        all.push(named_by_id(rpc, id, side)?);
+    }
+    for Named { window, test } in all {
+        let picked = match (&test, side) {
+            _ if window.side != Side::Edit => vec![window.clone()],
+            (_, Some(Side::Edit)) | (None, None) => vec![window.clone()],
+            (Some(test), None) if every => test.windows.clone(),
+            (Some(test), side) => test.on(side.unwrap_or(Side::Server)),
+            (None, Some(_)) => Vec::new(),
+        };
+        if picked.is_empty() {
+            return Ok(Err(refuse("refused", json!({"cause": "no-test-window", "window": window.row(),
+                "side": side.unwrap_or(Side::Server).name(),
+                "unmatched": test.map(|t| t.unmatched).unwrap_or_default(),
+                "detail": "this Edit window runs no test with a known window on that side"}))));
+        }
+        for target in picked {
+            if !found.iter().any(|t| t.studio_id == target.studio_id && t.side == target.side) {
+                found.push(target);
+            }
+        }
+        if let Some(test) = test.filter(|t| !tests.iter().any(|known| known.windows == t.windows)) {
+            tests.push(test);
+        }
+    }
+    Ok(Ok((found, tests)))
+}
+
+/// Those of `windows` that are still open. The Edit window itself counts while it plays.
+fn open_windows(rpc: &mut StudioRpc, windows: &[Target], edit: &str) -> Result<Vec<Target>> {
+    let studios = rpc.list_studios()?;
+    Ok(windows
+        .iter()
+        .filter(|w| {
+            studios
+                .iter()
+                .any(|s| s["id"] == w.studio_id.as_str() && (w.studio_id != edit || s["mode"] == "Play"))
+        })
+        .cloned()
+        .collect())
+}
+
 #[derive(Parser)]
 #[command(name = "studio sessions")]
 struct SessionsArgs {
-    /// Edit process whose test server and clients to stop.
+    /// Tag of the Edit window whose test server and clients to stop.
     #[arg(long)]
-    end: Option<u32>,
+    end: Option<String>,
     #[arg(long, hide = true)]
     ps_cmd: Option<String>,
     #[arg(long, hide = true)]
     kill_cmd: Option<String>,
-}
-
-fn process_json(p: &StudioProcess) -> Value {
-    json!({"pid": p.pid, "role": p.role, "editpid": p.editpid, "place_id": p.place_id, "etime": p.etime})
+    #[arg(long, hide = true)]
+    window_cmd: Option<String>,
 }
 
 fn sessions(a: SessionsArgs) -> Result<i32> {
-    let control = ProcessControl::new(a.ps_cmd.as_deref(), a.kill_cmd.as_deref())?;
-    if let Some(editpid) = a.end {
-        return match control.end_tests(editpid, Duration::from_secs(10)) {
+    if let Some(tag) = a.end {
+        let edit = match tagged(&tag)? {
+            Ok(edit) => edit,
+            Err(code) => return Ok(code),
+        };
+        let control = ProcessControl::new(a.ps_cmd.as_deref(), a.kill_cmd.as_deref())?;
+        return match control.end_tests(&edit, Duration::from_secs(10)) {
             Ok((ended, left)) => {
                 let code = if left.is_empty() { 0 } else { 2 };
                 print(json!({"status": if left.is_empty() {"ended"} else {"still-running"},
-                             "editpid": editpid, "ended": ended, "running": left}));
+                             "tag": tag, "ended": ended, "running": left}));
                 Ok(code)
             }
-            Err(e) => Ok(refuse("refused", json!({"detail": format!("{e:#}")}))),
+            Err(e) => Ok(refuse("refused", json!({"tag": tag, "detail": format!("{e:#}")}))),
         };
     }
-    let listed = control.list()?;
-    print(json!({"status": "listed", "processes": listed.iter().map(process_json).collect::<Vec<_>>()}));
+    let windows = windows(None)?;
+    let control = WindowControl::new(a.window_cmd.as_deref())?;
+    // Titles come from one System Events call per process, so they are read side by side.
+    let processes: Vec<Value> = std::thread::scope(|scope| {
+        let reads: Vec<_> = rows(&windows)
+            .iter()
+            .map(|row| {
+                let control = &control;
+                scope.spawn(move || {
+                    let mut row = row.clone();
+                    let titles = control.titles(row["pid"].as_u64().unwrap_or_default() as u32);
+                    row["title"] = match titles.map(|t| main_window(&t)) {
+                        Ok(Ok((_, title))) => json!(title),
+                        _ => Value::Null,
+                    };
+                    row
+                })
+            })
+            .collect();
+        reads.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    print(json!({"status": "listed", "processes": processes, "untied": windows["untied"]}));
     Ok(0)
 }
 
@@ -376,6 +836,7 @@ impl WindowControl {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
+    /// Window titles in System Events order; an untitled window has an empty line.
     pub fn titles(&self, pid: u32) -> Result<Vec<String>> {
         // Address the process inside `tell`; a stored process reference can resolve to another
         // Studio process.
@@ -386,13 +847,14 @@ impl WindowControl {
             .run(&["titles".into(), pid.to_string()], &script)?
             .lines()
             .map(str::to_string)
-            .filter(|t| !t.is_empty())
             .collect())
     }
 
     pub fn resize(&self, pid: u32, index: usize, title: &str, w: u32, h: u32) -> Result<String> {
+        // Name the window by index each time; a stored window reference names its process by name
+        // and can resolve to another Studio process.
         let script = format!(
-            "tell application \"System Events\"\n tell (first application process whose unix id is {pid})\n  set w to window {index}\n  if name of w is not {} then error \"title-changed\"\n  set size of w to {{{w}, {h}}}\n  set s to size of w\n  return ((item 1 of s) as text) & \"x\" & ((item 2 of s) as text)\n end tell\nend tell",
+            "tell application \"System Events\"\n tell (first application process whose unix id is {pid})\n  if name of window {index} is not {} then error \"title-changed\"\n  set size of window {index} to {{{w}, {h}}}\n  set s to size of window {index}\n  return ((item 1 of s) as text) & \"x\" & ((item 2 of s) as text)\n end tell\nend tell",
             applescript_string(title)
         );
         let args = [
@@ -407,19 +869,26 @@ impl WindowControl {
     }
 }
 
+/// The 1-based index and title of a Studio process's main window among its window titles, or
+/// the cause when there is not exactly one. Panels a user floats keep their own names.
+fn main_window(titles: &[String]) -> std::result::Result<(usize, String), &'static str> {
+    let mut main = titles.iter().enumerate().filter(|(_, t)| t.ends_with("Roblox Studio"));
+    match (main.next(), main.next()) {
+        (Some((index, title)), None) => Ok((index + 1, title.clone())),
+        (None, _) => Err("no-window"),
+        _ => Err("ambiguous-window"),
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "studio window")]
 struct WindowArgs {
+    /// The window's tag from `harness studio sessions`.
     #[arg(long)]
-    pid: u32,
-    /// The exact title the window must have, such as `Place1 - Roblox Studio`.
-    #[arg(long)]
-    expect_title: String,
+    tag: String,
     /// New size as `<width>x<height>`.
     #[arg(long)]
     size: String,
-    #[arg(long, hide = true)]
-    ps_cmd: Option<String>,
     #[arg(long, hide = true)]
     window_cmd: Option<String>,
 }
@@ -438,34 +907,69 @@ fn parse_size(text: &str) -> Result<(u32, u32)> {
 
 fn window(a: WindowArgs) -> Result<i32> {
     let (w, h) = parse_size(&a.size)?;
-    let processes = ProcessControl::new(a.ps_cmd.as_deref(), None)?.list()?;
-    let Some(process) = processes.iter().find(|p| p.pid == a.pid) else {
-        return Ok(refuse("refused", json!({"cause": "not-studio", "pid": a.pid,
-            "detail": "the pid is not a running Studio process; list them with `harness studio sessions`"})));
+    let window = match tagged(&a.tag)? {
+        Ok(window) => window,
+        Err(code) => return Ok(code),
     };
     let control = WindowControl::new(a.window_cmd.as_deref())?;
-    let titles = control.titles(a.pid)?;
-    let matching: Vec<usize> = titles
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| **t == a.expect_title)
-        .map(|(i, _)| i + 1)
-        .collect();
-    let index = match matching.as_slice() {
-        [one] => *one,
-        [] => {
-            return Ok(refuse("refused", json!({"cause": "title-mismatch", "pid": a.pid,
-                "expected": a.expect_title, "titles": titles})))
-        }
-        _ => {
-            return Ok(refuse("refused", json!({"cause": "ambiguous-window", "pid": a.pid,
-                "expected": a.expect_title, "count": matching.len()})))
+    let mut titles = control.titles(window.pid)?;
+    let (index, title) = match main_window(&titles) {
+        Ok(found) => found,
+        Err(cause) => {
+            titles.retain(|t| !t.is_empty());
+            return Ok(refuse("refused", json!({"cause": cause, "tag": a.tag, "titles": titles,
+                "detail": "the process must show exactly one window titled `... Roblox Studio`"})));
         }
     };
-    let size = control.resize(a.pid, index, &a.expect_title, w, h)?;
-    print(json!({"status": "resized", "pid": a.pid, "role": process.role,
-                 "title": a.expect_title, "size": size, "requested": format!("{w}x{h}")}));
+    let size = control.resize(window.pid, index, &title, w, h)?;
+    print(json!({"status": "resized", "tag": a.tag, "role": window.role, "title": title,
+                 "size": size, "requested": format!("{w}x{h}")}));
     Ok(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The drive lease of a session
+
+/// Renews the drive lease a session runs under. Returns `held` or why it is not.
+fn renew(lease: &Lease) -> Value {
+    match hold_lease(lease, "start_stop_play") {
+        Ok(Ok(_)) => json!("held"),
+        Ok(Err(refusal)) => refusal,
+        Err(error) => json!({"cause": "drive-lease", "detail": format!("{error:#}")}),
+    }
+}
+
+/// The lease a session record names, or `given` when it names none.
+fn recorded_lease(given: Lease, record: Option<&Value>) -> Lease {
+    match record.map(|r| &r["lease"]) {
+        Some(lease) if given.owner.is_none() && lease["owner"].is_string() => Lease {
+            owner: lease["owner"].as_str().map(str::to_string),
+            lease: lease["number"].as_i64(),
+        },
+        _ => given,
+    }
+}
+
+/// Releases the lease `session start` took. A lease the caller numbered stays the caller's.
+fn release(lease: &Value) -> Value {
+    if !lease["number"].is_null() {
+        return json!("kept");
+    }
+    let owner = lease["owner"].as_str().unwrap_or_default();
+    let held = format!("{owner}:drive");
+    let released = harness(&["coord", "begin", "--drive", "--owner", &held, "--parent", owner], "")
+        .and_then(|reply| match reply["lease"].as_i64() {
+            Some(number) => harness(
+                &["coord", "end", "--owner", &held, "--lease", &number.to_string()],
+                "",
+            ),
+            None => Ok(reply),
+        });
+    match released {
+        Ok(reply) if reply["state"] == "ended" => json!("released"),
+        Ok(reply) => reply,
+        Err(error) => json!(format!("{error:#}")),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -474,12 +978,13 @@ fn window(a: WindowArgs) -> Result<i32> {
 #[derive(Parser)]
 #[command(name = "studio session start")]
 struct StartArgs {
-    #[arg(long)]
-    studio_id: String,
-    /// Test clients, 1 to 8.
+    #[command(flatten)]
+    edit: EditName,
+    /// Test clients, 0 to 8. With 0 the Edit window itself runs the server and no player joins.
     #[arg(long)]
     clients: u32,
-    /// The LIVE pair to enable, as `LIVE.<Name>` or `<Name>`. Give exactly one.
+    /// The one LIVE pair to enable, as `LIVE.<Name>` or `<Name>`. Without it every LIVE script
+    /// is off during the test.
     #[arg(long)]
     enable: Vec<String>,
     /// Test arguments as a JSON object; `SkipReview` is always true.
@@ -491,9 +996,8 @@ struct StartArgs {
     /// Seconds to wait after a hung test closes before the one relaunch.
     #[arg(long, default_value_t = 20)]
     settle: u64,
-    /// The Edit process pid, when the process list cannot tell it.
-    #[arg(long)]
-    edit_pid: Option<u32>,
+    #[command(flatten)]
+    lease: Lease,
     #[arg(long, hide = true)]
     mcp_cmd: Option<String>,
     #[arg(long, hide = true)]
@@ -505,14 +1009,20 @@ struct StartArgs {
 #[derive(Parser)]
 #[command(name = "studio session keepalive")]
 struct KeepaliveArgs {
+    /// Tag of the Edit window, or of any window of its test.
+    #[arg(long, required_unless_present = "studio_id", conflicts_with = "studio_id")]
+    tag: Option<String>,
+    /// Studio ID in place of the tag.
     #[arg(long)]
-    studio_id: String,
+    studio_id: Option<String>,
     /// Seconds to keep going; 0 runs one round.
     #[arg(long = "for", default_value_t = 0)]
     duration: u64,
     /// Seconds between rounds, 10 to 15.
     #[arg(long, default_value_t = 12)]
     interval: u64,
+    #[command(flatten)]
+    lease: Lease,
     #[arg(long, hide = true)]
     mcp_cmd: Option<String>,
 }
@@ -520,8 +1030,8 @@ struct KeepaliveArgs {
 #[derive(Parser)]
 #[command(name = "studio session end")]
 struct EndArgs {
-    #[arg(long)]
-    studio_id: String,
+    #[command(flatten)]
+    edit: EditName,
     /// Seconds to wait for the test windows to close.
     #[arg(long, default_value_t = 30)]
     timeout: u64,
@@ -542,107 +1052,95 @@ fn is_client_half(script: &Value) -> bool {
 }
 
 enum Launch {
-    Ready { server: String, clients: Vec<String> },
-    Hung { reason: String, server: Option<String>, windows: Vec<String> },
+    Ready(Vec<Target>),
+    Hung { reason: String, windows: Vec<Target>, unknown: Vec<String> },
     Failed(String),
 }
 
-/// Launches the test and waits for a server window and `clients` client windows with every
-/// player joined.
-fn launch(rpc: &mut StudioRpc, a: &StartArgs, args: &Value) -> Result<Launch> {
+/// Launches the test and waits until its server and every client answer and every player has
+/// joined. Without clients the server runs in the Edit window itself.
+fn launch(rpc: &mut StudioRpc, a: &StartArgs, studio_id: &str, args: &Value) -> Result<Launch> {
     let before: BTreeSet<String> = studio_ids(rpc)?.into_iter().collect();
-    let reply = op(rpc, &a.studio_id, "Edit", json!({"op": "launch", "clients": a.clients, "args": args}))?;
+    let reply = op(rpc, studio_id, "Edit", json!({"op": "launch", "clients": a.clients, "args": args}))?;
     if reply["status"] != "launching" {
         return Ok(Launch::Failed(reply["reason"].as_str().unwrap_or("launch refused").into()));
     }
     let deadline = Instant::now() + Duration::from_secs(a.timeout);
-    let mut roles: BTreeMap<String, String> = BTreeMap::new();
-    let mut windows = Vec::new();
+    let mut windows: Vec<Target> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    if a.clients == 0 {
+        windows.push(Target::new(studio_id, None, Side::Server));
+    }
     loop {
-        let status = op(rpc, &a.studio_id, "Edit", json!({"op": "launch_status"}))?;
+        let status = op(rpc, studio_id, "Edit", json!({"op": "launch_status"}))?;
         let launch = status["launch"].as_str().unwrap_or("");
         if let Some(error) = launch.strip_prefix("error ") {
             if error.contains("still in progress") {
-                return Ok(Launch::Hung { reason: error.into(), server: None, windows });
+                return Ok(Launch::Hung { reason: error.into(), windows: Vec::new(), unknown });
             }
             return Ok(Launch::Failed(error.into()));
         }
         if launch.starts_with("done") {
             return Ok(Launch::Failed(format!("the test ended before every player joined: {launch}")));
         }
-        windows = studio_ids(rpc)?
-            .into_iter()
-            .filter(|id| !before.contains(id))
-            .collect();
-        for id in &windows {
-            if !roles.contains_key(id) {
-                if let Some(role) = focused_datamodel(rpc, id) {
-                    roles.insert(id.clone(), role);
+        if a.clients > 0 {
+            let new: Vec<String> =
+                studio_ids(rpc)?.into_iter().filter(|id| !before.contains(id)).collect();
+            windows.retain(|w| new.contains(&w.studio_id));
+            unknown = new
+                .into_iter()
+                .filter(|id| !windows.iter().any(|w| w.studio_id == *id))
+                .collect();
+            unknown.retain(|id| match focused_datamodel(rpc, id) {
+                Some(side) => {
+                    windows.push(Target::new(id, None, side));
+                    false
                 }
+                None => true,
+            });
+        }
+        let (mut server, mut clients, mut players) = (false, 0, 0);
+        for window in &mut windows {
+            let Ok(reply) = ask(rpc, window, json!({"op": "ping"})) else {
+                continue;
+            };
+            if window.side == Side::Server {
+                server = reply["running"] == true && reply["server"] == true;
+                players = reply["players"].as_u64().unwrap_or(0);
+            } else if let Some(player) = reply["player"].as_str() {
+                window.player = Some(player.to_string());
+                clients += 1;
             }
         }
-        roles.retain(|id, _| windows.contains(id));
-        let server = roles.iter().find(|(_, r)| *r == "Server").map(|(id, _)| id.clone());
-        let clients: Vec<String> = roles
-            .iter()
-            .filter(|(_, r)| *r == "Client")
-            .map(|(id, _)| id.clone())
-            .collect();
-        if let Some(server) = &server {
-            if clients.len() >= a.clients as usize {
-                if let Ok(players) = op(rpc, server, "Server", json!({"op": "players"})) {
-                    if players["players"].as_u64().unwrap_or(0) >= a.clients as u64 {
-                        return Ok(Launch::Ready { server: server.clone(), clients });
-                    }
-                }
-            }
+        if server && clients >= a.clients && players >= u64::from(a.clients) {
+            windows.sort_by_key(|w| w.side != Side::Server);
+            return Ok(Launch::Ready(windows));
         }
         if Instant::now() >= deadline {
-            return Ok(Launch::Hung {
-                reason: format!(
-                    "after {} s: server={} clients={}/{}",
-                    a.timeout,
-                    server.is_some(),
-                    clients.len(),
-                    a.clients
-                ),
-                server,
-                windows,
-            });
+            let reason = format!(
+                "after {} s: server={server} clients={clients}/{} players={players}",
+                a.timeout, a.clients
+            );
+            return Ok(Launch::Hung { reason, windows, unknown });
         }
         std::thread::sleep(POLL);
     }
 }
 
-/// The Edit process pid: `--edit-pid`, else the one Edit process of this place, else the one
-/// Edit pid the test processes name.
-fn edit_pid(control: &ProcessControl, given: Option<u32>, place_id: u64) -> Option<u32> {
-    if given.is_some() {
-        return given;
+/// Fills in the tags of `targets`; an unsure match stays without one.
+fn add_tags(targets: &mut [Target]) {
+    let windows = windows(None).unwrap_or(Value::Null);
+    for target in targets {
+        let row = rows(&windows).iter().find(|r| r["studio_id"] == target.studio_id.as_str());
+        target.tag = row.and_then(|r| r["tag"].as_str().map(str::to_string));
     }
-    let listed = control.list().ok()?;
-    let edits: Vec<u32> = listed
-        .iter()
-        .filter(|p| p.role == "edit" && p.place_id == Some(place_id))
-        .map(|p| p.pid)
-        .collect();
-    if let [one] = edits.as_slice() {
-        return Some(*one);
-    }
-    let named: BTreeSet<u32> = listed
-        .iter()
-        .filter(|p| matches!(p.role.as_str(), "server" | "client"))
-        .filter_map(|p| p.editpid)
-        .collect();
-    (named.len() == 1).then(|| *named.iter().next().unwrap())
 }
 
-/// Waits until none of `windows` is in the Studio list.
-fn wait_closed(rpc: &mut StudioRpc, windows: &[String], seconds: u64) -> Result<Vec<String>> {
+/// Waits until none of `windows` is open and returns those that still are.
+fn wait_closed(rpc: &mut StudioRpc, windows: &[Target], edit: &str, seconds: u64) -> Result<Vec<Target>> {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     loop {
-        let now: BTreeSet<String> = studio_ids(rpc)?.into_iter().collect();
-        let open: Vec<String> = windows.iter().filter(|w| now.contains(*w)).cloned().collect();
+        let open = open_windows(rpc, windows, edit)?;
         if open.is_empty() || Instant::now() >= deadline {
             return Ok(open);
         }
@@ -650,19 +1148,27 @@ fn wait_closed(rpc: &mut StudioRpc, windows: &[String], seconds: u64) -> Result<
     }
 }
 
+fn reply_rows(targets: &[Target]) -> Vec<Value> {
+    targets.iter().map(Target::row).collect()
+}
+
 fn start(a: StartArgs) -> Result<i32> {
-    if a.enable.len() != 1 {
+    if a.enable.len() > 1 {
         return Ok(refuse("refused", json!({"cause": "one-live-pair",
-            "detail": "enable exactly one LIVE pair per session", "enable": a.enable})));
+            "detail": "enable one LIVE pair per session, or none", "enable": a.enable})));
     }
-    ensure!((1..=8).contains(&a.clients), "--clients must be 1 to 8");
+    ensure!(a.clients <= 8, "--clients must be 0 to 8");
     let mut args = match &a.args {
         Some(text) => serde_json::from_str::<Value>(text)?,
         None => json!({}),
     };
     ensure!(args.is_object(), "--args must be a JSON object");
     args["SkipReview"] = json!(true);
-    if let Some(record) = read_record(&a.studio_id) {
+    let (edit, studio_id) = match edit_studio(&a.edit)? {
+        Ok(found) => found,
+        Err(code) => return Ok(code),
+    };
+    if let Some(record) = read_record(&studio_id) {
         return Ok(refuse("refused", json!({"cause": "session-active", "live": record["live"],
             "detail": "end the running session with `harness studio session end` first"})));
     }
@@ -671,79 +1177,97 @@ fn start(a: StartArgs) -> Result<i32> {
     let studios = rpc.list_studios()?;
     let entry = studios
         .iter()
-        .find(|s| s["id"] == a.studio_id.as_str())
-        .ok_or_else(|| anyhow!("unknown-studio: {} is not in the Studio list", a.studio_id))?;
+        .find(|s| s["id"] == studio_id.as_str())
+        .ok_or_else(|| anyhow!("unknown-studio: {} is not in the Studio list", studio_id))?;
     check_writable(entry)?;
-    let place_id = entry["place_id"].as_u64().unwrap_or(0);
 
-    let wanted = live_name(&a.enable[0]);
-    let live = op(&mut rpc, &a.studio_id, "Edit", json!({"op": "live"}))?;
+    let wanted = a.enable.first().map(|name| live_name(name));
+    let live = op(&mut rpc, &studio_id, "Edit", json!({"op": "live"}))?;
     if live["running"] == true {
         return Ok(refuse("refused", json!({"cause": "not-edit", "detail": "stop the playtest first"})));
     }
     let scripts = live["scripts"].as_array().cloned().unwrap_or_default();
-    let pair: Vec<&Value> = scripts.iter().filter(|s| s["name"] == wanted.as_str()).collect();
-    let servers = pair.iter().filter(|s| !is_client_half(s)).count();
-    let clients = pair.len() - servers;
-    if servers != 1 || clients > 1 {
-        return Ok(refuse("refused", json!({"cause": if pair.is_empty() {"missing"} else {"ambiguous"},
-            "live": wanted, "servers": servers, "clients": clients,
-            "detail": "a LIVE pair is one server Script and at most one client script with the same name"})));
+    let chosen = |script: &Value| wanted.as_deref().is_some_and(|name| script["name"] == name);
+    if wanted.is_some() {
+        let pair: Vec<&Value> = scripts.iter().filter(|s| chosen(s)).collect();
+        let servers = pair.iter().filter(|s| !is_client_half(s)).count();
+        let clients = pair.len() - servers;
+        if servers != 1 || clients > 1 {
+            return Ok(refuse("refused", json!({"cause": if pair.is_empty() {"missing"} else {"ambiguous"},
+                "live": wanted, "servers": servers, "clients": clients,
+                "detail": "a LIVE pair is one server Script and at most one client script with the same name"})));
+        }
     }
+    let owner = match hold_lease(&a.lease, "start_stop_play")? {
+        Ok(owner) => owner,
+        Err(refusal) => return Ok(refuse("refused", refusal)),
+    };
+    let lease = json!({"owner": owner, "number": a.lease.lease});
     // Enable the pair, disable every other enabled LIVE script, and record the originals.
     let mut set = Vec::new();
     let mut flags = Vec::new();
     for script in &scripts {
-        let want = script["name"] == wanted.as_str();
+        let want = chosen(script);
         if script["enabled"].as_bool() != Some(want) {
             set.push(json!({"path": script["path"], "enabled": want}));
             flags.push(json!({"path": script["path"], "enabled": script["enabled"]}));
         }
     }
-    let mut record = json!({"studio_id": a.studio_id, "live": wanted, "clients": a.clients,
-                            "flags": flags, "server": null, "client_ids": []});
-    write_record(&a.studio_id, &record)?;
-    let outcome = (|| -> Result<i32> {
+    let mut record = json!({"studio_id": studio_id, "live": wanted, "clients": a.clients,
+                            "flags": flags, "windows": [], "lease": lease});
+    // `None` once the test runs, else the refusal to print after the flags are back.
+    let outcome = (|| -> Result<Option<(&str, Value)>> {
+        write_record(&studio_id, &record)?;
         if !set.is_empty() {
-            rpc.ensure_writable(Some(&a.studio_id))?;
-            let reply = op(&mut rpc, &a.studio_id, "Edit", json!({"op": "flags", "set": set}))?;
+            rpc.ensure_writable(Some(&studio_id))?;
+            let reply = op(&mut rpc, &studio_id, "Edit", json!({"op": "flags", "set": set}))?;
             if reply["status"] != "set" {
-                remove_record(&a.studio_id);
-                return Ok(refuse("refused", json!({"cause": "flags", "reply": reply})));
+                record["flags"] = json!([]);
+                return Ok(Some(("refused", json!({"cause": "flags", "reply": reply}))));
             }
         }
         let mut attempts = Vec::new();
         for attempt in 1..=2 {
-            match launch(&mut rpc, &a, &args)? {
-                Launch::Ready { server, clients } => {
-                    record["server"] = json!(server);
-                    record["client_ids"] = json!(clients);
-                    write_record(&a.studio_id, &record)?;
-                    print(json!({"status": "running", "live": wanted, "server": server,
-                                 "clients": clients, "attempt": attempt, "hung": attempts}));
-                    return Ok(0);
+            let began = SystemTime::now();
+            match launch(&mut rpc, &a, &studio_id, &args)? {
+                Launch::Ready(mut windows) => {
+                    // Tags stay out of the record: they live in the broker's memory only.
+                    record["windows"] = windows
+                        .iter()
+                        .map(|w| json!({"studio_id": w.studio_id, "side": w.side.name(), "player": w.player}))
+                        .collect();
+                    write_record(&studio_id, &record)?;
+                    add_tags(&mut windows);
+                    print(json!({"status": "running", "live": wanted, "studio_id": studio_id,
+                                 "tag": edit.tag, "windows": reply_rows(&windows),
+                                 "attempt": attempt, "hung": attempts}));
+                    return Ok(None);
                 }
                 Launch::Failed(reason) => {
-                    restore_flags(&mut rpc, &a.studio_id, &record)?;
-                    remove_record(&a.studio_id);
-                    return Ok(refuse("failed", json!({"reason": reason, "hung": attempts})));
+                    return Ok(Some(("failed", json!({"reason": reason, "hung": attempts}))));
                 }
-                Launch::Hung { reason, server, windows } => {
-                    attempts.push(json!(reason));
-                    if let Some(server) = &server {
-                        let _ = op(&mut rpc, server, "Server", json!({"op": "end", "reason": "harness-hung-start"}));
+                Launch::Hung { reason, mut windows, unknown } => {
+                    let joined: Vec<&str> = windows
+                        .iter()
+                        .filter(|w| w.player.is_some())
+                        .map(|w| w.studio_id.as_str())
+                        .collect();
+                    let lost = if a.clients == 0 {
+                        Vec::new()
+                    } else {
+                        logs::lost_clients(&control, &edit, &joined, began)
+                    };
+                    attempts.push(json!({"reason": reason, "lost_clients": lost}));
+                    for server in windows.iter().filter(|w| w.side == Side::Server) {
+                        let _ = ask(&mut rpc, server, json!({"op": "end", "reason": "harness-hung-start"}));
                     }
-                    let editpid = edit_pid(&control, a.edit_pid, place_id);
-                    if let Some(editpid) = editpid {
-                        control.end_tests(editpid, Duration::from_secs(10))?;
-                    }
-                    let open = wait_closed(&mut rpc, &windows, 30)?;
+                    control.end_tests(&edit, Duration::from_secs(10))?;
+                    windows.extend(unknown.iter().map(|id| Target::new(id, None, Side::Client)));
+                    let open = wait_closed(&mut rpc, &windows, &studio_id, 30)?;
                     if attempt == 2 || !open.is_empty() {
-                        restore_flags(&mut rpc, &a.studio_id, &record)?;
-                        remove_record(&a.studio_id);
-                        return Ok(refuse("hung", json!({"attempts": attempts, "open": open,
-                            "editpid": editpid,
-                            "detail": "end the test processes with `harness studio sessions --end <editpid>`, wait 20 s, then start again"})));
+                        return Ok(Some(("hung", json!({"attempts": attempts, "open": reply_rows(&open),
+                            "tag": edit.tag,
+                            "detail": "end the test processes with `harness studio sessions --end <tag>`, wait 20 s, then start again"}))));
                     }
                     std::thread::sleep(Duration::from_secs(a.settle));
                 }
@@ -751,81 +1275,96 @@ fn start(a: StartArgs) -> Result<i32> {
         }
         unreachable!()
     })();
-    if outcome.is_err() {
-        let _ = restore_flags(&mut rpc, &a.studio_id, &record);
-        remove_record(&a.studio_id);
+    if matches!(outcome, Ok(None)) {
+        return Ok(0);
     }
-    outcome
+    let restored = restore_flags(&mut rpc, &studio_id, &record);
+    remove_record(&studio_id);
+    release(&record["lease"]);
+    let (status, detail) = outcome?.unwrap_or_default();
+    restored?;
+    Ok(refuse(status, detail))
 }
 
 fn keepalive(a: KeepaliveArgs) -> Result<i32> {
-    let Some(record) = read_record(&a.studio_id) else {
-        return Ok(refuse("refused", json!({"cause": "no-session"})));
+    let mut rpc = connect(a.mcp_cmd.as_deref())?;
+    let named = match (&a.tag, &a.studio_id) {
+        (Some(tag), _) => match named_by_tag(&mut rpc, tag)? {
+            Ok(named) => named,
+            Err(code) => return Ok(code),
+        },
+        (None, id) => named_by_id(&mut rpc, id.as_deref().unwrap_or_default(), None)?,
     };
+    let Some(test) = named.test else {
+        return Ok(refuse("refused", json!({"cause": "no-test", "window": named.window.row(),
+            "detail": "this window runs no test and belongs to none"})));
+    };
+    if test.windows.is_empty() {
+        return Ok(refuse("refused", json!({"cause": "unsure-match", "windows": test.unmatched,
+            "detail": "no window of this test has a known Studio ID"})));
+    }
+    let lease = recorded_lease(a.lease, test.record.as_ref());
     let interval = Duration::from_secs(a.interval.clamp(10, 15));
     let deadline = Instant::now() + Duration::from_secs(a.duration);
-    let mut rpc = connect(a.mcp_cmd.as_deref())?;
-    let server = record["server"].as_str().unwrap_or("").to_string();
-    let clients: Vec<String> = record["client_ids"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
     let mut rounds = 0;
     loop {
-        if read_record(&a.studio_id).is_none() {
+        if test.record.is_some() && read_record(&test.edit).is_none() {
             print(json!({"status": "ended", "rounds": rounds}));
             return Ok(0);
         }
-        let open: BTreeSet<String> = studio_ids(&mut rpc)?.into_iter().collect();
-        if !open.contains(&server) {
-            print(json!({"status": "closed", "rounds": rounds,
-                         "detail": "the test server window is gone; run `harness studio session end`"}));
+        let open = open_windows(&mut rpc, &test.windows, &test.edit)?;
+        let servers = test.on(Side::Server);
+        if open.is_empty() || !(servers.is_empty() || open.iter().any(|w| w.side == Side::Server)) {
+            let detail = if test.record.is_some() {
+                "the test server window is gone; run `harness studio session end`"
+            } else {
+                "the test's windows are gone"
+            };
+            print(json!({"status": "closed", "rounds": rounds, "detail": detail}));
             return Ok(0);
         }
-        let mut failed = Vec::new();
-        for id in &clients {
-            if op(&mut rpc, id, "Client", json!({"op": "ping"})).is_err() {
-                failed.push(id.clone());
+        let mut players = Value::Null;
+        let mut unreachable = test.unmatched.clone();
+        for window in &test.windows {
+            match ask(&mut rpc, window, json!({"op": "ping"})) {
+                Ok(reply) if window.side == Side::Server => players = reply["players"].clone(),
+                Ok(_) => {}
+                Err(_) => unreachable.push(window.row()),
             }
         }
-        let players = op(&mut rpc, &server, "Server", json!({"op": "players"}))
-            .map(|r| r["players"].clone())
-            .unwrap_or(Value::Null);
+        let held = renew(&lease);
         rounds += 1;
         if Instant::now() + interval > deadline {
-            print(json!({"status": "alive", "rounds": rounds, "players": players, "unreachable": failed}));
-            return Ok(if failed.is_empty() { 0 } else { 2 });
+            print(json!({"status": "alive", "rounds": rounds, "players": players,
+                         "windows": test.windows.len(), "unreachable": unreachable, "drive_lease": held}));
+            return Ok(if unreachable.is_empty() { 0 } else { 2 });
         }
         std::thread::sleep(interval);
     }
 }
 
 fn end(a: EndArgs) -> Result<i32> {
-    let Some(record) = read_record(&a.studio_id) else {
+    let (_, studio_id) = match edit_studio(&a.edit)? {
+        Ok(found) => found,
+        Err(code) => return Ok(code),
+    };
+    let Some(record) = read_record(&studio_id) else {
         return Ok(refuse("refused", json!({"cause": "no-session"})));
     };
     let mut rpc = connect(a.mcp_cmd.as_deref())?;
-    let mut windows: Vec<String> = record["client_ids"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
-    let mut ended = false;
-    if let Some(server) = record["server"].as_str() {
-        windows.push(server.to_string());
-        if studio_ids(&mut rpc)?.iter().any(|id| id == server) {
-            ended = op(&mut rpc, server, "Server", json!({"op": "end", "reason": "harness-session-end"}))
-                .is_ok_and(|r| r["status"] == "ending");
-        }
-    }
-    let open = wait_closed(&mut rpc, &windows, a.timeout)?;
-    let restored = restore_flags(&mut rpc, &a.studio_id, &record)?;
-    remove_record(&a.studio_id);
+    let windows = record_windows(&record);
+    let open = open_windows(&mut rpc, &windows, &studio_id)?;
+    let network = network::reset_changed(&mut rpc, &open);
+    let ended = open.iter().filter(|w| w.side == Side::Server).any(|server| {
+        ask(&mut rpc, server, json!({"op": "end", "reason": "harness-session-end"}))
+            .is_ok_and(|r| r["status"] == "ending")
+    });
+    let open = wait_closed(&mut rpc, &windows, &studio_id, a.timeout)?;
+    let restored = restore_flags(&mut rpc, &studio_id, &record)?;
+    remove_record(&studio_id);
     let status = if open.is_empty() { "ended" } else { "still-open" };
-    print(json!({"status": status, "end_test": ended, "restored": restored, "open": open}));
+    print(json!({"status": status, "end_test": ended, "restored": restored, "network_reset": network,
+                 "drive_lease": release(&record["lease"]), "open": reply_rows(&open)}));
     Ok(if open.is_empty() { 0 } else { 2 })
 }
 
@@ -835,55 +1374,163 @@ fn end(a: EndArgs) -> Result<i32> {
 #[derive(Parser)]
 #[command(name = "studio wait")]
 struct WaitArgs {
-    /// The Studio to read; an Edit id with a running session reads its test server.
-    #[arg(long)]
-    studio_id: String,
+    #[command(flatten)]
+    names: WindowNames,
+    /// Datamodel of an Edit window's test: `Server` (default) or `Client` for every client.
+    /// `Edit` reads the Edit window itself.
+    #[arg(long, ignore_case = true)]
+    side: Option<Side>,
     /// Escaped `/`-joined instance path or JSON array of names.
     #[arg(long)]
     path: String,
-    #[arg(long)]
+    /// Attribute that ends the wait of a window. `false` counts as not set.
+    #[arg(long, default_value = "Done")]
     attribute: String,
+    /// Attribute that ends the whole wait with its text. `false` and an empty text do not.
+    #[arg(long, default_value = "Error")]
+    error_attribute: String,
+    /// Attribute printed each time it changes.
+    #[arg(long, default_value = "Progress")]
+    progress_attribute: String,
     /// Seconds to wait in all.
     #[arg(long)]
     timeout: u64,
-    /// Datamodel: `Server`, `Client` or `Edit`.
-    #[arg(long, default_value = "Server")]
-    side: String,
+    /// Seconds between pokes of the test's other windows. One without calls slows down after
+    /// about 30 s.
+    #[arg(long, hide = true, default_value_t = 10)]
+    poke: u64,
     #[arg(long, hide = true)]
     mcp_cmd: Option<String>,
 }
 
-fn wait(a: WaitArgs) -> Result<i32> {
-    let side = match a.side.to_ascii_lowercase().as_str() {
-        "server" => "Server",
-        "client" => "Client",
-        "edit" => "Edit",
-        _ => bail!("--side must be Server, Client or Edit"),
-    };
-    let path = instance_path(&a.path)?;
-    let target = match (side, read_record(&a.studio_id)) {
-        ("Server", Some(record)) => record["server"].as_str().unwrap_or(&a.studio_id).to_string(),
-        _ => a.studio_id.clone(),
-    };
-    let mut rpc = connect(a.mcp_cmd.as_deref())?;
-    let deadline = Instant::now() + Duration::from_secs(a.timeout);
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
-        let seconds = remaining.clamp(0.0, 10.0);
-        let reply = op(&mut rpc, &target, side, json!({"op": "wait", "path": path,
-            "attribute": a.attribute, "seconds": seconds}))?;
-        let last = match reply["status"].as_str() {
-            Some("done") => {
-                print(json!({"status": "done", "path": path, "attribute": a.attribute, "value": reply["value"]}));
-                return Ok(0);
+/// One window of a wait and what its last call found.
+struct Watched {
+    target: Target,
+    status: String,
+    value: Value,
+    progress: Value,
+    detail: Value,
+}
+
+impl Watched {
+    fn row(&self) -> Value {
+        let mut row = self.target.row();
+        row["status"] = json!(self.status);
+        for (key, value) in [("value", &self.value), ("progress", &self.progress), ("detail", &self.detail)] {
+            if !value.is_null() {
+                row[key] = value.clone();
             }
-            Some(status) => status.to_string(),
-            None => bail!("studio-reply-unparseable: wait returned no status"),
-        };
+        }
+        row
+    }
+}
+
+/// The run ID of a TestSupport run folder, which exists only until its results are collected.
+fn run_of(path: &str) -> Option<&str> {
+    path.rsplit('/').next()?.strip_prefix("HarnessRun_")
+}
+
+fn wait(a: WaitArgs) -> Result<i32> {
+    let path = instance_path(&a.path)?;
+    let mut rpc = connect(a.mcp_cmd.as_deref())?;
+    let (targets, tests) = match targets(&mut rpc, &a.names, a.side, false)? {
+        Ok(found) => found,
+        Err(code) => return Ok(code),
+    };
+    let mut watched: Vec<Watched> = targets
+        .into_iter()
+        .map(|target| Watched {
+            target,
+            status: "missing".into(),
+            value: Value::Null,
+            progress: Value::Null,
+            detail: Value::Null,
+        })
+        .collect();
+    let finish = |status: &str, watched: &[Watched]| -> Value {
+        json!({"status": status, "path": path, "attribute": a.attribute,
+               "windows": watched.iter().map(Watched::row).collect::<Vec<_>>()})
+    };
+    let deadline = Instant::now() + Duration::from_secs(a.timeout);
+    let mut poked = Instant::now();
+    loop {
+        let pending = watched.iter().filter(|w| w.status != "done").count();
+        // Studio holds each call until something changes. Several windows share a short round, so
+        // that none waits long for its turn.
+        let hold = if pending == 1 { 10.0 } else { 4.0 / pending as f64 };
+        for index in 0..watched.len() {
+            let window = &mut watched[index];
+            if window.status == "done" {
+                continue;
+            }
+            let left = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+            let request = json!({"op": "wait", "path": path, "attribute": a.attribute,
+                "error": a.error_attribute, "progress": a.progress_attribute,
+                "seen": window.progress, "seconds": hold.min(left)});
+            let reply = match ask(&mut rpc, &window.target, request) {
+                Ok(reply) => reply,
+                Err(error) if is_transport_error(&error) => return Err(error),
+                Err(error) => {
+                    window.detail = json!(format!("{error:#}"));
+                    window.status = "unanswered".into();
+                    let named = std::slice::from_ref(&window.target);
+                    let edit = tests.iter().map(|t| t.edit.as_str()).find(|id| *id == window.target.studio_id);
+                    let in_edit = window.target.side == Side::Edit;
+                    if open_windows(&mut rpc, named, edit.filter(|_| !in_edit).unwrap_or_default())?.is_empty() {
+                        window.status = "closed".into();
+                        print(finish("closed", &watched));
+                        return Ok(2);
+                    }
+                    std::thread::sleep(POLL);
+                    continue;
+                }
+            };
+            window.detail = Value::Null;
+            window.status = reply["status"]
+                .as_str()
+                .ok_or_else(|| anyhow!("studio-reply-unparseable: wait returned no status"))?
+                .to_string();
+            if !reply["progress"].is_null() && reply["progress"] != window.progress {
+                window.progress = reply["progress"].clone();
+                let mut row = window.target.row();
+                row["status"] = json!("progress");
+                row["progress"] = window.progress.clone();
+                print(row);
+            }
+            window.value = reply["value"].clone();
+            if window.status == "error" {
+                window.detail = reply["error"].clone();
+                let mut out = finish("error", &watched);
+                out["error"] = reply["error"].clone();
+                print(out);
+                return Ok(2);
+            }
+        }
+        if watched.iter().all(|w| w.status == "done") {
+            print(finish("done", &watched));
+            return Ok(0);
+        }
         if Instant::now() >= deadline {
-            let status = if last == "missing" { "missing" } else { "unrun" };
-            return Ok(refuse(status, json!({"path": path, "attribute": a.attribute,
-                "timeout": a.timeout, "studio_id": target})));
+            let missing = watched.iter().any(|w| w.status == "missing");
+            let mut out = finish(if missing { "missing" } else { "unrun" }, &watched);
+            if !missing {
+                out["timeout"] = json!(a.timeout);
+            } else if let Some(run) = run_of(&path) {
+                out["run"] = json!(run);
+                out["detail"] = json!("no run folder: the run has not started, or its folder went after its results were collected or its collection timeout ended");
+            }
+            print(out);
+            return Ok(2);
+        }
+        if poked.elapsed() >= Duration::from_secs(a.poke) {
+            poked = Instant::now();
+            let idle = |w: &&Target| !watched.iter().any(|p| p.status != "done" && p.target.studio_id == w.studio_id);
+            for window in tests.iter().flat_map(|t| &t.windows).filter(idle) {
+                let _ = ask(&mut rpc, window, json!({"op": "ping"}));
+            }
+            for record in tests.iter().filter_map(|t| t.record.as_ref()) {
+                renew(&recorded_lease(Lease::default(), Some(record)));
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -902,7 +1549,7 @@ fn parse<T: Parser>(name: &str, args: &[OsString]) -> std::result::Result<T, i32
     })
 }
 
-/// `studio session <start|keepalive|end>`.
+/// `studio session <start|keepalive|network|end>`.
 pub fn run_session(args: &[OsString]) -> Result<i32> {
     let action = args.first().and_then(|a| a.to_str()).unwrap_or("");
     let rest = args.get(1..).unwrap_or_default();
@@ -919,8 +1566,12 @@ pub fn run_session(args: &[OsString]) -> Result<i32> {
             Ok(a) => end(a),
             Err(code) => Ok(code),
         },
+        "network" => match parse::<network::NetworkArgs>("studio session network", rest) {
+            Ok(a) => network::run(a),
+            Err(code) => Ok(code),
+        },
         _ => {
-            println!("usage: harness studio session <start|keepalive|end> --studio-id <id> ...");
+            println!("usage: harness studio session start|keepalive|network|end --tag <tag> ...");
             Ok(2)
         }
     })
@@ -961,6 +1612,20 @@ mod tests {
         assert_eq!(listed[0].role, "edit");
         assert_eq!(listed[0].place_id, Some(7));
         assert_eq!(listed[1].editpid, Some(100));
+    }
+
+    #[test]
+    fn a_studio_without_a_test_task_is_edit() {
+        let app = "/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio";
+        let roles = |text: &str| -> Vec<String> { parse_ps(text).into_iter().map(|p| p.role).collect() };
+        // Studio opened from the Dock, before and during a test.
+        let alone = format!("27389 Wed Dec 23 13:39:54 2026 13:30:52 {app}\n");
+        assert_eq!(roles(&alone), ["edit"]);
+        let server = format!("59900 00:37 {app} -editpid 27389 -placeId 7 -task StartServer\n");
+        assert_eq!(roles(&(alone + &server)), ["edit", "server"]);
+        // A process that a test names as its Edit is Edit, whatever its own command line says.
+        let named = format!("100 01:00 {app} -task StartServer\n101 00:37 {app} -editpid 100 -task StartClient\n");
+        assert_eq!(roles(&named), ["edit", "client"]);
     }
 
     #[test]

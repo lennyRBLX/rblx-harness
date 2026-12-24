@@ -212,6 +212,7 @@ fn local_atc_overlap_concurrent_scope_leases_and_lifecycle_cleanup() {
             .arg("--root")
             .arg(root)
             .args(["coord", "begin", "--owner", owner, "--path", "src"])
+            .env("HOME", root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -343,6 +344,104 @@ fn studio_scope_leases_conflict_across_worktrees() {
 }
 
 #[test]
+fn leases_work_outside_git_and_studio_scopes_conflict_across_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let project = |name: &str| {
+        let root = home.parent().unwrap().join(name);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("AGENTS.md"), "").unwrap();
+        fs::write(root.join("manifest.json"), "{}").unwrap();
+        root
+    };
+    let (plain, second, repo) = (project("plain"), project("second"), project("repo"));
+    git(&repo, &["init", "-q"]);
+    let run = |root: &Path, args: &[&str], stdin: Option<Value>| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+            .arg("--root")
+            .arg(root)
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(event) = stdin {
+            std::io::Write::write_all(&mut input, event.to_string().as_bytes()).unwrap();
+        }
+        drop(input);
+        response(&child.wait_with_output().unwrap())
+    };
+    let coord = |root: &Path, args: &[&str]| run(root, &[&["coord"], args].concat(), None);
+    let instance = |owner: &str, root: &Path, place: &str, path: &str| {
+        coord(root, &["begin", "--owner", owner, "--place-id", place, "--instance", path])
+    };
+
+    // File scopes: held, refused with the holder, separate per project, and ended.
+    assert_eq!(coord(&plain, &["check", "--path", "src"])["state"], "clear");
+    assert!(!home.join(".cache").exists(), "a check created a store");
+    let files = coord(&plain, &["begin", "--owner", "one", "--path", "src"]);
+    assert_eq!(files["state"], "owned", "{files}");
+    assert!(!plain.join(".git").exists());
+    let stores: Vec<_> = fs::read_dir(home.join(".cache/harness/coord")).unwrap().collect();
+    assert_eq!(stores.len(), 2, "{stores:?}");
+    let busy = coord(&plain, &["begin", "--owner", "two", "--path", "src/shop"]);
+    assert_eq!((&busy["state"], &busy["owners"]), (&json!("busy"), &json!(["one"])), "{busy}");
+    let cause = busy["error"].as_str().unwrap();
+    assert!(cause.contains("one holds src") && cause.contains("expires in"), "{cause}");
+    assert_eq!(coord(&second, &["begin", "--owner", "two", "--path", "src"])["state"], "owned");
+    let lease = files["lease"].to_string();
+    assert_eq!(coord(&plain, &["check", "--owner", "one", "--lease", &lease])["state"], "owned");
+    assert_eq!(coord(&plain, &["end", "--owner", "one", "--lease", &lease])["state"], "ended");
+    assert_eq!(coord(&plain, &["check", "--path", "src"])["state"], "clear");
+
+    // One place is shared by projects with and without Git, in both directions.
+    let shop = "ServerScriptService/Services/Shop";
+    assert_eq!(instance("three", &plain, "42", shop)["state"], "owned");
+    let nested = instance("four", &repo, "42", &format!("{shop}/Cart"));
+    assert_eq!((&nested["state"], &nested["owners"]), (&json!("busy"), &json!(["three"])), "{nested}");
+    assert!(nested["error"].as_str().unwrap().contains(plain.to_str().unwrap()), "{nested}");
+    assert_eq!(instance("four", &repo, "43", shop)["state"], "owned");
+    let listed = coord(&second, &["check", "--place-id", "43", "--instance", shop]);
+    assert_eq!(listed["owners"], json!(["four"]), "{listed}");
+
+    // Cleanup from a project subfolder releases the agent's leases for every project.
+    let event = json!({"hook_event_name": "SessionEnd", "session_id": "three",
+        "cwd": plain.join("src")});
+    assert_eq!(run(&plain, &["hook", "coord"], Some(event)), json!({}));
+    assert_eq!(instance("five", &repo, "42", &format!("{shop}/Cart"))["state"], "owned");
+    // A deleted project does not hold a place.
+    fs::remove_dir_all(repo.join(".git")).unwrap();
+    assert_eq!(instance("six", &second, "42", shop)["state"], "owned");
+
+    // Outside Git the drive hook holds its lease too, and each refusal names its cause.
+    let drive = |session: &str| {
+        let event = json!({"hook_event_name": "PreToolUse", "session_id": session, "cwd": plain,
+            "tool_name": "mcp__Roblox_Studio__start_stop_play", "tool_input": {"is_start": true}});
+        run(&plain, &["hook", "drive"], Some(event))
+    };
+    assert_eq!(drive("a"), json!({}));
+    assert_eq!(drive("b")["hookSpecificOutput"]["permissionDecision"], "deny");
+    let failed = run(&plain, &["hook", "coord"], Some(json!({"hook_event_name": "SessionEnd"})));
+    assert!(failed["systemMessage"].as_str().unwrap().contains("names no agent"), "{failed}");
+    for (args, cause) in [
+        (&["begin", "--owner", "x", "--path", "../up"][..], "\"../up\""),
+        (&["begin", "--owner", "x y", "--path", "src"], "invalid owner"),
+        (&["begin", "--owner", "x"], "1 to 100 scopes"),
+        (&["begin", "--owner", "x", "--path", "src", "--ttl", "5"], "--ttl"),
+        (&["end", "--owner", "x"], "--lease"),
+        (&["check", "--owner", "x", "--lease", "99"], "holds no lease 99"),
+    ] {
+        let answer = coord(&plain, args);
+        assert!(answer["error"].as_str().unwrap_or("").contains(cause), "{args:?}: {answer}");
+    }
+}
+
+#[test]
 fn test_buffer_capture_coverage_collection_and_cleanup_boundaries() {
     let raw = b"HTB1\nR\tcase\tpass\t1\t0\t0\t-\nM\trun\tload\tscript\t2\t15\t10\t8\t1\t0\t100\nP\trun\tload\tscript\t2\t10\nM\tcandidate\tload\tscript\t2\t10\t5\t8\t0\t0\t100\n";
     let mut large = String::from("HTB1\nR\tcase\tpass\t1\t0\t0\t-\n");
@@ -425,17 +524,77 @@ fn test_buffer_capture_coverage_collection_and_cleanup_boundaries() {
     assert_eq!(group["candidate_us"], 5.0);
     assert_eq!(group["delta_us"], -2.5);
 
-    fs::write(
-        &log,
-        r#"{"status":"pass","passed":1,"failed":0,"skipped":0}"#,
-    )
-    .unwrap();
     let historical = cli(root, &["profile", "results", log_path, "--historical"]);
-    assert!(historical.status.success(), "{}", stdout(&historical));
+    assert!(!historical.status.success(), "{}", stdout(&historical));
+}
+
+#[test]
+fn test_buffers_decode_named_failures_editor_text_and_cases() {
+    use rblx_harness::buffer::summary;
+    let show = |raw: &str| {
+        let mut collector = Collector::new(None);
+        collector.feed(
+            &encode_records(raw.as_bytes(), "SERVER", "Driver", "run")
+                .unwrap()
+                .join("\n"),
+        );
+        summary(&collector.finish().unwrap())
+    };
+    let digest = "4cfd019a:9";
+
+    // Rows from before the name, draft and case fields read as they did.
+    let old = format!("HTB2\nR\tcase\tfail\t1\t2\t0\tFIRST\nF\tDISTANCE\tFIRST\nS\t0\tA/B\t{digest}\n");
+    let result = decode(old.as_bytes()).unwrap();
+    assert_eq!((result.text.as_str(), result.failures[0].name.as_deref()), ("stored", None));
+    assert!(!result.sources[0].draft && result.cases.is_empty());
     assert_eq!(
-        stdout(&historical).trim(),
-        "HISTORICAL|legacy-status=pass|passed=1 failed=0 skipped=0"
+        show(&old),
+        "SERVER|Driver|case|fail passed=1 failed=2|FIRST\nFAILED|DISTANCE|FIRST\nFAILED|1 more not listed"
     );
+
+    let new = format!(
+        "HTB2\nR\tcase\tfail\t4\t2\t1\tShop adds: Error: no\nF\ttest-1\tError: no\tShop adds\nF\ttest-2\tError: 5\tShop removes\nT\teditor\nC\tjump\tpass\t30.0\t28.4\t240.0\t61.5\t30.0\t2.0\t3\t0\nC\tdash\tunrun\t21.0\t-\t240.0\t-\t30.0\t2.0\t0\t4\nS\t0\tA/B\t{digest}\tdraft\nS\t2\tC\t{digest}\n"
+    );
+    let result = decode(new.as_bytes()).unwrap();
+    assert_eq!(result.text, "editor");
+    assert_eq!(result.failures[1].name.as_deref(), Some("Shop removes"));
+    assert_eq!((result.sources[0].draft, result.sources[1].draft), (true, false));
+    assert_eq!(result.sources[1].instance, "A/C");
+    assert_eq!((result.cases[0].worst_rate, result.cases[1].ping_ms), (Some(28.4), None));
+    assert_eq!(
+        show(&new).lines().skip(1).collect::<Vec<_>>(),
+        [
+            "TEXT|editor|drafts=1|A/B",
+            "FAILED|Shop adds|Error: no",
+            "FAILED|Shop removes|Error: 5",
+            "CASE|jump|pass|frame_rate=30|worst_second=28.4|target=30|tolerance=2|physics_rate=240|ping=61.5ms|passed=3 failed=0",
+            "CASE|dash|unrun|frame_rate=21|target=30|tolerance=2|physics_rate=240|passed=0 failed=4",
+        ]
+    );
+    let read: rblx_harness::buffer::BufferResult =
+        serde_json::from_value(json!({"id": "a", "status": "pass", "passed": 1, "failed": 0,
+            "skipped": 0, "reason": "-", "metrics": []}))
+        .unwrap();
+    assert_eq!(read.text, "stored");
+
+    let failures = |count: usize| {
+        let rows: String = (1..=count).map(|i| format!("F\ttest-{i}\tno\tname\n")).collect();
+        format!("HTB2\nR\tcase\tfail\t0\t{count}\t0\tno\n{rows}")
+    };
+    assert_eq!(decode(failures(32).as_bytes()).unwrap().failures.len(), 32);
+    for bad in [
+        failures(33),
+        // An unrun or failing case cannot sit in a passing run.
+        "HTB2\nR\ta\tpass\t1\t0\t0\t-\nC\tb\tunrun\t-\t-\t-\t-\t-\t-\t0\t0\n".into(),
+        "HTB2\nR\ta\tfail\t1\t1\t0\tx\nC\tb\tfail\t-\t-\t-\t-\t-\t-\t1\t0\n".into(),
+        "HTB2\nR\ta\tpass\t1\t0\t0\t-\nC\tb\tpass\t-\t-\t-\t-\t30.0\t-\t1\t0\n".into(),
+        "HTB2\nR\ta\tpass\t1\t0\t0\t-\nC\tb\tpass\t1.25\t-\t-\t-\t-\t-\t1\t0\n".into(),
+        // A draft source needs a run that loaded editor text.
+        format!("HTB2\nR\ta\tpass\t1\t0\t0\t-\nS\t0\tA\t{digest}\tdraft\n"),
+        "HTB2\nR\ta\tpass\t1\t0\t0\t-\nT\tstored\n".into(),
+    ] {
+        assert!(decode(bad.as_bytes()).is_err(), "{bad}");
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 Use the project's `rblx_harness` MCP tools. Pass project-relative paths for saved artifacts.
 
-- **Luau CPU.** Call `script_hotspots` on a Script Profiler v2 JSON export. Self time belongs to the function and inclusive time includes its callees. To trace a sampled stack, call `profile_flamegraph` with `format="script"`. Map a reported script and line to its function with `lsp_symbols` kind `document`, and read it with the Studio MCP's `script_read`. For capture code, use `harness profile luau --emit-harness client`, selecting `server` or `both` for those workloads. [Roblox Script Profiler](https://create.roblox.com/docs/studio/optimization/scriptprofiler)
+- **Luau CPU.** Call `script_hotspots` on a Script Profiler v2 JSON export. Self time belongs to the function and inclusive time includes its callees. To trace a sampled stack, call `profile_flamegraph` with `format="script"`. Map a reported script and line to its function with `lsp_symbols` kind `document`, and read it with `read_script`. For capture code, use `harness profile luau --emit-harness client`, selecting `server` or `both` for those workloads. [Roblox Script Profiler](https://create.roblox.com/docs/studio/optimization/scriptprofiler)
 - **Frame time.** Use `microprofiler_snapshot` for a live window and `profile_frames` for intervals, spikes and marker coverage in saved viewer-data JSON. [Capture procedure](../../rblx-test/references/captures.md)
 - **Memory.** Use `profile_memory` on a capture's viewer-data JSON for per-category leaf counters in that window. It also reads existing Counters CSV archives. Use `studio_stats` for long trends in total memory and instance counts. Save its result as JSON for `profile_memory`.
 - **Memory comparison.** Supply a candidate `path` and a `baseline_path` from the same source. Deltas use the last available reading for each metric, which may precede the endpoint. Missing observations have null deltas.
@@ -13,8 +13,9 @@ Use the project's `rblx_harness` MCP tools. Pass project-relative paths for save
 ## Find frame-time issues
 
 - Analyze spikes and steady cost separately within one capture window. Use frames with full event coverage for attribution. Flag partial frames and frames with unmatched or open scopes.
-- Inspect the worst frames' CPU, GPU and script scopes from `AnalyzeFrame`. Look up observed engine labels with `microprofiler_scopes`.
+- Inspect the worst frames' CPU, GPU and script scopes from `AnalyzeFrame`. Look up observed engine labels with `microprofiler_scopes`, by exact label or by search text.
 - Inclusive and multi-thread totals measure work volume. Use `profile_flamegraph` with `format="microprofiler"` and `thread` to check a scope's share of one CPU thread's frame time. Width represents completed scope durations. Stop at the first dominant cause.
+- Read the `physics` block of `profile_frames` or `microprofiler_snapshot` before blaming the engine for a slow physics step. It keeps engine time and script time apart.
 - Judge GPU load by GPU active time. Keep CPU and GPU timelines separate and use GPU frame bounds as timing context.
 
 ## Find memory issues

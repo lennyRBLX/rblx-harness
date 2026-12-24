@@ -19,24 +19,28 @@ UTF-8 starts with `HTB2\n`. Fields use TAB and each row ends with LF.
 
 ```text
 R ID STATUS PASSED FAILED SKIPPED REASON
-F ID REASON
+F ID REASON [NAME]
+T editor
+C ID STATUS FPS WORST_SECOND_FPS PHYSICS_HZ PING_MS TARGET_FPS TOLERANCE_FPS PASSED FAILED
 M METHOD WORKLOAD KIND COUNT TOTAL_US MAX_US THRESHOLD_US SPIKES OVERFLOW WINDOW_US
 P METHOD WORKLOAD KIND INDEX DURATION_US
-S PREFIX SUFFIX DIGEST
+S PREFIX SUFFIX DIGEST [draft]
 ```
 
 Each P follows its M. Identifiers use 1–96 ASCII letters, digits, underscores, dots, colons, slashes or hyphens. Status is pass/fail/cancelled/timeout/unrun. Pass requires assertions and zero failures. Other statuses require a reason. Reasons use up to 160 bytes of printable text without pipes. `-` marks an absent reason. HTB1 uses ASCII.
 
-Runner keeps the first failure in R, counts all failures and includes F for up to the first 16. Use `context:check(condition, reason, id?)` or `context:within(id, actual, expected, limit)`. Pass a function as the reason to build it only when recorded. Passing results omit F.
+F's NAME is the failing test's name. T marks a run on editor text, and S's `draft` a source whose editor text differed from its stored text. Each C is one case, with status pass/fail/unrun, rates to one decimal and `-` for an absent rate. A harness older than these rows rejects a result that uses them.
+
+Runner keeps the first failure in R, counts all failures and includes F for up to the first 16; the Jest driver lists up to 32 failing tests by name. Use `context:check(condition, reason, id?)` or `context:within(id, actual, expected, limit, index?, detail?)`; `index` and `detail` print on failure. For a quantity sampled many times, declare `context:series(id, limit)` and feed `context:sample`; it keeps the worst reading. `context:case` records a case's rates as a C row. Pass a function as the reason or detail to build it only when recorded. Passing results omit F.
 
 ≤32 metrics; kinds: script/scheduling/setup/teardown. Durations: nearest integer microsecond; integers: 0..2^53−1. Missing observations omit M, never imply zero. Positive thresholds are fixed before execution; spike means strictly greater. One-based P observation indices; ≤256 stored spikes, stored + overflow = SPIKES. Reject trailing rows/fields, nonfinite values, unsupported kinds and duplicate metrics.
 
-S records up to 128 spec or subject sources sorted by escaped instance path. Start with an empty previous path. Keep PREFIX bytes from the previous path and append SUFFIX. Paths join names from the service down with `/`. Escape `%`, `/`, `|` and non-printable bytes as `%XX` within each name. Paths are at most 400 bytes. DIGEST is `HEX8:LENGTH` for FNV-1a 32 over Source with CRLF read as LF. HTB1 S rows instead carry the full path and `fnv1a32:HEX8:LENGTH`.
+S records up to 128 spec or subject sources sorted by escaped instance path; a Jest `drafts` run also records the modules its specs required. Start with an empty previous path. Keep PREFIX bytes from the previous path and append SUFFIX. Paths join names from the service down with `/`. Escape `%`, `/`, `|` and non-printable bytes as `%XX` within each name. Paths are at most 400 bytes. DIGEST is `HEX8:LENGTH` for FNV-1a 32 over Source with CRLF read as LF. HTB1 S rows instead carry the full path and `fnv1a32:HEX8:LENGTH`.
 
 ## Display
 
-Average first (total/count, ms to three decimals), spikes second. Keep raw buffers out of display. Preserve concise failure/control notices and relevant errors outside marker filters. For structured results use the [saved-log procedure](procedure.md#collect-and-finish). Read historical `TEST|` JSON with `harness profile results <log> --historical`. For native profiler exports use the [performance evidence guide](../../rblx-optimize/references/measurement.md).
+Average first (total/count, ms to three decimals), spikes second. Keep raw buffers out of display. Preserve concise failure/control notices and relevant errors outside marker filters. For structured results use the [saved-log procedure](procedure.md#collect-and-finish). For native profiler exports use the [performance evidence guide](../../rblx-optimize/references/measurement.md).
 
 ## Bulk artifacts
 
-Write bytes with `require(TestSupport.Artifact).Write(driver, runId, value)`. Collect with [studio artifact](../../../../TOOLS.md#test-results-and-captures) before releasing the driver. Each run is immutable and lives under `Artifacts/<run>/<page>`.
+Write bytes with `require(TestSupport.Artifact).Write(driver, runId, value)`; in a run without a driver script, pass `context.driver`, the run folder. Collect with [studio artifact](../../../../TOOLS.md#test-results-and-captures) before releasing the driver. Each run is immutable and lives under `Artifacts/<run>/<page>`.

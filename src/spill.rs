@@ -1,9 +1,12 @@
 //! `harness hook spill-guard`: keeps Studio script text out of Claude Code's tool-results
-//! spill files. Before a Studio MCP `script_read` without a line range it asks Studio for the
-//! script's line count (only the count leaves Studio) and refuses reads over `MAX_LINES`. After
-//! `script_read`, `execute_luau` or `script_grep` it deletes their spill files and asks for
-//! ranged reads.
-use crate::studio_write::StudioTarget;
+//! spill files and routes calls Studio's script tools cannot serve. Before a Studio MCP
+//! `script_read` it renames a misnamed range end, asks Studio how many characters the read
+//! would return (only counts leave Studio) and refuses one over `MAX_CHARS`, whole or ranged.
+//! Before `script_read` or `multi_edit` it refuses a dot path that only a script with a dotted
+//! name fits and names the harness tool. After `script_read`, `execute_luau` or `script_grep`
+//! it deletes their spill files and asks for smaller reads.
+use crate::lsp::paths::{parse_spec, spec_names};
+use crate::studio_link::StudioRpc;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -12,19 +15,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Longest script a `script_read` may return whole.
-pub const MAX_LINES: u64 = 300;
-/// A result longer than this counts as oversized even when no spill file is found.
+/// Longest result text, in characters, a Studio script tool may return. Claude Code saves
+/// longer ones to disk.
 const MAX_CHARS: usize = 24_000;
 /// Studio MCP tools whose results can carry script text.
 const SPILLING: &[&str] = &["script_read", "execute_luau", "script_grep"];
 const LINES_LUAU: &str = include_str!("spill_lines.luau");
+/// Seconds each Studio request may take before the call goes through unchecked: the handshake
+/// and the probe together stay under the hook's 30 s limit in `setup`.
+const STUDIO_SECONDS: u64 = 10;
+/// The range end Studio's `script_read` takes, and the name agents often write.
+const RANGE_END: &str = "end_line_one_indexed_inclusive";
+const SHORT_RANGE_END: &str = "end_line_one_indexed";
 
 fn route() -> String {
     format!(
-        "Read scripts in ranges of at most {MAX_LINES} lines with should_read_entire_file false, \
-start_line_one_indexed and end_line_one_indexed_inclusive. Find lines first with script_grep \
-or lsp_symbols. Return counts or short values from execute_luau, not source."
+        "A result holds at most {MAX_CHARS} characters. Page any script with read_script on the \
+rblx_harness server, or read a range with should_read_entire_file false, start_line_one_indexed \
+and {RANGE_END}. Find lines first with search_scripts, or outline a script with lsp_symbols. \
+Return counts or short values from execute_luau, not source."
     )
 }
 
@@ -78,60 +87,125 @@ fn sweep(event: &Value, server: &str, response: &str) -> Vec<String> {
     deleted
 }
 
-/// The line count of `path` in the event's Studio and datamodel.
-fn line_count(target: &StudioTarget, input: &Value) -> Result<u64> {
-    let file = input["target_file"].as_str().context("no target_file")?;
+/// What Studio says about the script a call names: `lines` with the `chars` its lines `range`
+/// (default: all) return and the last line that `fits`, or `missing` with its cause and, when
+/// one script with a dotted name fits the path, `dotted` with that script's instance path.
+fn probe(
+    file: &str,
+    input: &Value,
+    range: Option<(u64, u64)>,
+    mcp_cmd: Option<&str>,
+) -> Result<Value> {
+    let studio_id = input["studio_id"].as_str().context("no studio_id")?;
     let path = crate::checks::studio::dot_path(file);
-    let mut rpc = target.connect()?;
-    let code = crate::studio_link::luau_request(LINES_LUAU, &json!({"path": path}));
+    let dots = parse_spec(file).map_or(file.to_string(), |spec| spec_names(&spec).join("."));
+    let mut request = json!({"path": path, "dots": dots, "limit": MAX_CHARS});
+    if let Some((first, last)) = range {
+        request["first"] = json!(first.max(1));
+        request["last"] = json!(last);
+    }
+    let code = crate::studio_link::luau_request(LINES_LUAU, &request);
     let datamodel = input["datamodel_type"].as_str().unwrap_or("Edit");
-    let raw = rpc.call(
+    let raw = StudioRpc::new(mcp_cmd, STUDIO_SECONDS)?.call(
         "execute_luau",
         json!({"code": code, "datamodel_type": datamodel}),
-        Some(&target.studio_id),
+        Some(studio_id),
     )?;
-    let reply = crate::studio_link::decode_reply(&raw)?;
-    if let Some(cause) = reply["missing"].as_str() {
-        bail!("{path} is {cause}");
-    }
-    reply["lines"].as_u64().context("no line count")
+    crate::studio_link::decode_reply(&raw)
 }
 
-fn pre(event: &Value, server: &str, tool: &str, mcp_cmd: Option<String>) -> Value {
+/// Moves a ranged read's misnamed end to the name Studio takes. Returns whether it did. A client
+/// sends the value of a name outside the tool's schema as text, so digits become a number.
+fn rename_range_end(input: &mut Value) -> bool {
+    if input["should_read_entire_file"] != false || !input[RANGE_END].is_null() {
+        return false;
+    }
+    let Some(fields) = input.as_object_mut() else {
+        return false;
+    };
+    match fields.remove(SHORT_RANGE_END) {
+        Some(end) => {
+            let number = end.as_str().and_then(|text| text.trim().parse::<u64>().ok());
+            fields.insert(RANGE_END.into(), number.map_or(end, |line| json!(line)));
+            true
+        }
+        None => false,
+    }
+}
+
+fn deny(reason: String) -> Value {
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }})
+}
+
+fn pre(event: &Value, server: &str, tool: &str, mcp_cmd: Option<&str>) -> Value {
     // Spills an earlier call left behind go first.
     sweep(event, server, "");
-    let input = &event["tool_input"];
-    let ranged = input["should_read_entire_file"] == false
-        && input["start_line_one_indexed"].is_u64()
-        && input["end_line_one_indexed_inclusive"].is_u64();
-    if tool != "script_read" || ranged {
-        return json!({});
+    let mut input = event["tool_input"].clone();
+    let read = tool == "script_read";
+    // `updatedInput` without a decision leaves the call to the user's permission rules.
+    let pass = match read && rename_range_end(&mut input) {
+        true => json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": input}}),
+        false => json!({}),
+    };
+    let file = input[if read { "target_file" } else { "file_path" }].as_str().unwrap_or("");
+    let line = |key: &str| input[key].as_u64();
+    let range = line("start_line_one_indexed")
+        .zip(line(RANGE_END))
+        .filter(|_| read && input["should_read_entire_file"] == false);
+    let Ok(found) = probe(file, &input, range, mcp_cmd) else {
+        return pass;
+    };
+    if let Some(path) = found["dotted"].as_str() {
+        let route = if read { "read_script" } else { "edit_script" };
+        return deny(format!(
+            "Studio's {tool} splits a path at every dot, so it cannot reach {path}. Call {route} on \
+the rblx_harness server with path {path:?} and studio_id {}.",
+            input["studio_id"]
+        ));
     }
-    let Some(studio_id) = input["studio_id"].as_str() else {
-        return json!({});
-    };
-    let target = StudioTarget {
-        studio_id: studio_id.to_string(),
-        mcp_cmd,
-    };
-    match line_count(&target, input) {
-        Ok(lines) if lines > MAX_LINES => json!({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": format!(
-                "{} has {lines} lines, so a whole read would spill script text to disk. {}",
-                input["target_file"].as_str().unwrap_or("The script"),
+    match found["chars"].as_u64() {
+        Some(chars) if read && chars > MAX_CHARS as u64 => {
+            let first = range.map_or(1, |(first, _)| first.max(1));
+            let what = match range {
+                Some((_, last)) => format!("Lines {first} to {last} of {file} hold {chars}"),
+                None => format!("{file} has {} lines, which hold {chars}", found["lines"]),
+            };
+            let fits = match found["fits"].as_u64() {
+                Some(fits) if fits >= first => format!("Lines {first} to {fits} fit in one read."),
+                _ => format!("Line {first} alone is longer."),
+            };
+            deny(format!(
+                "{what} characters, so the read would spill script text to disk. {fits} {}",
                 route()
-            ),
-        }}),
-        _ => json!({}),
+            ))
+        }
+        _ => pass,
+    }
+}
+
+/// Characters of text in a tool response: a string, content blocks, or an object that holds
+/// them. Any other shape counts as its JSON.
+fn text_chars(response: &Value) -> usize {
+    match response {
+        Value::String(text) => text.chars().count(),
+        Value::Array(blocks) => blocks.iter().map(text_chars).sum(),
+        Value::Object(fields) => match (fields.get("text"), fields.get("content")) {
+            (Some(text), _) => text_chars(text),
+            (_, Some(content)) => text_chars(content),
+            _ => response.to_string().chars().count(),
+        },
+        _ => 0,
     }
 }
 
 fn post(event: &Value, server: &str, tool: &str) -> Value {
     let response = event["tool_response"].to_string();
     let deleted = sweep(event, server, &response);
-    let oversized = response.chars().count() > MAX_CHARS;
+    let oversized = text_chars(&event["tool_response"]) > MAX_CHARS;
     if deleted.is_empty() && !oversized {
         return json!({});
     }
@@ -181,14 +255,14 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     let event: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
     let name = event["tool_name"].as_str().unwrap_or("");
     let answer = match studio_tool(name) {
-        Some((server, tool)) if SPILLING.contains(&tool) => {
-            match event["hook_event_name"].as_str() {
-                Some("PreToolUse") => pre(&event, server, tool, mcp_cmd),
-                Some("PostToolUse") => post(&event, server, tool),
-                _ => json!({}),
+        Some((server, tool)) => match event["hook_event_name"].as_str() {
+            Some("PreToolUse") if matches!(tool, "script_read" | "multi_edit") => {
+                pre(&event, server, tool, mcp_cmd.as_deref())
             }
-        }
-        _ => json!({}),
+            Some("PostToolUse") if SPILLING.contains(&tool) => post(&event, server, tool),
+            _ => json!({}),
+        },
+        None => json!({}),
     };
     println!("{answer}");
     Ok(0)

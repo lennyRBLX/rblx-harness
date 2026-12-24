@@ -1,5 +1,5 @@
-use crate::{buffer, checks, open_project_file, relative_source_path};
-use anyhow::{bail, ensure, Context, Result};
+use crate::{buffer, open_project_file, relative_source_path};
+use anyhow::{ensure, Context, Result};
 use regex::Regex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -57,18 +57,6 @@ pub(crate) struct DebugConsole {
     /// each frame names its enclosing function from the language server's Document Symbol.
     #[schemars(length(min = 1, max = 128))]
     place: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PerformanceAudit {
-    /// Studio id from list_roblox_studios; the scripts are read from its stopped Edit place.
-    #[schemars(length(min = 1, max = 128))]
-    studio_id: String,
-    /// 1 to 32 escaped `/`-joined instance paths, such as `ServerScriptService/Services/Shop`;
-    /// each script and its descendants are checked.
-    #[schemars(length(min = 1, max = 32))]
-    paths: Vec<String>,
 }
 
 const BYTE_LIMIT: u64 = 8 * 1024 * 1024;
@@ -210,6 +198,22 @@ fn enclosing(outline: &[Value], line: u64) -> Option<String> {
         })
 }
 
+/// Every page of one script's outline.
+fn outline(root: &Path, place: &str, path: &str) -> Result<Vec<Value>> {
+    let mut args = json!({"place": place, "kind": "document", "path": path});
+    let mut rows = Vec::new();
+    loop {
+        let mut page = crate::lsp::query(root, "symbols", args.clone())?;
+        if let Value::Array(items) = page["items"].take() {
+            rows.extend(items);
+        }
+        match page["next_cursor"].take() {
+            Value::Null => return Ok(rows),
+            next => args["cursor"] = next,
+        }
+    }
+}
+
 /// Document Symbol outlines by instance path, fetched once per script.
 struct Outlines<'a> {
     root: &'a Path,
@@ -227,13 +231,14 @@ impl Outlines<'_> {
         }
         let path = instance_path(script);
         if !self.cached.contains_key(&path) {
-            let args = json!({"place": place, "kind": "document", "path": path, "limit": 500});
-            let outline = match crate::lsp::query(self.root, "symbols", args) {
-                Ok(result) => result["items"].as_array().cloned(),
+            let outline = match outline(self.root, place, &path) {
+                Ok(rows) => Some(rows),
                 Err(error) => {
                     let text = format!("{error:#}");
-                    // A script the place lacks is no reason to stop naming the others.
-                    if !text.starts_with("not-found") && !text.starts_with("ambiguous") {
+                    // A script the place lacks or cannot send is no reason to stop naming the
+                    // others.
+                    let skipped = ["not-found", "ambiguous", "not-utf8"];
+                    if !skipped.iter().any(|cause| text.starts_with(cause)) {
                         self.failure = Some(text);
                     }
                     None
@@ -406,98 +411,6 @@ pub(crate) fn debug_console(root: &Path, input: DebugConsole) -> Result<Value> {
     Ok(out)
 }
 
-pub(crate) fn performance_audit(root: &Path, input: PerformanceAudit) -> Result<Value> {
-    ensure!(
-        (1..=32).contains(&input.paths.len()),
-        "select 1–32 instance paths"
-    );
-    let target = crate::studio_write::StudioTarget {
-        studio_id: input.studio_id,
-        mcp_cmd: None,
-    };
-    let mut rpc = target.connect()?;
-    let set = rpc.read_sources(
-        &crate::source::Scope::Roots(input.paths.clone()),
-        &mut crate::source::SourceCache::new(),
-    )?;
-    audit_set(root, &set, input.paths)
-}
-
-/// The performance family over the `selected` instance paths of `set`, as the tool reports it.
-pub(crate) fn audit_set(
-    root: &Path,
-    set: &crate::source::SourceSet,
-    selected: Vec<String>,
-) -> Result<Value> {
-    let families = checks::check_source_set(
-        set,
-        &checks::SourceCheck {
-            families: vec!["performance".into()],
-            selected: Some(selected.clone()),
-            now: None,
-        },
-    )?;
-    let family = families
-        .into_iter()
-        .next()
-        .context("the performance family returned no result")?;
-    let output = format!("{}{}", family.stdout, family.stderr);
-    if family.status == 3 {
-        bail!("performance audit unavailable: {}", clip(output.trim(), 600).0);
-    }
-    let is_error = |id: &str| id == "GATE4" || crate::checks::performance_error(id);
-    let mut lint = family.findings;
-    // A script the checker cannot parse blocks the audit as one GATE4 finding.
-    if lint.is_empty() && family.status != 0 {
-        let named = Regex::new(r"Error linting file '([^']+)'")
-            .unwrap()
-            .captures(&output)
-            .map(|c| c[1].to_string());
-        lint.push(checks::SourceFinding {
-            instance_path: named.unwrap_or_else(|| selected.first().cloned().unwrap_or_default()),
-            line: 0,
-            col: 0,
-            id: "GATE4".into(),
-            error: true,
-            subject: "required checker failed".into(),
-            remedy: clip(output.trim(), 800).0.to_string(),
-        });
-    }
-    let count = lint.len();
-    let blocked = lint.iter().any(|f| f.id == "GATE4");
-    let status = if blocked {
-        "blocked"
-    } else if lint.iter().any(|f| is_error(&f.id)) {
-        "failed"
-    } else if count > 0 {
-        "advisory"
-    } else {
-        "clear"
-    };
-    lint.sort_by_key(|f| (f.id != "GATE4", !is_error(&f.id)));
-    let findings: Vec<Value> = lint
-        .into_iter()
-        .map(|f| {
-            json!({"path": f.instance_path, "line": f.line, "col": f.col, "id": f.id,
-                   "subject": f.subject, "remedy": f.remedy,
-                   "severity": if is_error(&f.id) { "error" } else { "advisory" }})
-        })
-        .collect();
-    let mut findings = findings;
-    let mut report = json!({"status":status,"paths":selected,"finding_count":count,"truncated":count>200,
-        "scope":"Static source patterns. Measure the actual workload and confirm equivalent behavior before claiming a performance gain."});
-    if count > 200 {
-        report["report_path"] = json!(crate::save_report(
-            root,
-            "performance-audit",
-            &json!(findings)
-        )?);
-        findings.truncate(200);
-    }
-    report["findings"] = json!(findings);
-    Ok(report)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,39 +538,5 @@ mod tests {
         assert_eq!(error["frames"][0], "ServerScriptService/Origin:11 verify");
         assert_eq!(error["source"], "ServerScriptService/Driver:20");
         assert!(second["next_line"].is_null());
-    }
-
-    #[test]
-    fn audit_runs_the_shipped_rules_over_a_source_set() {
-        use crate::source::{SourceEntry, SourceSet};
-        if !crate::gates::bundled_tool("lute").is_file() {
-            println!("UNRUN|performance audit requires tools/bin/lute");
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let set = |text: &str| SourceSet {
-            place_id: 1,
-            entries: vec![SourceEntry {
-                instance_path: "ReplicatedStorage/Lookup".into(),
-                class_name: "ModuleScript".into(),
-                run_context: None,
-                digest: crate::source_digest::digest(text.as_bytes()),
-                text: text.into(),
-            }],
-        };
-        let paths = || vec!["ReplicatedStorage/Lookup".to_string()];
-        let report = audit_set(&root, &set("return table.find({1, 2}, 2)\n"), paths()).unwrap();
-        assert_eq!(report["status"], "advisory");
-        let row = &report["findings"][0];
-        assert_eq!(row["id"], "OPT21");
-        assert_eq!(row["path"], "ReplicatedStorage/Lookup");
-        assert_eq!(row["line"], 1);
-        assert_eq!(audit_set(&root, &set("return 1\n"), paths()).unwrap()["status"], "clear");
-        let broken = audit_set(&root, &set("local unfinished =\n"), paths()).unwrap();
-        assert_eq!(broken["status"], "blocked");
-        assert_eq!(broken["findings"][0]["id"], "GATE4");
-        assert_eq!(broken["findings"][0]["path"], "ReplicatedStorage/Lookup");
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 }

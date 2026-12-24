@@ -2,10 +2,15 @@
 //! the session-start check. The broker's socket, lock and pid live under
 //! `~/.cache/harness/lsp/`; none of them holds script text.
 mod broker;
-mod docs;
+pub(crate) mod docs;
 mod features;
+mod layout;
+mod names;
+pub(crate) mod page;
 pub mod paths;
+mod search;
 mod server;
+mod windows;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::{json, Value};
@@ -214,6 +219,18 @@ pub fn resolve(project: &Path, place: &str, paths: &[String]) -> Result<Value> {
     request(project, json!({"op": "resolve", "place": place, "paths": paths}))
 }
 
+/// The living Studio windows with their tags, and the connector entries no window is tied to.
+/// With `tag`, `ended` tells whether that tag named a window that is gone.
+pub fn windows(project: &Path, tag: Option<&str>) -> Result<Value> {
+    request(project, json!({"op": "windows", "tag": tag})).map_err(|error| {
+        if error.to_string().starts_with("bad-request: unknown op") {
+            anyhow!("old-broker: the running broker is older than this harness and has no window tags; it exits 600 s after its last client, or stop it with `harness lsp stop`")
+        } else {
+            error
+        }
+    })
+}
+
 /// Refuses before any broker starts when AGENTS.md maps no place.
 fn require_places(project: &Path) -> Result<()> {
     let places = crate::studio::read_places_block(&project.join("AGENTS.md")).unwrap_or_default();
@@ -314,80 +331,25 @@ pub fn place_lines(home: &Path, project: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Category of a script in the standard Studio layout, from its instance path.
-fn layout_category(path: &str) -> Option<&'static str> {
-    let parts: Vec<&str> = path.split('/').collect();
-    let has = |name: &str| parts.iter().any(|p| *p == name);
-    if has("Services") || has("PlaceServices") {
-        Some("services")
-    } else if has("Controllers") || has("PlaceControllers") {
-        Some("controllers")
-    } else if parts.first() == Some(&"ReplicatedStorage") && !has("_Index") {
-        Some("modules")
-    } else if parts.first() == Some(&"ServerScriptService") && parts.get(1) == Some(&"Modules") {
-        Some("modules")
-    } else {
-        None
-    }
-}
-
-/// `project_inspect`'s Studio section for one place: services, controllers and modules from
-/// the open place, each with the top-level symbols the language server reports. Never fails;
-/// an unreachable place returns its status and the reason.
-pub fn studio_layout(project: &Path, place: &str) -> Value {
-    let args = json!({"place": place, "kind": "workspace", "query": "", "limit": 500,
-                      "script_lines": true});
-    let result = match query(project, "symbols", args) {
-        Ok(result) => result,
+/// `project_inspect`'s Studio section for one place: the scripts of the open place in short
+/// rows. `args` holds the place, `root`, `symbols`, `cursor` and the `room` left in the result.
+/// Never fails; an unreachable place returns its status and the reason.
+pub fn studio_layout(project: &Path, args: Value) -> Value {
+    let place = args["place"].clone();
+    match query(project, "layout", args) {
+        Ok(mut result) => {
+            result["status"] = json!("connected");
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("sync");
+            }
+            result
+        }
         Err(error) => {
             let text = format!("{error:#}");
             let status = text.split(':').next().unwrap_or("unavailable").to_string();
-            return json!({"place": place, "status": status, "error": text});
-        }
-    };
-    let mut groups: std::collections::BTreeMap<&str, std::collections::BTreeMap<String, Vec<Value>>> =
-        Default::default();
-    let mut lines = std::collections::BTreeMap::new();
-    for script in result["scripts"].as_array().into_iter().flatten() {
-        let Some(path) = script["path"].as_str() else {
-            continue;
-        };
-        lines.insert(path.to_string(), script["lines"].clone());
-        if let Some(category) = layout_category(path) {
-            groups.entry(category).or_default().entry(path.to_string()).or_default();
+            json!({"place": place, "status": status, "error": text})
         }
     }
-    for row in result["items"].as_array().into_iter().flatten() {
-        let Some(path) = row["path"].as_str() else {
-            continue;
-        };
-        let Some(category) = layout_category(path) else {
-            continue;
-        };
-        let symbols = groups.entry(category).or_default().entry(path.to_string()).or_default();
-        let top = row["container"].as_str().is_none_or(|c| {
-            path.rsplit('/').next() == Some(c) || c.is_empty()
-        });
-        if top && symbols.len() < 20 {
-            symbols.push(json!({"name": row["name"], "kind": row["kind"], "line": row["line"]}));
-        }
-    }
-    let mut out = json!({"place": place, "status": "connected", "plugin": result["plugin"],
-                         "truncated": result["truncated"]});
-    for category in ["services", "controllers", "modules"] {
-        let rows: Vec<Value> = groups
-            .remove(category)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(path, symbols)| {
-                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                let lines = lines.get(&path).cloned().unwrap_or(Value::Null);
-                json!({"name": name, "path": path, "lines": lines, "symbols": symbols})
-            })
-            .collect();
-        out[category] = json!(rows);
-    }
-    out
 }
 
 const USAGE: &str = "usage: harness [--root PROJECT] lsp <serve [--idle-seconds N] [--studio-cmd CMD] | status | stop | query <tool> [--args JSON]>";
@@ -401,12 +363,12 @@ pub fn run(project: &Path, args: &[OsString]) -> Result<i32> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("home folder is unavailable"))?;
     match words.first().map(String::as_str) {
         None | Some("--help" | "-h") => {
-            println!("{USAGE}\n\nTools for query: diagnostics, symbols, navigate, inspect, edit. --args takes the MCP tool's JSON input.");
+            println!("{USAGE}\n\nTools for query: search, diagnostics, symbols, navigate, inspect, edit. --args takes the MCP tool's JSON input.");
             Ok(0)
         }
         Some("serve") => {
             let mut idle = IDLE;
-            let mut studio_cmd = None;
+            let mut commands = [None, None, None];
             let mut rest = words[1..].iter();
             while let Some(word) = rest.next() {
                 match word.as_str() {
@@ -417,21 +379,29 @@ pub fn run(project: &Path, args: &[OsString]) -> Result<i32> {
                                 .ok_or_else(|| anyhow!("--idle-seconds needs a number"))?,
                         )
                     }
-                    "--studio-cmd" => {
-                        studio_cmd = Some(
+                    "--studio-cmd" | "--ps-cmd" | "--net-cmd" => {
+                        let slot = match word.as_str() {
+                            "--studio-cmd" => 0,
+                            "--ps-cmd" => 1,
+                            _ => 2,
+                        };
+                        commands[slot] = Some(
                             rest.next()
-                                .ok_or_else(|| anyhow!("--studio-cmd needs a command"))?
+                                .ok_or_else(|| anyhow!("{word} needs a command"))?
                                 .clone(),
                         )
                     }
                     other => bail!("unrecognized argument: {other}\n{USAGE}"),
                 }
             }
+            let [studio_cmd, ps_cmd, net_cmd] = commands;
             broker::serve(broker::Options {
                 project: project.to_path_buf(),
                 home,
                 idle,
                 studio_cmd,
+                ps_cmd,
+                net_cmd,
             })
         }
         Some("status") => {

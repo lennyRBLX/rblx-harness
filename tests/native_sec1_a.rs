@@ -216,9 +216,29 @@ impl Fixture {
     }
 
     fn check(&self, extra: &[&str]) -> (Option<i32>, Value, String) {
-        let mut args = vec!["check", "studio", "--studio-id", "fake"];
+        let mut args = vec!["check", "studio", "--studio-id", "fake", "--json"];
         args.extend_from_slice(extra);
         self.run(&args, None)
+    }
+
+    /// The default text output of `check studio`.
+    fn check_text(&self, extra: &[&str]) -> (Option<i32>, String) {
+        let mut args = vec!["check", "studio", "--studio-id", "fake"];
+        args.extend_from_slice(extra);
+        let (code, _, text) = self.run(&args, None);
+        (code, text)
+    }
+
+    /// The hook's answer to an edit of `SERVER` in session `sec1-a-session`.
+    fn hook(&self) -> Value {
+        let event = json!({"hook_event_name": "PostToolUse", "session_id": "sec1-a-session",
+            "tool_name": "mcp__Roblox_Studio__multi_edit",
+            "tool_input": {"file_path": "game.ServerScriptService.Server", "studio_id": "fake",
+                           "datamodel_type": "Edit", "edits": []}});
+        let (code, answer, text) =
+            self.run(&["check", "studio", "--changed"], Some(&event.to_string()));
+        assert_eq!(code, Some(0), "{text}");
+        answer
     }
 }
 
@@ -367,6 +387,21 @@ fn baseline_findings() {
         "{text}"
     );
 
+    // The default output: one row per script, one per new finding, then the types line.
+    let (code, text) = f.check_text(&["--path", SERVER]);
+    assert_eq!(code, Some(2), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    let old = &report["baseline"]["errors"];
+    let row = format!("{SERVER}|blocked|new_errors=1|old_errors={old}|advisories=0");
+    assert_eq!(lines[0], row, "{text}");
+    assert!(lines[1].starts_with("ServerScriptService/Server:4:"), "{text}");
+    assert!(lines[1].contains(" error WRIT38 "), "{text}");
+    assert!(
+        lines[2].starts_with("types: checked|new_errors=0|old_errors=1|warnings=0"),
+        "{text}"
+    );
+
     // --new-only drops the old rows.
     let (_, only, text) = f.check(&["--path", SERVER, "--new-only"]);
     assert!(
@@ -376,13 +411,8 @@ fn baseline_findings() {
     assert_eq!(findings(&only).len(), 1, "{text}");
 
     // The hook names the new line and counts the old ones.
-    let event = json!({"hook_event_name": "PostToolUse", "session_id": "sec1-a-session",
-        "tool_name": "mcp__Roblox_Studio__multi_edit",
-        "tool_input": {"file_path": "game.ServerScriptService.Server", "studio_id": "fake",
-                       "datamodel_type": "Edit", "edits": []}});
-    let (code, answer, text) = f.run(&["check", "studio", "--changed"], Some(&event.to_string()));
-    assert_eq!(code, Some(0), "{text}");
-    assert_eq!(answer["decision"], "block", "{text}");
+    let answer = f.hook();
+    assert_eq!(answer["decision"], "block", "{answer}");
     let context = answer["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
@@ -402,6 +432,22 @@ fn baseline_findings() {
     assert_eq!(report["status"], "clear", "{text}");
     assert_eq!(report["blocked"], false, "{text}");
     assert_eq!(code, Some(0), "{text}");
+    // The hook answers nothing on a clear run. Beside a new error it gives the advisory once
+    // for its line, wherever later edits move that line.
+    assert_eq!(f.hook(), json!({}));
+    let context = |answer: &Value| -> String {
+        assert_eq!(answer["decision"], "block", "{answer}");
+        answer["reason"].as_str().unwrap().to_string()
+    };
+    let wide = "wide ".repeat(30);
+    f.set_source(SERVER, &format!("{advisory}-- {}\n", wide.trim_end()));
+    let first = context(&f.hook());
+    assert!(first.contains("WRIT38") && first.contains("WRIT57"), "{first}");
+    let moved = advisory.replace("--!strict\n", "--!strict\n-- One more line.\n");
+    f.set_source(SERVER, &format!("{moved}-- {}\n", wide.trim_end()));
+    let second = context(&f.hook());
+    assert!(second.contains("WRIT38") && !second.contains("WRIT57"), "{second}");
+    f.set_source(SERVER, advisory);
 
     // lsp_diagnostics with new_only returns only new rows; the old error is counted.
     let (code, diagnostics, text) = f.run(
@@ -449,6 +495,13 @@ fn missing_path() {
     let (code, report, text) = f.check(&["--path", "ServerScriptService/Nothing"]);
     assert_eq!(code, Some(2), "{text}");
     assert_eq!(report["status"], "missing", "{text}");
+    let (code, text) = f.check_text(&["--path", main, "--path", "ServerScriptService/Nothing"]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.starts_with("ServerScriptService/Main|clear|new_errors=0|"), "{text}");
+    assert!(text.contains("\nmissing ServerScriptService/Nothing: not-found:"), "{text}");
+    assert!(text.contains("\ntypes: checked|"), "{text}");
+    let (_, text) = f.check_text(&["--path", "ServerScriptService/Nothing"]);
+    assert!(text.contains("types: not checked: no named script was found"), "{text}");
 
     let (code, report, text) = f.check(&["--path", main]);
     assert_eq!(code, Some(0), "{text}");
@@ -609,6 +662,15 @@ fn check_studio_summary() {
         .unwrap()
         .iter()
         .all(|f| f.get("findings").is_none()));
+
+    // As text, --summary keeps the script rows and the types line.
+    let (code, text) = f.check_text(&["--path", SERVER, "--path", other, "--summary"]);
+    assert_eq!(code, Some(2), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[0].starts_with("ServerScriptService/Other|blocked|new_errors="), "{text}");
+    assert!(lines[1].starts_with("ServerScriptService/Server|blocked|new_errors="), "{text}");
+    assert!(lines[2].starts_with("types: checked|new_errors=3|"), "{text}");
 }
 
 #[test]
@@ -708,4 +770,80 @@ fn check_studio_invariants() {
     );
     assert_eq!(code, Some(0), "{text}");
     assert_eq!(report["status"], "pass", "{text}");
+
+    // Mode in any case, property values, a settings object and names, from a project file.
+    f.edit_state(|state| {
+        state["settings"] = json!({"Network": {"IncomingReplicationLag": 0.2}});
+        state["instances"] = json!([
+            {"path": "Workspace/Plants", "class": "Folder", "attributes": {}},
+            {"path": "Workspace/Plants/Fern", "class": "Part", "attributes": {},
+             "properties": {"Anchored": true, "Transparency": f64::from(0.3_f32)}},
+            {"path": "ReplicatedStorage/Old/__Probe", "class": "Folder", "attributes": {}},
+        ]);
+    });
+    let mut spec = json!({
+        "mode": "edit",
+        "properties": {
+            "Workspace/Plants/Fern": {"Anchored": true, "Transparency": 0.3},
+            "settings/Network": {"IncomingReplicationLag": 0.2},
+        },
+        "absent_names": ["Gone", {"name": "__Probe", "under": "Workspace"}],
+    });
+    fs::create_dir_all(f.project.join("rounds")).unwrap();
+    let file = |spec: &Value| {
+        fs::write(f.project.join("rounds/edit.json"), spec.to_string()).unwrap();
+        let args = ["check", "studio", "--studio-id", "fake", "--invariants", "rounds/edit.json"];
+        f.run(&args, None)
+    };
+    let (code, report, text) = file(&spec);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(report["invariants"].as_array().unwrap().len(), 6, "{text}");
+
+    spec["mode"] = json!("Play");
+    spec["properties"] = json!({
+        "settings/Network": {"IncomingReplicationLag": 0},
+        "Workspace/Plants/Fern": {"Anchored": "true", "Nope": 1},
+        "Workspace/Gone": {"Anchored": true},
+    });
+    spec["absent_names"] = json!(["__Probe", {"name": "Fern", "under": "Workspace/Gone"}]);
+    let (code, report, text) = file(&spec);
+    assert_eq!(code, Some(2), "{text}");
+    assert_eq!(report["failed"], 7, "{text}");
+    let rows = report["invariants"].as_array().unwrap();
+    let row = |key: &str, value: &str| rows.iter().find(|r| r[key] == value).unwrap();
+    assert_eq!(row("property", "IncomingReplicationLag")["found"], 0.2, "{text}");
+    assert!(row("property", "Nope")["error"].is_string(), "{text}");
+    assert_eq!(row("path", "Workspace/Gone")["found"], "missing", "{text}");
+    let probe = row("name", "__Probe");
+    assert_eq!(probe["found"], 1, "{text}");
+    assert_eq!(probe["at"], json!(["ReplicatedStorage/Old/__Probe"]), "{text}");
+    assert_eq!(row("name", "Fern")["found"], "missing", "{text}");
+
+    let args = ["check", "studio", "--studio-id", "fake", "--invariants", "../outside.json"];
+    let (code, _, text) = f.run(&args, None);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("project file"), "{text}");
+}
+
+#[test]
+fn check_studio_invariants_probe_runs_under_lute() {
+    let lute = rblx_harness::gates::bundled_tool("lute");
+    if !lute.is_file() {
+        println!("UNRUN|the invariants probe needs tools/bin/lute");
+        return;
+    }
+    let mock = include_str!("fixtures/studio_link/lute_driver.luau");
+    let driver = format!(
+        "{}\nlocal function program(RequestJson)\n{}\n{}\nend\n{}",
+        &mock[..mock.find("--@PROGRAM_READ").unwrap()],
+        include_str!("../src/studio_link/common.luau"),
+        include_str!("../src/checks/invariants.luau"),
+        include_str!("fixtures/invariants_driver.luau"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("driver.luau");
+    fs::write(&script, driver).unwrap();
+    let out = Command::new(lute).arg("run").arg(&script).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("INVARIANTS_OK"), "{out:?}");
 }

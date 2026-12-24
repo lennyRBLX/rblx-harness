@@ -12,7 +12,9 @@ const STUDIO_ID_COMMANDS: &[(&str, &str, bool)] = &[
     ("check", "studio", true),
     ("check", "style", false),
     ("packages", "push", false),
+    ("packages", "remove", false),
     ("studio", "source", false),
+    ("studio", "reload", false),
     ("studio", "output", false),
     ("studio", "artifact", false),
     ("studio", "census", false),
@@ -23,6 +25,9 @@ const STUDIO_ID_COMMANDS: &[(&str, &str, bool)] = &[
     ("studio", "models", false),
     ("studio", "attributes", false),
 ];
+
+/// `studio` commands that follow a running test.
+const TEST_COMMANDS: &[&str] = &["session", "wait", "output", "artifact"];
 
 fn value_of(args: &[OsString], flag: &str) -> Option<(usize, String)> {
     args.iter().enumerate().find_map(|(i, a)| {
@@ -54,8 +59,22 @@ pub fn studio_for_place(studios: &[Value], name: &str, place_id: u64) -> Result<
     }
 }
 
+/// The id of the one Studio in Play whose PlaceId is `place_id`.
+fn running_studio(studios: &[Value], name: &str, place_id: u64) -> Result<String> {
+    let running: Vec<&Value> = studios
+        .iter()
+        .filter(|s| s["place_id"].as_u64() == Some(place_id) && s["mode"] == "Play")
+        .collect();
+    match running.as_slice() {
+        [one] => Ok(one["id"].as_str().unwrap_or_default().to_string()),
+        [] => bail!("place-not-running: no Studio plays {name} (PlaceId {place_id}); start a playtest, then retry"),
+        _ => bail!("ambiguous-studio: several windows play {name} (PlaceId {place_id}); pass --studio-id for each"),
+    }
+}
+
 /// Replaces `--place <Name>` with `--studio-id <id>` on commands that take `--studio-id` and
-/// have none. Other commands and arguments are left unchanged.
+/// have none. `reload` and `source` with a running `--side` get the Studio in Play. Other
+/// commands and arguments are left unchanged.
 pub fn resolve(root: &Path, family: &str, args: &mut Vec<OsString>) -> Result<()> {
     let first = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
     let Some(&(_, _, keeps_place)) = STUDIO_ID_COMMANDS
@@ -79,7 +98,20 @@ pub fn resolve(root: &Path, family: &str, args: &mut Vec<OsString>) -> Result<()
     })?;
     let mcp_cmd = value_of(args, "--mcp-cmd").map(|(_, v)| v);
     let mut rpc = crate::studio_link::StudioRpc::new(mcp_cmd.as_deref(), 30)?;
-    let id = studio_for_place(&rpc.list_studios()?, &name, place_id)?;
+    let mut studios = rpc.list_studios()?;
+    let holding = studios.iter().filter(|s| s["place_id"].as_u64() == Some(place_id)).count();
+    if family == "studio" && TEST_COMMANDS.contains(&first.as_str()) && holding == 1 {
+        // A server-only run plays in the Edit window itself, the one window with the place.
+        studios.iter_mut().for_each(|s| s["mode"] = Value::Null);
+    }
+    let side = value_of(args, "--side").map(|(_, v)| v);
+    let playing = matches!(first.as_str(), "reload" | "source")
+        && matches!(side.as_deref(), Some("Server" | "Client"));
+    let id = if playing {
+        running_studio(&studios, &name, place_id)?
+    } else {
+        studio_for_place(&studios, &name, place_id)?
+    };
     if !keeps_place {
         let inline = args[index].to_string_lossy().starts_with("--place=");
         args.drain(index..if inline { index + 1 } else { index + 2 });
@@ -103,5 +135,7 @@ mod tests {
         ];
         assert_eq!(studio_for_place(&studios, "Game", 7).unwrap(), "a");
         assert!(studio_for_place(&studios, "Lobby", 9).is_err());
+        assert_eq!(running_studio(&studios, "Game", 7).unwrap(), "t");
+        assert!(running_studio(&studios, "Lobby", 8).is_err());
     }
 }

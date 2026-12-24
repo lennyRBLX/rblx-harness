@@ -24,7 +24,40 @@ pub const CONTROLLERS: &str = "StarterPlayer/StarterPlayerScripts/Controllers";
 pub const PLACE_CONTROLLERS: &str = "StarterPlayer/StarterPlayerScripts/PlaceControllers";
 pub const PLACE_CHILDREN_GUI: &str = "StarterPlayer/StarterPlayerScripts/PlaceChildren/Gui";
 pub const TYPES: &str = "ReplicatedStorage/Types";
-pub const PLAYER_DATA: &str = "ServerScriptService/Services/PlayerData";
+/// Where player data lives when `manifest.json` names no `player_data` path.
+const PLAYER_DATA: &str = "ServerScriptService/Services/PlayerData";
+
+/// The PlayerData module's instance path: `player_data` in the manifest of the project in the
+/// working folder, or the standard path. Its `Default`, `Development` and `Typed` children hold
+/// the data.
+pub fn player_data() -> Result<String> {
+    let text = match std::fs::read_to_string("manifest.json") {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PLAYER_DATA.into()),
+        Err(e) => return Err(e).context("cannot read manifest.json"),
+    };
+    let manifest: Value = serde_json::from_str(&text).context("manifest.json is not valid JSON")?;
+    let path = match &manifest["player_data"] {
+        Value::Null => return Ok(PLAYER_DATA.into()),
+        Value::String(path) => {
+            container_path(path).context("manifest.json player_data is not an instance path")?
+        }
+        _ => bail!("manifest.json player_data must be an instance path in quotes"),
+    };
+    ensure!(
+        parent_of(&path).is_some(),
+        "manifest.json player_data must name a module below a service"
+    );
+    Ok(path)
+}
+
+/// The escaped `/` path a container path names: a `/` path, a JSON array of names, or a dot
+/// path split at every dot.
+pub fn container_path(input: &str) -> Result<String> {
+    let names = crate::lsp::paths::container_names(input)?;
+    let names: Vec<String> = names.iter().map(|name| escape_segment(name)).collect();
+    Ok(names.join("/"))
+}
 
 /// Escapes one instance name the way `Codec.instancePath` does.
 pub fn escape_segment(name: &str) -> String {
@@ -235,12 +268,17 @@ impl StudioTarget {
     }
 }
 
-/// Reads the writer roots of the target place into memory.
-pub fn read_write_roots(rpc: &mut StudioRpc) -> Result<SourceSet> {
-    rpc.read_sources(
-        &Scope::Roots(WRITE_ROOTS.iter().map(|s| s.to_string()).collect()),
-        &mut SourceCache::new(),
-    )
+/// Reads the writer roots of the target place into memory, with the service that holds `path`
+/// when it is another one.
+pub fn read_write_roots(rpc: &mut StudioRpc, path: Option<&str>) -> Result<SourceSet> {
+    let mut roots = WRITE_ROOTS.map(str::to_string).to_vec();
+    let service = path.and_then(|p| p.split('/').next());
+    roots.extend(
+        service
+            .filter(|s| !WRITE_ROOTS.contains(s))
+            .map(str::to_string),
+    );
+    rpc.read_sources(&Scope::Roots(roots), &mut SourceCache::new())
 }
 
 /// Submits `batch` in one commit and turns anything but `Committed` into an error that names
@@ -631,6 +669,8 @@ pub struct DataRefusal {
 /// The texts a data edit staged.
 #[derive(Debug)]
 pub struct DataApplied {
+    /// Instance path of the `Default` module.
+    pub path: String,
     pub prior_default: Option<String>,
     pub default: String,
     pub dev: String,
@@ -638,7 +678,7 @@ pub struct DataApplied {
 
 /// Applies one paired PlayerData edit to `writes` through `data_write_core` and, when a
 /// default exists, `data_shape_diff`, both fed over loopback. Stages `Default`, `Development`
-/// and `Typed` under `PLAYER_DATA`; the `PlayerData` module itself must exist in Studio.
+/// and `Typed` under the `player_data` path; the module there must exist in Studio.
 pub fn stage_data_edit(
     writes: &mut StudioWrites<'_>,
     key: &str,
@@ -648,9 +688,18 @@ pub fn stage_data_edit(
     let lute = crate::gates::bundled_tool("lute");
     ensure!(lute.exists(), "bundled lute absent");
     let tools = crate::gates::harness_root().join("tools");
-    let default_path = child(PLAYER_DATA, "Default");
-    let dev_path = child(PLAYER_DATA, "Development");
-    let typed_path = child(PLAYER_DATA, "Typed");
+    let module = player_data()?;
+    if !writes.exists(&module)? && !writes.has_descendants(&module) {
+        return Ok(Err(DataRefusal {
+            stage: "core",
+            detail: format!(
+                "0|0|GATE4|no PlayerData module at {module}|set player_data in manifest.json to its instance path"
+            ),
+        }));
+    }
+    let default_path = child(&module, "Default");
+    let dev_path = child(&module, "Development");
+    let typed_path = child(&module, "Typed");
     let prior_default = writes.read(&default_path)?;
     let prior_dev = writes.read(&dev_path)?;
     let run = run_lute_loopback(
@@ -682,12 +731,13 @@ pub fn stage_data_edit(
     };
     let (default, dev, typed) = (field("default")?, field("dev")?, field("typed")?);
     if let Some(baseline) = &prior_default {
-        let prefix = format!("{SERVICES}/");
+        let beside = parent_of(&module).unwrap_or(SERVICES);
+        let folders = [format!("{SERVICES}/"), format!("{beside}/")];
         let migrations: Vec<Value> = writes
             .set()
             .entries
             .iter()
-            .filter(|e| e.instance_path.starts_with(&prefix))
+            .filter(|e| folders.iter().any(|f| e.instance_path.starts_with(f)))
             .map(|e| {
                 let text = writes
                     .read(&e.instance_path)
@@ -719,6 +769,7 @@ pub fn stage_data_edit(
     writes.put(&dev_path, dev.clone(), "ModuleScript")?;
     writes.put(&typed_path, typed, "ModuleScript")?;
     Ok(Ok(DataApplied {
+        path: default_path,
         prior_default,
         default,
         dev,
@@ -759,8 +810,15 @@ pub fn run_data(target: &StudioTarget, args: &[OsString]) -> Result<i32> {
         );
         return Ok(3);
     }
-    let default_path = child(PLAYER_DATA, "Default");
-    let dev_path = child(PLAYER_DATA, "Development");
+    let module = match player_data() {
+        Ok(module) => module,
+        Err(e) => {
+            println!("data_write: REFUSED\n\n0|0|GATE4|{e:#}|correct manifest.json");
+            return Ok(2);
+        }
+    };
+    let default_path = child(&module, "Default");
+    let dev_path = child(&module, "Development");
     let mut rpc = match target.connect() {
         Ok(rpc) => rpc,
         Err(e) => {
@@ -768,7 +826,7 @@ pub fn run_data(target: &StudioTarget, args: &[OsString]) -> Result<i32> {
             return Ok(3);
         }
     };
-    let set = match read_write_roots(&mut rpc) {
+    let set = match read_write_roots(&mut rpc, Some(&module)) {
         Ok(set) => set,
         Err(e) => {
             println!("data_write: UNAVAILABLE\n\n0|0|GATE4|studio|{e}");

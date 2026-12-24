@@ -1,3 +1,4 @@
+//! Looks up Roblox API access, member docs and engine behavior in the local API dump and Creator Docs.
 use anyhow::Result;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -8,27 +9,60 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const DUMP_URL: &str =
     "https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json";
-const CLASS_TAGS: &[&str] = &[
-    "NotCreatable",
-    "Service",
-    "Deprecated",
-    "NotReplicated",
-    "PlayerReplicated",
+/// The age that makes a sync stale when the synced or installed Studio release is unknown.
+const STALE_SECONDS: f64 = 7.0 * 86400.0;
+
+/// Each verb's usage and an example; `harness api --help` lists them.
+pub(crate) const USAGE: &[&str] = &[
+    "harness api access <Class|Class.Member> [--json]\n      e.g. harness api access Humanoid.Health",
+    "harness api inventory <Class> [--json]\n      e.g. harness api inventory Stats",
+    "harness api behavior <topic|Class.Member> [--json]\n      e.g. harness api behavior replication",
+    "harness api batch <access|inventory|behavior> <query>... [--json]\n      e.g. harness api batch access Humanoid.Health access Camera behavior physics",
+    "harness api doc <Class.Member|Class|page[#heading]>...\n      e.g. harness api doc Humanoid.MoveTo task.wait",
+    "harness api docs <text>\n      e.g. harness api docs network ownership",
+    "harness api find <word>...\n      e.g. harness api find health",
+    "harness api enum <Enum>\n      e.g. harness api enum HumanoidStateType",
+    "harness api class <Class> [--all]\n      e.g. harness api class Humanoid",
+    "harness api --sync",
+    "harness api --emit-globals",
+    "harness api --check-overlay",
 ];
-const MEMBER_TAGS: &[&str] = &[
-    "Yields",
-    "CanYield",
-    "NoYield",
-    "Hidden",
-    "ReadOnly",
-    "NotScriptable",
-    "Deprecated",
-];
+
+/// What a verb answers and the rows it prints.
+fn detail(verb: &str) -> &'static str {
+    match verb {
+        "access" => "One member, or a class with its ancestors. Takes Class, Class.Member, Class:Member or\nClass Member; inherited members count.\nMember row: member|type|security|thread safety|tags|notes\nClass row:  class|ancestors|tags|notes\n\"denied in game code\" is certain. A security of None or unknown is not proof of permission.\nReadSafe allows parallel reads, not writes.\n--json prints the full records.",
+        "inventory" => "Every property of a class, inherited and restricted ones included.\nRow: member|type|security|thread safety|tags|notes\n--json prints the full records.",
+        "behavior" => "Reviewed records on engine behavior, by topic, API or record ID. A miss lists the topics\nand the closest docs passages.\nRow: record|fact, then what to do, the context and the evidence.\n--json prints the full records.",
+        "batch" => "Several access, inventory and behavior lookups in one reply. Each query runs up to the next\nverb. With --json, shared evidence appears once: resolve $ref through shared, then apply any\nsibling fields.",
+        "doc" => "The docs text of each named member, class, datatype, library or enum item, or a docs page.\nA page over 20 KB prints its members or headings with their lines.",
+        "docs" => "Passages of the Creator Docs that hold every word, best first. When none does, the ones\nwith the rarest words.\nRow: page:line|heading or member|text",
+        "find" => "Classes, members, enums and enum items whose name holds every word.\nRow: name|kind|tags and security",
+        "enum" => "An enum's items.\nRow: item|value|tags|summary",
+        "class" => "A class's own members. --all adds the ones game code cannot read.\nRow: member|type|security|thread safety|tags|notes",
+        "--sync" => "Refresh the API dump and Creator Docs over the network.",
+        "--emit-globals" => "Write the API globals cache for style checks.",
+        "--check-overlay" => "List house notes whose class or member left the dump; exits 2 when one did.",
+        _ => "",
+    }
+}
+
+fn verb_help(verb: &str) -> Option<String> {
+    let usage = USAGE
+        .iter()
+        .find(|line| line.split_whitespace().nth(2) == Some(verb))?;
+    Some(format!(
+        "Usage:\n  {usage}\n\n{}\n\nExit 2: nothing matched, or bad arguments. Exit 3: the local cache is missing.\n",
+        detail(verb)
+    ))
+}
+
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
@@ -71,12 +105,13 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 fn line(v: &Value) -> String {
-    let x = text(v);
-    let re = Regex::new(
-        r"`?(?:Class|Enum|Datatype|Library|Global)\.([A-Za-z0-9_.:()]+?)(?:\|([^`]+?))?`",
-    )
-    .unwrap();
-    let a = re.replace_all(x, |c: &regex::Captures| {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"`?(?:Class|Enum|Datatype|Library|Global)\.([A-Za-z0-9_.:()]+?)(?:\|([^`]+?))?`",
+        )
+        .unwrap()
+    });
+    let a = LINK.replace_all(text(v), |c: &regex::Captures| {
         c.get(2)
             .unwrap_or_else(|| c.get(1).unwrap())
             .as_str()
@@ -88,11 +123,11 @@ fn line(v: &Value) -> String {
         .join(" ")
         .replace('|', "/")
 }
-fn tags(v: &Value, keep: &[&str]) -> String {
+/// A string list as one comma-separated cell.
+fn joined(v: &Value) -> String {
     arr(v)
         .iter()
         .filter_map(Value::as_str)
-        .filter(|x| keep.contains(x))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -162,7 +197,7 @@ impl Corpus {
     }
     fn need_dump(&self) -> bool {
         if !self.cache.join("API-Dump.json").exists() {
-            println!("ENV|api-dump-absent|api_dump --sync");
+            println!("ENV|api-dump-absent|harness api --sync");
             false
         } else {
             true
@@ -170,7 +205,7 @@ impl Corpus {
     }
     fn need_docs(&self) -> bool {
         if !self.engine.is_dir() {
-            println!("ENV|creator-docs-absent|api_dump --sync");
+            println!("ENV|creator-docs-absent|harness api --sync");
             false
         } else {
             true
@@ -226,6 +261,9 @@ impl Corpus {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .unwrap_or_else(|| "unknown".into())
     }
+    /// The corpus revisions, the sync date and whether the sync still matches the installed
+    /// Studio. The dump carries no Studio version, so the one the docs carry stands for both
+    /// while the last sync's hashes still match.
     fn provenance(&self) -> Value {
         let hash = sha(&self.cache.join("API-Dump.json"));
         let rev = self.rev();
@@ -238,14 +276,34 @@ impl Corpus {
             } else {
                 "mismatch"
             };
-        let age = m["refreshed_at"].as_f64().map(|x| now() - x);
-        let freshness = match age {
-            Some(a) if a >= 86400.0 => "stale",
-            Some(a) if a >= -300.0 => "fresh",
-            _ => "unknown",
-        };
         let build = fs::read_to_string(self.engine.join("STUDIO_VERSION")).unwrap_or_default();
-        json!({"api_dump_sha256":hash,"creator_docs_revision":rev,"api_dump_url":DUMP_URL,"api_dump_schema_version":get(&self.dump,"Version"),"refreshed_at":get(&m,"refreshed_at"),"cache_manifest_match":matched,"engine_build":"unknown","studio_build":"unknown","mcp_version":"unknown","engine_docs_alignment":"unknown","creator_docs_engine_version":if build.trim().is_empty(){"unknown"}else{build.trim()},"freshness":freshness})
+        let installed = installed_studio();
+        let synced_at = m["refreshed_at"].as_f64();
+        let synced = (matched == "match").then_some(build.as_str());
+        let (freshness, basis) = match (
+            synced.and_then(release),
+            installed.as_deref().and_then(release),
+        ) {
+            (Some(a), Some(b)) if a == b => (
+                "fresh",
+                format!("Studio release {b} is installed and synced"),
+            ),
+            (Some(a), Some(b)) => (
+                "stale",
+                format!("Studio release {b} is installed, {a} was synced"),
+            ),
+            _ => match synced_at.map(|t| now() - t) {
+                Some(age) if age >= STALE_SECONDS => {
+                    ("stale", "the sync is over 7 days old".to_owned())
+                }
+                Some(age) if age >= -300.0 => ("fresh", "the sync is under 7 days old".to_owned()),
+                _ => ("unknown", "no sync date".to_owned()),
+            },
+        };
+        let synced_on = synced_at
+            .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
+            .map_or("unknown".to_owned(), |t| t.format("%Y-%m-%d").to_string());
+        json!({"api_dump_sha256":hash,"creator_docs_revision":rev,"api_dump_url":DUMP_URL,"api_dump_schema_version":get(&self.dump,"Version"),"refreshed_at":get(&m,"refreshed_at"),"synced_on":synced_on,"cache_manifest_match":matched,"engine_build":"unknown","studio_build":installed.as_deref().unwrap_or("unknown"),"mcp_version":"unknown","engine_docs_alignment":"unknown","creator_docs_engine_version":if build.trim().is_empty(){"unknown"}else{build.trim()},"freshness":freshness,"freshness_basis":basis})
     }
     fn description(&self, cls: &str, entry: &Value) -> Value {
         let path = format!("reference/engine/classes/{cls}.yaml");
@@ -323,6 +381,7 @@ impl Corpus {
         out["evidence_status"] = json!(evidence);
         out
     }
+    /// The record of one member with every restriction, context, document and behavior record.
     fn access_member(
         &self,
         requested: &str,
@@ -336,41 +395,7 @@ impl Corpus {
         let key = format!("{declaring}.{name}");
         let behavior = self.behavior_rows(&key, p);
         let mut ops = serde_json::Map::new();
-        let operations: &[&str] = match kind {
-            "Property" => &["read", "write"],
-            "Event" => &["connect"],
-            "Callback" => &["assign_callback"],
-            _ => &["call"],
-        };
-        for op in operations {
-            let title = match *op {
-                "read" => "Read",
-                "write" => "Write",
-                "connect" => "Connect",
-                "assign_callback" => "Assign_Callback",
-                _ => "Call",
-            };
-            let extract = |key: &str| {
-                let v = get(m, key);
-                if v.is_object() {
-                    get(&v, title)
-                } else {
-                    v
-                }
-            };
-            let sec = extract("Security");
-            let caps = extract("Capabilities");
-            let mut reasons = Vec::new();
-            if contains(&m["Tags"], "NotScriptable") {
-                reasons.push("NotScriptable".to_owned());
-            }
-            if *op == "write" && contains(&m["Tags"], "ReadOnly") {
-                reasons.push("ReadOnly".to_owned());
-            }
-            if !sec.is_null() && sec != "None" && sec != "unknown" {
-                reasons.push(format!("requires {}", s(&sec)));
-            }
-            let denied = !reasons.is_empty();
+        for op in operations(m) {
             let mut contexts = serde_json::Map::new();
             for context in [
                 "game-server",
@@ -383,14 +408,16 @@ impl Corpus {
             ] {
                 contexts.insert(
                     context.into(),
-                    json!(if denied && context.starts_with("game-") {
-                        "denied"
-                    } else {
-                        "unknown"
-                    }),
+                    json!(
+                        if !op.denied_by.is_empty() && context.starts_with("game-") {
+                            "denied"
+                        } else {
+                            "unknown"
+                        }
+                    ),
                 );
             }
-            ops.insert((*op).into(),json!({"security":sec,"capabilities":caps,"contexts":contexts,"ordinary_game_denial_basis":reasons}));
+            ops.insert(op.name.into(),json!({"security":op.security,"capabilities":op.capabilities,"contexts":contexts,"ordinary_game_denial_basis":op.denied_by}));
         }
         let mut runtime = json!({"edit_configuration":"unknown","runtime_assignment":"unknown","effective_when":"unknown","replication":"unknown","persistence":"unknown"});
         for b in &behavior {
@@ -402,19 +429,11 @@ impl Corpus {
                 }
             }
         }
-        let routes: Vec<String> = behavior
-            .iter()
-            .map(|b| format!("harness api behavior {}", text(&b["id"])))
-            .collect();
-        let mut out = json!({"record":"access","requested_class":requested,"declaring_class":declaring,"member":name,"kind":kind,"operations":ops,"tags":get(m,"Tags"),"thread_safety":get(m,"ThreadSafety"),"serialization":get(m,"Serialization"),"simulation_access":get(m,"SimulationAccess"),"runtime":runtime,"behavior_routes":routes});
+        let mut out = json!({"record":"access","requested_class":requested,"declaring_class":declaring,"member":name,"kind":kind,"operations":ops,"tags":get(m,"Tags"),"thread_safety":get(m,"ThreadSafety"),"serialization":get(m,"Serialization"),"simulation_access":get(m,"SimulationAccess"),"runtime":runtime,"behavior_routes":routes(&behavior)});
         if contains(&m["Tags"], "NotReplicated") {
             out["notes"] = json!([NOT_REPLICATED_NOTE]);
         }
-        if let Some(house) = self
-            .overlay
-            .get(&format!("{declaring}:{name}"))
-            .or_else(|| self.overlay.get(&key))
-        {
+        if let Some(house) = self.house(declaring, name) {
             out["house"] = json!(house);
         }
         if detailed {
@@ -424,30 +443,7 @@ impl Corpus {
                     .get(name)
                     .unwrap_or(&Value::Null),
             );
-            let mut differences = Vec::new();
-            for (dk, mk) in [
-                ("security", "Security"),
-                ("capabilities", "Capabilities"),
-                ("tags", "Tags"),
-                ("thread_safety", "ThreadSafety"),
-            ] {
-                if let (Some(d), Some(v)) = (docs["metadata"].get(dk), m.get(mk)) {
-                    let norm = |v: &Value| -> Value {
-                        if let Some(o) = v.as_object() {
-                            Value::Object(
-                                o.iter()
-                                    .map(|(k, v)| (k.to_lowercase(), v.clone()))
-                                    .collect(),
-                            )
-                        } else {
-                            v.clone()
-                        }
-                    };
-                    if norm(d) != norm(v) {
-                        differences.push(json!({"field":dk,"api_dump":v,"creator_docs":d,"status":if std::mem::discriminant(d)==std::mem::discriminant(v) {"conflict"}else{"different-representation"},"next":"compare source definitions per operation; do not choose permissive evidence"}));
-                    }
-                }
-            }
+            let differences = metadata_differences(&docs["metadata"], m);
             out["api_dump_member"] = m.clone();
             out["documentation"] = docs;
             out["behavior"] = json!(behavior);
@@ -455,44 +451,142 @@ impl Corpus {
         }
         out
     }
-    fn evidence(&self, verb: &str, query: &str, p: &Value) -> Vec<Value> {
-        if verb == "behavior" {
-            let rows = self.behavior_rows(query, p);
-            if rows.is_empty() {
-                return vec![
-                    json!({"record":"miss","query":query,"next":"use docs/find and full descriptions; research the exact context before a probe"}),
-                ];
-            }
-            return rows
-                .into_iter()
-                .map(|mut r| {
-                    r["record"] = json!("behavior");
-                    r["provenance"] = p.clone();
-                    r
-                })
-                .collect();
-        }
-        if !Regex::new(r"^[A-Za-z0-9_]+$").unwrap().is_match(query) {
-            return vec![json!({"record":"miss","query":query,"next":"supply one class name"})];
-        }
-        self.class_evidence(query, None, verb == "inventory", p)
+    /// The house note on a class member.
+    fn house(&self, class: &str, member: &str) -> Option<&String> {
+        self.overlay
+            .get(&format!("{class}:{member}"))
+            .or_else(|| self.overlay.get(&format!("{class}.{member}")))
     }
-
-    fn class_evidence(
+    /// The short record of one member: type, security per operation, tags, thread safety,
+    /// parameters and notes. `documented` is the member's Creator Docs entry.
+    fn short_member(
         &self,
         requested: &str,
-        wanted: Option<&str>,
-        inventory: bool,
+        declaring: &str,
+        m: &Value,
+        documented: &Value,
         p: &Value,
-    ) -> Vec<Value> {
-        let query = wanted.map_or_else(|| requested.to_owned(), |m| format!("{requested}.{m}"));
-        if self.class(requested).is_none() {
-            return vec![
-                json!({"record":"miss","query":query,"next":"verify class spelling and corpus revision"}),
-            ];
+    ) -> Value {
+        let name = text(&m["Name"]);
+        let mut operation = serde_json::Map::new();
+        for op in operations(m) {
+            let denied = !op.denied_by.is_empty();
+            let mut row =
+                json!({"security":op.security,"game_code":if denied {"denied"} else {"unknown"}});
+            if op.capabilities != "unknown" {
+                row["capabilities"] = op.capabilities;
+            }
+            if denied {
+                row["denied_by"] = json!(op.denied_by);
+            }
+            operation.insert(op.name.into(), row);
         }
-        let chain = self.chain(requested);
-        let contexts: Vec<Value> = chain
+        let mut out = json!({"record":"access","requested_class":requested,"declaring_class":declaring,"member":name,"kind":text(&m["MemberType"]),"operations":operation,"tags":arr(&m["Tags"]),"thread_safety":get(m,"ThreadSafety")});
+        if m["MemberType"] == "Property" {
+            out["type"] = json!(render_type(&m["ValueType"]));
+        } else {
+            out["parameters"] = arr(&m["Parameters"])
+                .iter()
+                .map(|p| {
+                    let mut row = json!({"name":p["Name"],"type":render_type(&p["Type"])});
+                    if let Some(default) = p.get("Default") {
+                        row["default"] = default.clone();
+                    }
+                    row
+                })
+                .collect();
+            if m.get("ReturnType").is_some() {
+                out["returns"] = json!(return_type(m));
+            }
+        }
+        if let Some(house) = self.house(declaring, name) {
+            out["house"] = json!(house);
+        }
+        let deprecation = text(&documented["deprecation_message"]);
+        if !deprecation.is_empty() {
+            out["deprecation"] = json!(line(&json!(deprecation)));
+        }
+        if let Some(unit) = unit_of(documented).filter(|_| m["MemberType"] == "Property") {
+            out["unit"] = json!(unit);
+        }
+        let behavior = routes(&self.behavior_rows(&format!("{declaring}.{name}"), p));
+        if !behavior.is_empty() {
+            out["behavior_routes"] = json!(behavior);
+        }
+        let conflicts: Vec<_> = metadata_differences(documented, m)
+            .into_iter()
+            .filter(|d| d["status"] == "conflict")
+            .collect();
+        if !conflicts.is_empty() {
+            out["metadata_conflicts"] = json!(conflicts);
+        }
+        out
+    }
+    /// A class's declared and inherited members, nearest class first, with the declaring class.
+    fn inherited(&self, class: &str) -> Vec<(String, &Value)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for name in self.chain(class) {
+            for m in self.class(&name).map_or(&[][..], |c| arr(&c["Members"])) {
+                if seen.insert(text(&m["Name"])) {
+                    out.push((name.clone(), m));
+                }
+            }
+        }
+        out
+    }
+    /// A member a class declares or inherits, with the declaring class.
+    fn member(&self, class: &str, name: &str) -> Option<(String, &Value)> {
+        self.inherited(class)
+            .into_iter()
+            .find(|(_, m)| text(&m["Name"]) == name)
+    }
+    /// Short records for `members` of a class, a miss for each unknown one, then the source.
+    fn member_rows(&self, class: &str, members: &[String], p: &Value) -> Vec<Value> {
+        let mut docs = HashMap::new();
+        let mut out = Vec::new();
+        let known = self.class(class).is_some();
+        if !known {
+            out.push(no_class(class));
+        }
+        for member in members.iter().filter(|_| known) {
+            out.push(match self.member(class, member) {
+                Some((declaring, m)) => {
+                    let page = docs
+                        .entry(declaring.clone())
+                        .or_insert_with(|| Self::members(&self.y("classes", &declaring)));
+                    self.short_member(
+                        class,
+                        &declaring,
+                        m,
+                        page.get(member.as_str()).unwrap_or(&Value::Null),
+                        p,
+                    )
+                }
+                None => no_member(class, member),
+            });
+        }
+        let mut source = json!({"record":"source"});
+        for key in [
+            "synced_on",
+            "freshness",
+            "freshness_basis",
+            "api_dump_sha256",
+            "creator_docs_revision",
+            "cache_manifest_match",
+        ] {
+            source[key] = p[key].clone();
+        }
+        if out.iter().any(|r| contains(&r["tags"], "NotReplicated")) {
+            source["notes"] = json!([NOT_REPLICATED_NOTE]);
+        }
+        out.push(source);
+        out
+    }
+    /// The restrictions and documentation of a class and its ancestors.
+    fn class_context(&self, requested: &str, p: &Value) -> Value {
+        let contexts: Vec<Value> = self
+            .chain(requested)
             .iter()
             .filter_map(|n| {
                 self.class(n).map(|c| {
@@ -507,47 +601,304 @@ impl Corpus {
                 })
             })
             .collect();
-        let mut result = vec![
-            json!({"record":"class-context","requested_class":requested,"classes":contexts,"sources":p,"assessment_scope":"game contexts mean ordinary game code without elevated identity; unknown requires caller capabilities, class restrictions, execution phase and behavior evidence"}),
-        ];
-        if !inventory && wanted.is_none() {
-            return result;
+        json!({"record":"class-context","requested_class":requested,"classes":contexts,"sources":p,"assessment_scope":"game contexts mean ordinary game code without elevated identity; unknown requires caller capabilities, class restrictions, execution phase and behavior evidence"})
+    }
+    /// The class context, then the full record of each member or a miss.
+    fn member_context(&self, class: &str, members: &[String], p: &Value) -> Vec<Value> {
+        if self.class(class).is_none() {
+            return vec![no_class(class)];
         }
-        let mut seen = HashSet::new();
-        for n in chain {
-            if let Some(c) = self.class(&n) {
-                let documented = if inventory {
-                    Self::members(&self.y("classes", &n))
-                } else {
-                    HashMap::new()
-                };
-                for m in arr(&c["Members"]) {
-                    let name = text(&m["Name"]);
-                    if !seen.insert(name.to_owned()) {
+        let mut out = vec![self.class_context(class, p)];
+        for member in members {
+            out.push(match self.member(class, member) {
+                Some((declaring, m)) => self.access_member(class, &declaring, m, p, true),
+                None => no_member(class, member),
+            });
+        }
+        out
+    }
+    /// The JSON records that answer one lookup.
+    fn evidence(&self, lookup: &Lookup, p: &Value) -> Vec<Value> {
+        match lookup {
+            Lookup::Behavior(query) => {
+                let rows = self.behavior_rows(query, p);
+                if rows.is_empty() {
+                    return vec![self.behavior_miss(query)];
+                }
+                rows.into_iter()
+                    .map(|mut r| {
+                        r["record"] = json!("behavior");
+                        r["provenance"] = p.clone();
+                        r
+                    })
+                    .collect()
+            }
+            Lookup::Member(class, member) => {
+                self.member_rows(class, std::slice::from_ref(member), p)
+            }
+            Lookup::Class(class) | Lookup::Inventory(class) if self.class(class).is_none() => {
+                vec![no_class(class)]
+            }
+            Lookup::Class(class) => vec![self.class_context(class, p)],
+            Lookup::Inventory(class) => {
+                let mut docs = HashMap::new();
+                let mut out = vec![self.class_context(class, p)];
+                for (declaring, m) in self.inherited(class) {
+                    if m["MemberType"] != "Property" {
                         continue;
                     }
-                    if (inventory && m["MemberType"] == "Property") || wanted == Some(name) {
-                        let mut record = self.access_member(requested, &n, m, p, !inventory);
-                        if let Some(unit) = documented.get(name).and_then(unit_of) {
-                            record["unit"] = json!(unit);
-                        }
-                        result.push(record);
-                        if !inventory {
-                            return result;
-                        }
+                    let mut record = self.access_member(class, &declaring, m, p, false);
+                    let page = docs
+                        .entry(declaring.clone())
+                        .or_insert_with(|| Self::members(&self.y("classes", &declaring)));
+                    if let Some(unit) = page.get(text(&m["Name"])).and_then(unit_of) {
+                        record["unit"] = json!(unit);
+                    }
+                    out.push(record);
+                }
+                out
+            }
+        }
+    }
+    /// The text rows that answer one lookup, and whether it matched.
+    fn rows(&self, lookup: &Lookup, p: &Value) -> (Vec<String>, bool) {
+        let mut out = Vec::new();
+        match lookup {
+            Lookup::Behavior(query) => {
+                let records = self.behavior_rows(query, p);
+                if records.is_empty() {
+                    let miss = self.behavior_miss(query);
+                    out.push(format!(
+                        "miss|{query}|no behavior record; topics: {}",
+                        joined(&miss["topics"])
+                    ));
+                    out.extend(arr(&miss["docs"]).iter().map(passage_row));
+                    return (out, false);
+                }
+                out.extend(records.iter().map(behavior_row));
+            }
+            Lookup::Member(class, _) | Lookup::Class(class) | Lookup::Inventory(class)
+                if self.class(class).is_none() =>
+            {
+                let miss = no_class(class);
+                return (vec![miss_row(&miss)], false);
+            }
+            Lookup::Member(class, member) => {
+                let Some((declaring, m)) = self.member(class, member) else {
+                    return (vec![miss_row(&no_member(class, member))], false);
+                };
+                let page = Self::members(&self.y("classes", &declaring));
+                out.push(self.member_row(&declaring, m, &page, false, p));
+            }
+            Lookup::Class(class) => {
+                for name in self.chain(class) {
+                    out.extend(self.class(&name).map(|c| self.header(c)));
+                }
+            }
+            Lookup::Inventory(class) => {
+                let mut docs = HashMap::new();
+                for (declaring, m) in self.inherited(class) {
+                    if m["MemberType"] == "Property" {
+                        let page = docs
+                            .entry(declaring.clone())
+                            .or_insert_with(|| Self::members(&self.y("classes", &declaring)));
+                        out.push(self.member_row(&declaring, m, page, false, p));
                     }
                 }
             }
         }
-        if wanted.is_some() {
-            result.push(json!({"record":"miss","query":query,"next":"verify member spelling and source revisions; no access claim"}));
-        }
-        result
+        (out, true)
+    }
+    /// The topics and the closest docs passages for a behavior query without a record.
+    fn behavior_miss(&self, query: &str) -> Value {
+        let mut topics: Vec<&str> = arr(&self.behavior["records"])
+            .iter()
+            .flat_map(|r| arr(&r["topics"]))
+            .filter_map(Value::as_str)
+            .collect();
+        topics.sort_unstable();
+        topics.dedup();
+        let mut docs = self.search(query).records();
+        docs.truncate(5);
+        json!({"record":"miss","query":query,"topics":topics,"docs":docs,"next":"name a topic, read a passage with harness api doc, or research the exact context before a probe"})
     }
 }
 
+/// One lookup of `access`, `inventory`, `behavior` or `batch`.
+enum Lookup {
+    Class(String),
+    Member(String, String),
+    Inventory(String),
+    Behavior(String),
+}
+
+impl Lookup {
+    /// Reads a query in the forms its verb takes; the error names the accepted forms.
+    fn parse(verb: &str, query: &str) -> Result<Self, String> {
+        match (verb, target(query)) {
+            ("behavior", _) => Ok(Self::Behavior(query.to_owned())),
+            ("inventory", Some((class, None))) => Ok(Self::Inventory(class)),
+            ("access", Some((class, None))) => Ok(Self::Class(class)),
+            ("access", Some((class, Some(member)))) => Ok(Self::Member(class, member)),
+            ("inventory", _) => Err("inventory takes one Class".into()),
+            _ => Err(
+                "access takes one Class, Class.Member, Class:Member or Class Member; batch takes several"
+                    .into(),
+            ),
+        }
+    }
+    fn query(&self) -> String {
+        match self {
+            Self::Member(class, member) => format!("{class}.{member}"),
+            Self::Class(query) | Self::Inventory(query) | Self::Behavior(query) => query.clone(),
+        }
+    }
+    fn verb(&self) -> &'static str {
+        match self {
+            Self::Class(_) | Self::Member(..) => "access",
+            Self::Inventory(_) => "inventory",
+            Self::Behavior(_) => "behavior",
+        }
+    }
+}
+
+/// A class, or a class and one member, written `Class`, `Class.Member`, `Class:Member` or
+/// `Class Member`. Member names may hold spaces.
+fn target(query: &str) -> Option<(String, Option<String>)> {
+    let re = Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)(?:(?:[.:]|\s+)([^\s.:()][^.:()]*))?$").unwrap();
+    let c = re.captures(query.trim())?;
+    Some((c[1].to_owned(), c.get(2).map(|m| m.as_str().to_owned())))
+}
+
+/// One operation on a member and what the API dump says keeps ordinary game code from it.
+struct Operation {
+    name: &'static str,
+    security: Value,
+    capabilities: Value,
+    denied_by: Vec<String>,
+}
+
+fn operations(m: &Value) -> Vec<Operation> {
+    let names: &[(&str, &str)] = match text(&m["MemberType"]) {
+        "Property" => &[("read", "Read"), ("write", "Write")],
+        "Event" => &[("connect", "Connect")],
+        "Callback" => &[("assign_callback", "Assign_Callback")],
+        _ => &[("call", "Call")],
+    };
+    names
+        .iter()
+        .map(|(name, title)| {
+            let extract = |key: &str| {
+                let v = get(m, key);
+                if v.is_object() {
+                    get(&v, title)
+                } else {
+                    v
+                }
+            };
+            let security = extract("Security");
+            let mut denied_by = Vec::new();
+            if contains(&m["Tags"], "NotScriptable") {
+                denied_by.push("NotScriptable".to_owned());
+            }
+            if *name == "write" && contains(&m["Tags"], "ReadOnly") {
+                denied_by.push("ReadOnly".to_owned());
+            }
+            if !security.is_null() && security != "None" && security != "unknown" {
+                denied_by.push(format!("requires {}", s(&security)));
+            }
+            Operation {
+                name,
+                capabilities: extract("Capabilities"),
+                security,
+                denied_by,
+            }
+        })
+        .collect()
+}
+
+/// The security a member needs, named per operation when they differ.
+fn restrictions(m: &Value) -> String {
+    let all = operations(m);
+    let mut needs: Vec<String> = all
+        .iter()
+        .filter(|op| op.security != "None" && op.security != "unknown")
+        .map(|op| s(&op.security))
+        .collect();
+    if needs.len() == all.len() {
+        needs.dedup();
+        if needs.len() == 1 {
+            return needs.remove(0);
+        }
+    }
+    all.iter()
+        .filter(|op| op.security != "None" && op.security != "unknown")
+        .map(|op| format!("{} {}", op.name, s(&op.security)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The commands that print a member's behavior records.
+fn routes(behavior: &[Value]) -> Vec<String> {
+    behavior
+        .iter()
+        .map(|b| format!("harness api behavior {}", text(&b["id"])))
+        .collect()
+}
+
+/// The fields on which a member's Creator Docs entry and the API dump differ.
+fn metadata_differences(documented: &Value, m: &Value) -> Vec<Value> {
+    let norm = |v: &Value| -> Value {
+        if let Some(o) = v.as_object() {
+            Value::Object(
+                o.iter()
+                    .map(|(k, v)| (k.to_lowercase(), v.clone()))
+                    .collect(),
+            )
+        } else {
+            v.clone()
+        }
+    };
+    let mut differences = Vec::new();
+    for (dk, mk) in [
+        ("security", "Security"),
+        ("capabilities", "Capabilities"),
+        ("tags", "Tags"),
+        ("thread_safety", "ThreadSafety"),
+    ] {
+        if let (Some(d), Some(v)) = (documented.get(dk), m.get(mk)) {
+            if norm(d) != norm(v) {
+                differences.push(json!({"field":dk,"api_dump":v,"creator_docs":d,"status":if std::mem::discriminant(d)==std::mem::discriminant(v) {"conflict"}else{"different-representation"},"next":"compare source definitions per operation; do not choose permissive evidence"}));
+            }
+        }
+    }
+    differences
+}
+
+/// The installed Studio's version from its macOS bundle; None where that cannot be read.
+fn installed_studio() -> Option<String> {
+    let re =
+        Regex::new(r"<key>CFBundleShortVersionString</key>\s*<string>([^<]+)</string>").unwrap();
+    dirs::home_dir()
+        .into_iter()
+        .map(|home| home.join("Applications"))
+        .chain([PathBuf::from("/Applications")])
+        .find_map(|dir| {
+            let plist =
+                fs::read_to_string(dir.join("RobloxStudio.app/Contents/Info.plist")).ok()?;
+            re.captures(&plist).map(|c| c[1].to_owned())
+        })
+}
+
+/// A Studio version's release, such as `0.751`; later numbers are builds of the same API.
+fn release(version: &str) -> Option<String> {
+    let re = Regex::new(r"^\s*(\d+\.\d+)\.").unwrap();
+    re.captures(version).map(|c| c[1].to_owned())
+}
+
 /// Attached to members and classes the API dump tags NotReplicated.
-const NOT_REPLICATED_NOTE: &str = "NotReplicated is an API dump tag, not proof: some tagged members \
+const NOT_REPLICATED_NOTE: &str =
+    "NotReplicated is an API dump tag, not proof: some tagged members \
 still replicate by another route, and some untagged ones do not. Check house notes and behavior \
 routes, or probe across server and client.";
 
@@ -571,21 +922,40 @@ fn evidence_record(mut v: Value) -> Value {
     v
 }
 
-fn evidence_print(v: Value) {
-    println!("{}", evidence_record(v));
+fn no_class(class: &str) -> Value {
+    json!({"record":"miss","query":class,"next":"verify class spelling and corpus revision; harness api find <word> searches classes, members and enums"})
+}
+fn no_member(class: &str, member: &str) -> Value {
+    json!({"record":"miss","query":format!("{class}.{member}"),"next":"verify member spelling and source revisions; no access claim"})
+}
+fn is_miss(record: &Value) -> bool {
+    record["record"] == "miss"
+}
+fn miss_row(miss: &Value) -> String {
+    format!("miss|{}|{}", text(&miss["query"]), text(&miss["next"]))
 }
 
-pub(crate) fn member_evidence(class_name: &str, member: &str) -> Result<Vec<Value>> {
+/// Records for members of one class: a short record each and the source, or with `context` the
+/// class context and each full record. `api_access` returns them.
+pub(crate) fn member_evidence(
+    class_name: &str,
+    members: &[String],
+    context: bool,
+) -> Result<Vec<Value>> {
     let identifier = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$")?;
     anyhow::ensure!(
         identifier.is_match(class_name),
         "class_name must be a Roblox identifier"
     );
     anyhow::ensure!(
-        !member.trim().is_empty()
+        !members.is_empty() && members.len() <= 32,
+        "name 1 to 32 members in member or members"
+    );
+    anyhow::ensure!(
+        members.iter().all(|member| !member.trim().is_empty()
             && member.chars().count() <= 256
-            && !member.chars().any(char::is_control),
-        "member must be a nonblank name of up to 256 characters without control characters"
+            && !member.chars().any(char::is_control)),
+        "a member must be a nonblank name of up to 256 characters without control characters"
     );
     let corpus = Corpus::new();
     let classes = corpus.classes();
@@ -594,7 +964,12 @@ pub(crate) fn member_evidence(class_name: &str, member: &str) -> Result<Vec<Valu
             && classes.iter().all(|c| identifier.is_match(text(&c["Name"])) && c["Members"].is_array()),
         "API-Dump.json is unavailable or invalid. Run `harness api --sync` to refresh the local corpus."
     );
-    let records = corpus.class_evidence(class_name, Some(member), false, &corpus.provenance());
+    let provenance = corpus.provenance();
+    let records = if context {
+        corpus.member_context(class_name, members, &provenance)
+    } else {
+        corpus.member_rows(class_name, members, &provenance)
+    };
     Ok(records.into_iter().map(evidence_record).collect())
 }
 fn reference(
@@ -614,45 +989,81 @@ fn reference(
     };
     json!({"$ref":id})
 }
-fn moved_member_query(verb: &str, query: &str) -> bool {
-    verb == "access" && query.contains(['.', ':'])
+
+/// The lookups in `batch` arguments: each verb takes the words up to the next verb.
+fn batch_lookups(args: &[String]) -> Option<Vec<(String, String)>> {
+    let mut out: Vec<(String, Vec<&str>)> = Vec::new();
+    for word in args.iter().flat_map(|a| a.split_whitespace()) {
+        if ["access", "inventory", "behavior"].contains(&word) {
+            out.push((word.to_owned(), Vec::new()));
+        } else {
+            out.last_mut()?.1.push(word);
+        }
+    }
+    (!out.is_empty() && out.iter().all(|(_, words)| !words.is_empty())).then(|| {
+        out.into_iter()
+            .map(|(verb, words)| (verb, words.join(" ")))
+            .collect()
+    })
 }
 
-fn member_tool_hint(query: &str) -> i32 {
-    evidence_print(
-        json!({"record":"miss","query":query,"next":"Call the api_access MCP tool with class_name and member."}),
-    );
-    2
+/// Prints lookups as text rows, then the source once.
+fn print_lookups(c: &Corpus, lookups: &[Lookup]) -> i32 {
+    let p = c.provenance();
+    let mut rows = Vec::new();
+    let mut code = 0;
+    for lookup in lookups {
+        let (found, matched) = c.rows(lookup, &p);
+        rows.extend(found);
+        if !matched {
+            code = 2;
+        }
+    }
+    print_rows(&rows);
+    println!("{}", c.source_row(&p));
+    code
 }
 
-fn batch(c: &Corpus, args: &[String]) -> i32 {
-    if args.is_empty()
-        || args.len() % 2 != 0
-        || args
-            .chunks(2)
-            .any(|p| !["access", "inventory", "behavior"].contains(&p[0].as_str()))
+/// Prints rows, and the note on NotReplicated once when a row carries the tag.
+fn print_rows(rows: &[String]) {
+    for row in rows {
+        println!("{row}");
+    }
+    if rows
+        .iter()
+        .any(|r| r.split(['|', ',']).any(|cell| cell == "NotReplicated"))
     {
-        evidence_print(
-            json!({"record":"miss","query":"batch","next":"supply access/inventory/behavior QUERY pairs"}),
-        );
-        return 2;
+        println!("note|{NOT_REPLICATED_NOTE}");
     }
-    if let Some(pair) = args
-        .chunks_exact(2)
-        .find(|p| moved_member_query(&p[0], &p[1]))
-    {
-        return member_tool_hint(&pair[1]);
+}
+
+/// Prints one lookup as JSON lines.
+fn print_json(c: &Corpus, lookup: &Lookup) -> i32 {
+    let records = c.evidence(lookup, &c.provenance());
+    let missed = records.iter().any(is_miss);
+    for record in records {
+        println!("{}", evidence_record(record));
     }
-    if !c.need_dump() {
-        return 3;
+    if missed {
+        2
+    } else {
+        0
     }
+}
+
+/// Prints a batch as one JSON document whose shared evidence appears once.
+fn print_batch_json(c: &Corpus, lookups: &[Lookup]) -> i32 {
     let p = c.provenance();
     let mut shared = serde_json::Map::new();
     let mut ids = HashMap::new();
     let mut results = Vec::new();
-    for pair in args.chunks(2) {
+    let mut code = 0;
+    for lookup in lookups {
         let mut records = Vec::new();
-        for mut record in c.evidence(&pair[0], &pair[1], &p) {
+        for mut record in c.evidence(lookup, &p) {
+            if is_miss(&record) {
+                code = 2;
+            }
             record["schema"] = json!("roblox-evidence-v1");
             match text(&record["record"]) {
                 "class-context" => {
@@ -685,18 +1096,20 @@ fn batch(c: &Corpus, args: &[String]) -> i32 {
                     record["record"] = json!("behavior");
                     record["provenance"] = source;
                 }
+                "source" => record = reference("source", record, &mut shared, &mut ids),
                 _ => {}
             }
             records.push(record);
         }
-        results.push(json!({"verb":pair[0],"query":pair[1],"records":records}));
+        results.push(json!({"verb":lookup.verb(),"query":lookup.query(),"records":records}));
     }
     println!(
         "{}",
         json!({"schema":"roblox-evidence-batch-v1","shared":shared,"results":results})
     );
-    0
+    code
 }
+
 fn render_type(v: &Value) -> String {
     if v.is_object() {
         let n = v.get("Name").map(s).unwrap_or_else(|| "void".into());
@@ -707,6 +1120,20 @@ fn render_type(v: &Value) -> String {
         }
     } else {
         s(v)
+    }
+}
+/// The type a function or callback returns; `void` for none.
+fn return_type(m: &Value) -> String {
+    let rt = &m["ReturnType"];
+    let r = match rt.as_array() {
+        Some(types) => types.iter().map(render_type).collect::<Vec<_>>().join(", "),
+        None if rt.is_null() => String::new(),
+        None => render_type(rt),
+    };
+    if r.is_empty() || r == "null" || r == "()" {
+        "void".into()
+    } else {
+        r
     }
 }
 fn summary(entry: &Value) -> String {
@@ -720,187 +1147,253 @@ fn summary(entry: &Value) -> String {
         format!("{a} - {b}")
     }
 }
+
+/// A behavior record as text: the fact, what to do, the scope, then the evidence.
+fn behavior_row(r: &Value) -> String {
+    let mut out = format!("{}|{}", text(&r["id"]), line(&r["fact"]));
+    for (label, value) in [
+        ("do", &r["action"]),
+        ("context", &r["context"]),
+        ("except", &r["exceptions"]),
+        ("unknown", &r["unknown"]),
+        ("tested", &r["tested_behavior"]["rule"]),
+        ("test limits", &r["tested_behavior"]["limits"]),
+    ] {
+        let value = line(value);
+        if !value.is_empty() {
+            out.push_str(&format!("\n  {label}: {value}"));
+        }
+    }
+    let sources: Vec<&str> = arr(&r["sources"])
+        .iter()
+        .map(|source| text(&source["path"]))
+        .collect();
+    out.push_str(&format!(
+        "\n  evidence: {}, {}, confidence {}; {}",
+        text(&r["status"]),
+        text(&r["evidence_status"]),
+        line(&r["confidence"]),
+        field(&sources.join(", "))
+    ));
+    out
+}
+
 impl Corpus {
+    /// The last row of a text reply: the sync date, whether it is stale and the revisions.
+    fn source_row(&self, p: &Value) -> String {
+        let short = |key: &str| text(&p[key]).chars().take(12).collect::<String>();
+        format!(
+            "source|synced {}|{}: {}|API dump {}|Creator Docs {} at {}",
+            text(&p["synced_on"]),
+            text(&p["freshness"]),
+            text(&p["freshness_basis"]),
+            short("api_dump_sha256"),
+            short("creator_docs_revision"),
+            self.content.display()
+        )
+    }
     fn header(&self, c: &Value) -> String {
         let name = text(&c["Name"]);
-        let y = self.y("classes", name);
-        let chain = self
-            .chain(name)
-            .into_iter()
-            .skip(1)
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut ts = tags(&c["Tags"], CLASS_TAGS);
-        let sample = text(arr(&y["code_samples"]).first().unwrap_or(&Value::Null));
-        let mut sum = summary(&y);
+        let mut notes = summary(&self.y("classes", name));
         if let Some(h) = self.overlay.get(name) {
-            if !ts.is_empty() {
-                ts.push(',');
+            if !notes.is_empty() {
+                notes.push_str("; ");
             }
-            ts.push_str("house");
-            if !sum.is_empty() {
-                sum.push_str("; ");
-            }
-            sum.push_str(&format!("house: {}", line(&json!(h))));
+            notes.push_str(&format!("house: {}", line(&json!(h))));
         }
         format!(
-            "{name}|{}|{}|{}|{}",
-            field(&chain),
-            field(&ts),
-            field(sample),
-            field(&sum)
+            "{name}|{}|{}|{}",
+            field(&self.chain(name)[1..].join(",")),
+            field(&joined(&c["Tags"])),
+            field(&notes)
         )
     }
-    fn member_record(
+    /// One member as a text row. `page` holds its declaring class's Creator Docs entries.
+    fn member_row(
         &self,
-        cls: &str,
+        declaring: &str,
         m: &Value,
-        ym: &HashMap<String, Value>,
-        qualify: bool,
+        page: &HashMap<String, Value>,
+        summarize: bool,
+        p: &Value,
     ) -> String {
         let name = text(&m["Name"]);
-        let kind = text(&m["MemberType"]);
-        let prefix = if qualify { cls } else { "" };
-        let params = arr(&m["Parameters"])
+        let entry = page.get(name).unwrap_or(&Value::Null);
+        let r = self.short_member(declaring, declaring, m, entry, p);
+        let parameters = arr(&r["parameters"])
             .iter()
             .map(|p| {
-                let default = if kind == "Function" && !p["Default"].is_null() && p["Default"] != ""
-                {
-                    format!("={}", s(&p["Default"]))
-                } else {
-                    String::new()
-                };
-                format!(
-                    "{}:{}{}",
-                    text(&p["Name"]),
-                    render_type(&p["Type"]),
-                    default
-                )
+                let default = p
+                    .get("default")
+                    .map_or(String::new(), |d| format!(" = {}", s(d)));
+                format!("{}: {}{default}", text(&p["name"]), text(&p["type"]))
             })
             .collect::<Vec<_>>()
-            .join(",");
-        let (sig, ret) = match kind {
-            "Property" => (format!("{prefix}.{name}"), render_type(&m["ValueType"])),
-            "Function" => {
-                let rt = &m["ReturnType"];
-                let r = if let Some(a) = rt.as_array() {
-                    a.iter().map(render_type).collect::<Vec<_>>().join(",")
-                } else if rt.is_null() {
-                    "void".into()
-                } else {
-                    render_type(rt)
-                };
-                (
-                    format!("{prefix}:{name}({params})"),
-                    if r.is_empty() || r == "null" || r == "()" {
-                        "void".into()
-                    } else {
-                        r
-                    },
-                )
-            }
+            .join(", ");
+        let (signature, kind) = match text(&r["kind"]) {
+            "Property" => (format!("{declaring}.{name}"), text(&r["type"])),
+            "Function" => (
+                format!("{declaring}:{name}({parameters})"),
+                text(&r["returns"]),
+            ),
             "Event" => (
-                format!("{prefix}.{name}({params})"),
-                "RBXScriptSignal".into(),
+                format!("{declaring}.{name}({parameters})"),
+                "RBXScriptSignal",
             ),
             _ => (
-                format!("{prefix}.{name}({params})"),
-                if m["ReturnType"].is_null() {
-                    "void".into()
-                } else {
-                    render_type(&m["ReturnType"])
-                },
+                format!("{declaring}.{name}({parameters})"),
+                text(&r["returns"]),
             ),
         };
-        let entry = ym.get(name).unwrap_or(&Value::Null);
-        let sample = text(arr(&entry["code_samples"]).first().unwrap_or(&Value::Null));
-        let mut ts = tags(&m["Tags"], MEMBER_TAGS);
-        let mut sum = summary(entry);
-        if let Some(h) = self
-            .overlay
-            .get(&format!("{cls}:{name}"))
-            .or_else(|| self.overlay.get(&format!("{cls}.{name}")))
-        {
-            if !ts.is_empty() {
-                ts.push(',');
+        let access = operations(m)
+            .iter()
+            .map(|op| {
+                if op.denied_by.is_empty() {
+                    format!("{} {}", op.name, s(&op.security))
+                } else {
+                    format!(
+                        "{} denied in game code ({})",
+                        op.name,
+                        op.denied_by.join(", ")
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut notes = Vec::new();
+        if summarize {
+            notes.extend(Some(line(&entry["summary"])).filter(|x| !x.is_empty()));
+        }
+        for (label, key) in [
+            ("deprecated", "deprecation"),
+            ("unit", "unit"),
+            ("house", "house"),
+        ] {
+            if let Some(value) = r.get(key) {
+                notes.push(format!("{label}: {}", line(value)));
             }
-            ts.push_str("house");
-            if !sum.is_empty() {
-                sum.push_str("; ");
-            }
-            sum.push_str(&format!("house: {}", line(&json!(h))));
+        }
+        for route in arr(&r["behavior_routes"]) {
+            notes.push(format!("see {}", text(route)));
+        }
+        for conflict in arr(&r["metadata_conflicts"]) {
+            notes.push(format!(
+                "the dump and docs differ on {}",
+                text(&conflict["field"])
+            ));
         }
         format!(
-            "{sig}|{}|{}|{}|{}|{}",
-            field(&ret),
-            field(text(&m["ThreadSafety"])),
-            field(&ts),
-            field(sample),
-            field(&sum)
+            "{signature}|{}|{access}|{}|{}|{}",
+            field(kind),
+            field(text(&r["thread_safety"])),
+            field(&joined(&r["tags"])),
+            field(&notes.join("; "))
         )
     }
-    fn visible(m: &Value, all: bool) -> bool {
-        let sec = m.get("Security").unwrap_or(&json!("None")).clone();
-        all || if sec.is_object() {
-            sec.get("Read").unwrap_or(&json!("None")) == "None"
-        } else {
-            sec == "None"
-        }
+    /// Whether game code can read a member, by its read security alone.
+    fn visible(m: &Value) -> bool {
+        let sec = &m["Security"];
+        let read = if sec.is_object() { &sec["Read"] } else { sec };
+        read.is_null() || read == "None"
     }
-    fn legacy_class(&self, name: &str, verb: &str, all: bool) {
-        let Some(c) = self.class(name) else {
-            println!("miss|{name}|no such class");
-            return;
-        };
-        println!("{}", self.header(c));
-        let chain = if verb == "instance" {
-            self.chain(name)
-        } else {
-            vec![name.to_owned()]
-        };
-        for n in chain {
-            if let Some(c) = self.class(&n) {
-                let ym = Self::members(&self.y("classes", &n));
-                for m in arr(&c["Members"]) {
-                    if (verb != "props" || m["MemberType"] == "Property") && Self::visible(m, all) {
-                        println!(
-                            "{}",
-                            self.member_record(&n, m, &ym, verb == "instance" && n != name)
-                        );
-                    }
-                }
-            }
-        }
+    /// A class's own members; `all` adds the ones game code cannot read.
+    fn class_rows(&self, name: &str, all: bool, p: &Value) -> Option<Vec<String>> {
+        let c = self.class(name)?;
+        let page = Self::members(&self.y("classes", name));
+        let mut rows = vec![self.header(c)];
+        rows.extend(
+            arr(&c["Members"])
+                .iter()
+                .filter(|m| all || Self::visible(m))
+                .map(|m| self.member_row(name, m, &page, true, p)),
+        );
+        Some(rows)
     }
-    fn enum_print(&self, name: &str, items: bool) {
-        let Some(e) = arr(&self.dump["Enums"])
+    /// An enum and its items.
+    fn enum_rows(&self, name: &str) -> Option<Vec<String>> {
+        let name = name.strip_prefix("Enum.").unwrap_or(name);
+        let e = arr(&self.dump["Enums"])
             .iter()
-            .find(|e| text(&e["Name"]) == name)
-        else {
-            println!("miss|{name}|no such enum");
-            return;
-        };
+            .find(|e| text(&e["Name"]) == name)?;
         let y = self.y("enums", name);
-        let ts = tags(&e["Tags"], CLASS_TAGS);
-        let sum = line(&y["summary"]);
-        println!("{name}|void|{}|void|{}", field(&ts), field(&sum));
-        if items {
-            for item in arr(&e["Items"]) {
-                let n = text(&item["Name"]);
-                let yi = arr(&y["items"])
-                    .iter()
-                    .find(|v| text(&v["name"]) == n)
-                    .unwrap_or(&Value::Null);
-                let ts = tags(&item["Tags"], MEMBER_TAGS);
-                let sum = line(&yi["summary"]);
-                println!(
-                    ".{n}|{}|void|{}|void|{}",
-                    s(&item["Value"]),
-                    field(&ts),
-                    field(&sum)
+        let mut rows = vec![format!(
+            "Enum.{name}|Enum|{}|{}",
+            field(&joined(&e["Tags"])),
+            field(&summary(&y))
+        )];
+        for item in arr(&e["Items"]) {
+            let n = text(&item["Name"]);
+            let entry = arr(&y["items"])
+                .iter()
+                .find(|v| text(&v["name"]) == n)
+                .unwrap_or(&Value::Null);
+            rows.push(format!(
+                "Enum.{name}.{n}|{}|{}|{}",
+                s(&item["Value"]),
+                field(&joined(&item["Tags"])),
+                field(&summary(entry))
+            ));
+        }
+        Some(rows)
+    }
+    /// Classes, members, enums and enum items whose full name holds every word and whose own
+    /// name holds one: exact names first, then prefixes.
+    fn find(&self, words: &[String]) -> Vec<String> {
+        let words: Vec<String> = words
+            .iter()
+            .flat_map(|w| w.split_whitespace())
+            .map(str::to_lowercase)
+            .collect();
+        let mut hits: Vec<(u8, String)> = Vec::new();
+        let mut add = |owner: &str, name: &str, kind: &str, tags: String| {
+            let own = name.to_lowercase();
+            let full = if owner.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{owner}.{name}")
+            };
+            let lower = full.to_lowercase();
+            if words.iter().all(|w| lower.contains(w)) && words.iter().any(|w| own.contains(w)) {
+                let rank = if words.contains(&own) {
+                    0
+                } else if words.iter().any(|w| own.starts_with(w.as_str())) {
+                    1
+                } else {
+                    2
+                };
+                hits.push((rank, format!("{full}|{kind}|{}", field(&tags))));
+            }
+        };
+        for c in self.classes() {
+            let class = text(&c["Name"]);
+            add("", class, "Class", joined(&c["Tags"]));
+            for m in arr(&c["Members"]) {
+                add(
+                    class,
+                    text(&m["Name"]),
+                    text(&m["MemberType"]),
+                    [joined(&m["Tags"]), restrictions(m)]
+                        .into_iter()
+                        .filter(|x| !x.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(","),
                 );
             }
         }
+        for e in arr(&self.dump["Enums"]) {
+            let owner = format!("Enum.{}", text(&e["Name"]));
+            add("Enum", text(&e["Name"]), "Enum", joined(&e["Tags"]));
+            for item in arr(&e["Items"]) {
+                add(
+                    &owner,
+                    text(&item["Name"]),
+                    "EnumItem",
+                    joined(&item["Tags"]),
+                );
+            }
+        }
+        hits.sort_by_key(|(rank, _)| *rank);
+        hits.into_iter().map(|(_, row)| row).collect()
     }
     fn ops(&self, name: &str) -> Vec<(String, String, String, String, String)> {
         let y = self.y("datatypes", name);
@@ -934,26 +1427,6 @@ impl Corpus {
         rows.extend(syn);
         rows
     }
-    fn find_index(&self) -> Value {
-        let path = self.cache.join("find_index.json");
-        let index = json_file(&path);
-        let manifest = json_file(&self.cache.join("corpus-refresh.json"));
-        if index["schema"] == 1
-            && index["classes"].is_object()
-            && index["enums"].is_object()
-            && ["api_dump_sha256", "creator_docs_revision"]
-                .iter()
-                .all(|k| !text(&manifest[*k]).is_empty() && index[*k] == manifest[*k])
-        {
-            return index;
-        }
-        let stamp = !path.exists() && self.engine.is_dir();
-        let index = self.build_find(stamp);
-        if stamp {
-            let _ = atomic_json(&path, &index);
-        }
-        index
-    }
     fn build_find(&self, stamp: bool) -> Value {
         let mut classes = serde_json::Map::new();
         for c in self.classes() {
@@ -986,66 +1459,6 @@ impl Corpus {
         }
         out
     }
-    fn find(&self, terms: &[String], all: bool) {
-        if terms.is_empty() {
-            println!("miss|void|no terms");
-            return;
-        }
-        let index = self.find_index();
-        let score = |name: &str, sum: &str| -> usize {
-            let n = name.to_lowercase();
-            let s = sum.to_lowercase();
-            terms
-                .iter()
-                .filter(|t| !t.is_empty())
-                .map(|t| {
-                    let t = t.to_lowercase();
-                    3 * usize::from(n.contains(&t)) + s.matches(&t).count()
-                })
-                .sum()
-        };
-        let mut hits: Vec<(usize, usize, String, Value)> = Vec::new();
-        for c in self.classes() {
-            let n = text(&c["Name"]);
-            let entry = &index["classes"][n];
-            let sc = score(n, text(&entry["summary"]));
-            if sc > 0 {
-                hits.push((sc, 0, n.into(), c.clone()));
-            }
-            for m in arr(&c["Members"]) {
-                if !Self::visible(m, all) {
-                    continue;
-                }
-                let mn = text(&m["Name"]);
-                let sc = score(mn, text(&entry["members"][mn]));
-                if sc > 0 {
-                    hits.push((sc, 1, n.into(), m.clone()));
-                }
-            }
-        }
-        for e in arr(&self.dump["Enums"]) {
-            let n = text(&e["Name"]);
-            let sc = score(n, text(&index["enums"][n]));
-            if sc > 0 {
-                hits.push((sc, 2, n.into(), e.clone()));
-            }
-        }
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (_, kind, n, v) in hits.into_iter().take(20) {
-            match kind {
-                0 => println!("{}", self.header(&v)),
-                1 => println!(
-                    "{}",
-                    self.member_record(&n, &v, &Self::members(&self.y("classes", &n)), true)
-                ),
-                _ => {
-                    let t = tags(&v["Tags"], CLASS_TAGS);
-                    let sum = text(&index["enums"][&n]);
-                    println!("{n}|void|{}|void|{}", field(&t), field(sum));
-                }
-            }
-        }
-    }
 }
 
 fn front(path: &Path) -> (Value, String) {
@@ -1074,12 +1487,6 @@ fn slug(s: &str) -> String {
         .replace_all(&s.to_lowercase(), "-")
         .trim_matches('-')
         .to_owned()
-}
-fn headings(body: &str) -> Vec<(usize, String)> {
-    let re = Regex::new(r"^(#{1,4})\s+(.+)$").unwrap();
-    body.lines()
-        .filter_map(|l| re.captures(l).map(|c| (c[1].len(), c[2].trim().to_owned())))
-        .collect()
 }
 impl Corpus {
     fn build_docs(&self) -> Value {
@@ -1115,268 +1522,524 @@ impl Corpus {
         }
         json!(out)
     }
-    fn docs(&self, terms: &[String]) -> i32 {
-        let path = self.cache.join("docs_index.json");
-        let data = fs::read(&path)
-            .ok()
-            .and_then(|s| serde_json::from_slice::<Value>(&s).ok());
-        let Some(index) = data else {
-            println!("ENV|docs-index-absent-or-malformed|run api_dump --sync to rebuild the local docs index");
-            return 3;
-        };
-        if !index.is_array() {
-            println!(
-                "ENV|docs-index-malformed|run api_dump --sync to rebuild the local docs index"
-            );
-            return 3;
-        }
-        let mut rows: Vec<(usize, &Value)> = arr(&index)
+    /// Docs pages with their titles: the guides in the docs index, then the engine reference.
+    fn pages(&self) -> Vec<(String, String)> {
+        let mut pages: Vec<(String, String)> = arr(&json_file(&self.cache.join("docs_index.json")))
             .iter()
-            .filter_map(|e| {
-                let mut score = 0;
-                for t in terms.iter().filter(|t| !t.is_empty()) {
-                    let t = t.to_lowercase();
-                    if text(&e["title"]).to_lowercase().contains(&t) {
-                        score += 3;
-                    }
-                    if text(&e["description"]).to_lowercase().contains(&t) {
-                        score += 1;
-                    }
-                    if text(&e["path"]).to_lowercase().contains(&t) {
-                        score += 1;
-                    }
+            .map(|e| (text(&e["path"]).to_owned(), text(&e["title"]).to_owned()))
+            .collect();
+        for entry in walkdir::WalkDir::new(&self.engine)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let path = entry.path();
+            if path.extension().and_then(|x| x.to_str()) == Some("yaml") {
+                if let Ok(rel) = path.strip_prefix(&self.content) {
+                    let title = path.file_stem().unwrap_or_default().to_string_lossy();
+                    pages.push((rel.to_string_lossy().replace('\\', "/"), title.into_owned()));
                 }
-                if score > 0 {
-                    Some((score, e))
-                } else {
-                    None
-                }
+            }
+        }
+        pages
+    }
+    /// The docs passages that hold every word of a query, or else its rarest ones: best first,
+    /// at most 3 a page. Words such as `how` do not count.
+    fn search(&self, query: &str) -> Search {
+        let mut words: Vec<String> = Vec::new();
+        for word in query.split_whitespace().map(str::to_lowercase) {
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
+        if words.iter().any(|w| !COMMON_WORDS.contains(&w.as_str())) {
+            words.retain(|w| !COMMON_WORDS.contains(&w.as_str()));
+        }
+        let phrase = words.join(" ");
+        let pages: Vec<(String, String, String, String)> = self
+            .pages()
+            .into_iter()
+            .map(|(path, title)| {
+                let source = fs::read_to_string(self.content.join(&path)).unwrap_or_default();
+                let lower = source.to_lowercase();
+                (path, title, source, lower)
             })
             .collect();
-        rows.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, e) in rows.into_iter().take(20) {
-            let title = line(&e["title"]);
-            let desc = line(&e["description"]);
-            println!("{}|{}|{}", text(&e["path"]), field(&title), field(&desc));
-        }
-        0
-    }
-    fn doc(&self, spec: &str, code: bool) {
-        let (rel, anchor) = if code {
-            (spec, None)
-        } else {
-            spec.split_once('#')
-                .map(|(a, b)| (a, Some(b)))
-                .unwrap_or((spec, None))
-        };
-        let path = self.content.join(rel);
-        if !path.exists() {
-            println!("miss|{rel}|no such doc");
-            return;
-        }
-        let (_, mut body) = front(&path);
-        if code {
-            let re = Regex::new(r"(?s)```(?:lua|luau)\n(.*?)```").unwrap();
-            for (i, c) in re.captures_iter(&body).enumerate() {
-                let block = &c[1];
-                println!("{spec}#{}|api-evidence", i + 1);
-                print!("{block}");
-                if !block.ends_with('\n') {
-                    println!();
-                }
-            }
-            return;
-        }
-        if anchor.is_none() && body.len() >= 20 * 1024 {
-            let h = headings(&body)
-                .into_iter()
-                .map(|(_, h)| slug(&h))
-                .collect::<Vec<_>>()
-                .join(",");
-            println!("{rel}|{}KB|{}", body.len() / 1024, field(&h));
-            return;
-        }
-        if let Some(a) = anchor.filter(|a| !a.is_empty()) {
-            let re = Regex::new(r"^(#{1,4})\s+(.+)$").unwrap();
-            let mut out = Vec::new();
-            let mut level = 0;
-            for l in body.split('\n') {
-                if let Some(c) = re.captures(l) {
-                    if level > 0 && c[1].len() <= level {
-                        break;
-                    }
-                    if slug(&c[2]) == a {
-                        level = c[1].len();
-                    }
-                }
-                if level > 0 {
-                    out.push(l);
-                }
-            }
-            if out.is_empty() {
-                println!("miss|{rel}#{a}|no such heading");
-                return;
-            }
-            body = out.join("\n");
-        }
-        print!("{body}");
-        if !body.ends_with('\n') {
-            println!();
-        }
-    }
-    fn sample(&self, spec: &str) -> Result<()> {
-        let re = Regex::new(r"^([A-Za-z0-9_]+):([A-Za-z0-9_]+)$").unwrap();
-        let Some(cap) = re.captures(spec) else {
-            println!("miss|{spec}|expected Class:Member");
-            return Ok(());
-        };
-        let cls = &cap[1];
-        let member = &cap[2];
-        let y = self.y("classes", cls);
-        if y.is_null() {
-            println!("miss|{cls}|no class yaml");
-            return Ok(());
-        }
-        let entries = Self::members(&y);
-        if arr(&entries.get(member).unwrap_or(&Value::Null)["code_samples"]).is_empty() {
-            return Ok(());
-        }
-        let declared: HashSet<String> = entries
+        // A word on fewer pages weighs more, so a partial match keeps the telling words.
+        let weights: Vec<(&str, usize)> = words
             .iter()
-            .filter(|(_, v)| !arr(&v["code_samples"]).is_empty())
-            .map(|(k, _)| k.clone())
+            .map(|w| {
+                let on = pages.iter().filter(|page| page.3.contains(w)).count();
+                let rarity = (pages.len().max(1) as f64 / on.max(1) as f64).ln();
+                (w.as_str(), 1 + (rarity * 1000.0) as usize)
+            })
             .collect();
-        let dir = self.cache.join("samples");
-        fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{cls}.json"));
-        let mut cached = json_file(&path);
-        if !cached.is_object() {
-            let url = format!("https://create.roblox.com/docs/reference/engine/classes/{cls}");
-            let result = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(20))
-                .user_agent("Mozilla/5.0")
-                .build()?
-                .get(url)
-                .send()
-                .and_then(|r| r.error_for_status())
-                .and_then(|r| r.text());
-            let Ok(html) = result else {
-                eprintln!("WARN sample-fetch-failed {cls} - serving nothing, never blocking");
-                return Ok(());
-            };
-            let html = html.replace("\\n", "\n").replace("\\\"", "\"");
-            let blocks = Regex::new(r"(?s)```lua\n(.*?)```").unwrap();
-            let words = Regex::new(r"\b([A-Za-z0-9_]+)\b").unwrap();
-            let anchors: Vec<_> = words
-                .find_iter(&html)
-                .filter(|m| declared.contains(m.as_str()))
-                .collect();
-            let mut map: HashMap<String, Vec<String>> = HashMap::new();
-            for block in blocks.captures_iter(&html) {
-                let start = block.get(0).unwrap().start();
-                if let Some(a) = anchors.iter().rev().find(|a| a.start() < start) {
-                    map.entry(a.as_str().into())
-                        .or_default()
-                        .push(block[1].into());
+        let held = |lower: &str| -> usize {
+            let present = weights.iter().filter(|(w, _)| lower.contains(w));
+            present.map(|(_, weight)| weight).sum()
+        };
+        let full = held(&phrase);
+        let mut hits: Vec<Passage> = Vec::new();
+        let mut total = 0;
+        let mut best = 1;
+        for (path, title, source, lower) in &pages {
+            if held(lower) < best {
+                continue;
+            }
+            let title_words = title.to_lowercase();
+            let name = format!(
+                "{title_words} {}",
+                path.to_lowercase().replace(['-', '/'], " ")
+            );
+            let page_score =
+                3 * usize::from(held(&name) == full) + usize::from(title_words == phrase);
+            let mut found = Vec::new();
+            for block in blocks(source, path.ends_with(".yaml"), title) {
+                let joined = block.text();
+                let lower = joined.to_lowercase();
+                let weight = held(&lower);
+                if weight < best {
+                    continue;
                 }
-            }
-            if map.len() < declared.len() {
-                eprintln!(
-                    "WARN sample-anchor-parse {cls}: {} members extracted, {} declared",
-                    map.len(),
-                    declared.len()
-                );
-            }
-            cached = json!(map);
-            let _ = fs::write(path, cached.to_string());
-        }
-        let blocks = arr(&cached[member]);
-        if !blocks.is_empty() {
-            println!("{spec}|api-evidence");
-            for b in blocks {
-                let b = text(b);
-                print!("{b}");
-                if !b.ends_with('\n') {
-                    println!();
+                if weight > best {
+                    best = weight;
+                    total = 0;
+                    hits.clear();
+                    found.clear();
                 }
+                total += 1;
+                let line = block
+                    .lines
+                    .iter()
+                    .max_by_key(|(at, l)| (held(&l.to_lowercase()), std::cmp::Reverse(*at)));
+                found.push(Passage {
+                    score: page_score
+                        + 2 * usize::from(held(&block.section.to_lowercase()) == full)
+                        + 2 * usize::from(lower.contains(&phrase))
+                        + usize::from(!block.heading),
+                    path: path.clone(),
+                    line: line.map_or(1, |(at, _)| *at),
+                    text: joined,
+                    section: block.section,
+                });
             }
+            found.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+            found.truncate(3);
+            hits.extend(found);
         }
-        Ok(())
-    }
-    fn library(&self, name: &str) {
-        let y = self.y("libraries", name);
-        if y.is_null() {
-            println!("miss|{name}|no such library");
-            return;
-        }
-        let throws = self.thrown("libraries");
-        let ts = arr(&y["tags"])
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+        let first = hits
+            .first()
+            .map_or(String::new(), |hit| hit.text.to_lowercase());
+        let missing = words
             .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(",");
-        let sum = line(&y["summary"]);
-        println!("{name}|void|{}|void|{}", field(&ts), field(&sum));
-        for kind in ["properties", "functions"] {
-            for m in arr(&y[kind]) {
-                let qual = text(&m["name"]);
-                let short = qual.rsplit('.').next().unwrap_or("");
-                let params = arr(&m["parameters"])
-                    .iter()
-                    .map(|p| {
-                        let ty = Regex::new(r"\s*\|\s*")
-                            .unwrap()
-                            .replace_all(text(&p["type"]), "|")
-                            .into_owned();
-                        let d = if p["default"].is_null() || p["default"] == "" {
-                            String::new()
-                        } else {
-                            format!("={}", s(&p["default"]))
-                        };
-                        format!("{}:{ty}{d}", text(&p["name"]))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let (sig, ret) = if kind == "functions" {
-                    let r = arr(&m["returns"])
-                        .iter()
-                        .filter_map(|v| v["type"].as_str())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    (
-                        format!(".{short}({params})"),
-                        if r.is_empty() || r == "()" {
-                            "void".into()
-                        } else {
-                            r
-                        },
-                    )
-                } else {
-                    (
-                        format!(".{short}"),
-                        m.get("type").map(s).unwrap_or_else(|| "void".into()),
-                    )
-                };
-                let mut ts = arr(&m["tags"])
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>();
-                if throws.contains(qual) {
-                    ts.push("Throws");
-                }
-                let ts = ts.join(",");
-                let sum = line(&m["summary"]);
-                println!(
-                    "{sig}|{}|{}|{}|void|{}",
-                    field(&ret),
-                    field(text(&m["thread_safety"])),
-                    field(&ts),
-                    field(&sum)
-                );
-            }
+            .filter(|w| !first.contains(*w))
+            .cloned()
+            .collect();
+        Search {
+            hits,
+            total,
+            words,
+            missing,
         }
     }
+    /// Prints the best docs passages for a text, each with its page and line.
+    fn docs(&self, query: &str) -> i32 {
+        if !json_file(&self.cache.join("docs_index.json")).is_array() {
+            println!("ENV|docs-index-absent-or-malformed|harness api --sync");
+            return 3;
+        }
+        let found = self.search(query);
+        let shown = found.records();
+        if shown.is_empty() {
+            println!("miss|{query}|no page holds these words");
+        }
+        for row in &shown {
+            println!("{}", passage_row(row));
+        }
+        if !shown.is_empty() && !found.missing.is_empty() {
+            println!(
+                "note|no passage holds every word; the first lacks {}",
+                found.missing.join(", ")
+            );
+        }
+        if found.total > shown.len() {
+            println!(
+                "note|{} of {} passages, at most 3 a page; add a word to narrow",
+                shown.len(),
+                found.total
+            );
+        }
+        println!("{}", self.source_row(&self.provenance()));
+        if shown.is_empty() {
+            2
+        } else {
+            0
+        }
+    }
+    /// Prints the text of each named entry or page; false when one is missing.
+    fn docs_text(&self, specs: &[String]) -> bool {
+        let mut complete = true;
+        for (i, spec) in specs.iter().enumerate() {
+            if i > 0 {
+                println!();
+            }
+            let page = spec.split('#').next().unwrap_or("");
+            let found = if page.contains('/') || page.ends_with(".md") || page.ends_with(".yaml") {
+                self.page_text(spec)
+            } else {
+                self.entry_docs(spec)
+            };
+            match found {
+                Some(found) => println!("{}", found.trim()),
+                None => {
+                    println!("miss|{spec}|no such member or page; harness api docs <text> searches the pages");
+                    complete = false;
+                }
+            }
+        }
+        complete
+    }
+    /// The docs of `Class.Member`, inherited ones included, or of a whole class, datatype,
+    /// library, enum or globals page without its members.
+    fn entry_docs(&self, spec: &str) -> Option<String> {
+        let spec = ["Class.", "Datatype.", "Library.", "Enum.", "Global."]
+            .iter()
+            .find_map(|prefix| spec.strip_prefix(prefix))
+            .unwrap_or(spec);
+        let (name, member) = target(spec.trim_end_matches("()"))?;
+        for kind in ["classes", "datatypes", "libraries", "enums", "globals"] {
+            let pages = if kind == "classes" {
+                self.chain(&name)
+            } else {
+                vec![name.clone()]
+            };
+            for page in pages {
+                let path = format!("reference/engine/{kind}/{page}.yaml");
+                let Ok(source) = fs::read_to_string(self.content.join(&path)) else {
+                    continue;
+                };
+                let y: Value = serde_yaml::from_str(&source).unwrap_or(Value::Null);
+                let Some(member) = &member else {
+                    return Some(entry_text(&y, &format!("{path}:{}", page_line(&source))));
+                };
+                let entries: Vec<String> = ENTRY_GROUPS
+                    .iter()
+                    .flat_map(|group| arr(&y[*group]))
+                    .filter(|e| short_name(text(&e["name"])) == member)
+                    .zip(
+                        entry_lines(&source)
+                            .into_iter()
+                            .filter(|(_, n)| short_name(n) == member),
+                    )
+                    .map(|(e, (at, _))| entry_text(e, &format!("{path}:{at}")))
+                    .collect();
+                if !entries.is_empty() {
+                    return Some(entries.join("\n"));
+                }
+            }
+        }
+        None
+    }
+    /// A docs page or one `#heading` of it. A page over 20 KB gives its members or headings.
+    fn page_text(&self, spec: &str) -> Option<String> {
+        let (rel, anchor) = spec
+            .split_once('#')
+            .map_or((spec, None), |(page, anchor)| (page, Some(slug(anchor))));
+        let path = self.content.join(rel);
+        let source = fs::read_to_string(&path).ok()?;
+        let (_, body) = front(&path);
+        let Some(anchor) = anchor.filter(|a| !a.is_empty()) else {
+            if body.len() < 20 * 1024 {
+                return Some(body);
+            }
+            let (how, parts) = if rel.ends_with(".yaml") {
+                ("name one: harness api doc <member>", entry_lines(&source))
+            } else {
+                (
+                    "name one: harness api doc <page>#<heading>",
+                    headings(&source),
+                )
+            };
+            let rows: Vec<String> = parts
+                .into_iter()
+                .map(|(at, name)| format!("{rel}:{at}|{name}"))
+                .collect();
+            return Some(format!(
+                "{rel}|{} KB|{how}\n{}",
+                body.len() / 1024,
+                rows.join("\n")
+            ));
+        };
+        let re = Regex::new(HEADING).unwrap();
+        let mut out = Vec::new();
+        let mut level = 0;
+        for l in body.split('\n') {
+            if let Some(c) = re.captures(l) {
+                if level > 0 && c[1].len() <= level {
+                    break;
+                }
+                if level == 0 && slug(&c[2]) == anchor {
+                    level = c[1].len();
+                }
+            }
+            if level > 0 {
+                out.push(l);
+            }
+        }
+        (!out.is_empty()).then(|| out.join("\n"))
+    }
+}
+
+/// A Markdown heading: its marks, then its text.
+const HEADING: &str = r"^(#{1,6})\s+(.+)$";
+/// The lists that hold a reference page's entries.
+const ENTRY_GROUPS: [&str; 8] = [
+    "constructors",
+    "constants",
+    "properties",
+    "methods",
+    "functions",
+    "events",
+    "callbacks",
+    "items",
+];
+
+/// Words a docs search ignores when the query holds others.
+const COMMON_WORDS: [&str; 24] = [
+    "a", "an", "and", "are", "can", "do", "does", "for", "how", "i", "in", "is", "it", "of", "on",
+    "or", "the", "to", "what", "when", "where", "which", "why", "with",
+];
+
+/// What a docs search found: the best passages, how many match as well, the words searched and
+/// the ones the first passage lacks.
+struct Search {
+    hits: Vec<Passage>,
+    total: usize,
+    words: Vec<String>,
+    missing: Vec<String>,
+}
+
+impl Search {
+    /// The best 20 passages as records.
+    fn records(&self) -> Vec<Value> {
+        self.hits
+            .iter()
+            .take(20)
+            .map(|p| json!({"path":p.path,"line":p.line,"section":p.section,"text":excerpt(&p.text, &self.words)}))
+            .collect()
+    }
+}
+
+struct Passage {
+    score: usize,
+    path: String,
+    line: usize,
+    section: String,
+    text: String,
+}
+
+fn passage_row(p: &Value) -> String {
+    format!(
+        "{}:{}|{}|{}",
+        text(&p["path"]),
+        p["line"],
+        field(text(&p["section"])),
+        text(&p["text"])
+    )
+}
+
+/// Consecutive lines of a docs page under one heading or member.
+struct Block<'a> {
+    section: String,
+    heading: bool,
+    lines: Vec<(usize, &'a str)>,
+}
+
+impl Block<'_> {
+    fn text(&self) -> String {
+        let lines: Vec<&str> = self.lines.iter().map(|(_, l)| *l).collect();
+        lines.join(" ")
+    }
+}
+
+/// A docs page cut at headings, blank lines, list items, table rows and YAML keys.
+fn blocks<'a>(source: &'a str, yaml: bool, title: &str) -> Vec<Block<'a>> {
+    let heading = Regex::new(HEADING).unwrap();
+    let key = Regex::new(r"^(?:- )?([a-z][A-Za-z_]*):(?:\s+(.*))?$").unwrap();
+    let mut out: Vec<Block> = Vec::new();
+    let mut section = title.to_owned();
+    let mut open = false;
+    for (i, raw) in source.lines().enumerate() {
+        let mut content = raw.trim();
+        let mut stays_open = true;
+        if content.is_empty()
+            || content == "---"
+            || content.starts_with("```")
+            || (yaml && raw.starts_with('#'))
+        {
+            open = false;
+            continue;
+        }
+        if let Some(name) = raw.strip_prefix("  - name: ").filter(|_| yaml) {
+            section = if name.contains(['.', ':']) {
+                name.to_owned()
+            } else {
+                format!("{title}.{name}")
+            };
+            content = name;
+            (open, stays_open) = (false, false);
+        } else if let Some(c) = key.captures(content).filter(|_| yaml) {
+            open = false;
+            let value = c.get(2).map_or("", |v| v.as_str());
+            if value.len() < 3
+                || !["summary", "description", "deprecation_message"].contains(&&c[1])
+            {
+                continue;
+            }
+            content = value;
+        } else if let Some(c) = heading.captures(raw).filter(|_| !yaml) {
+            section = c[2].trim().to_owned();
+            content = raw.trim_start_matches('#').trim();
+            (open, stays_open) = (false, false);
+        } else if content.starts_with(['|', '*']) || content.starts_with("- ") {
+            open = false;
+        }
+        if !open {
+            out.push(Block {
+                section: section.clone(),
+                heading: !stays_open,
+                lines: Vec::new(),
+            });
+        }
+        if let Some(block) = out.last_mut() {
+            block.lines.push((i + 1, content));
+        }
+        open = stays_open;
+    }
+    out
+}
+
+/// About 200 characters of a passage around the first query word it holds.
+fn excerpt(passage: &str, words: &[String]) -> String {
+    let clean = line(&json!(passage));
+    if clean.chars().count() <= 220 {
+        return clean;
+    }
+    let lower = clean.to_lowercase();
+    let at = words
+        .iter()
+        .filter_map(|w| lower.find(w.as_str()))
+        .min()
+        .map_or(0, |at| lower[..at].chars().count());
+    let from = at.saturating_sub(60);
+    let cut: String = clean.chars().skip(from).take(200).collect();
+    let more = from + 200 < clean.chars().count();
+    format!(
+        "{}{cut}{}",
+        if from > 0 { "…" } else { "" },
+        if more { "…" } else { "" }
+    )
+}
+
+/// The headings of a docs page with their lines.
+fn headings(source: &str) -> Vec<(usize, String)> {
+    let re = Regex::new(HEADING).unwrap();
+    source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, l)| re.captures(l).map(|c| (i + 1, c[2].trim().to_owned())))
+        .collect()
+}
+/// The entries of a reference page with their lines, in page order.
+fn entry_lines(source: &str) -> Vec<(usize, String)> {
+    source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let name = l.strip_prefix("  - name: ")?;
+            Some((i + 1, name.trim().trim_matches(['\'', '"']).to_owned()))
+        })
+        .collect()
+}
+/// The line of a reference page's own name.
+fn page_line(source: &str) -> usize {
+    source
+        .lines()
+        .position(|l| l.starts_with("name: "))
+        .map_or(1, |i| i + 1)
+}
+/// The member part of a docs name such as `CFrame:Lerp`.
+fn short_name(name: &str) -> &str {
+    name.rsplit(['.', ':']).next().unwrap_or(name)
+}
+
+/// A reference entry as text: signature, page and line, summary, description, parameters,
+/// returns, tags and deprecation.
+fn entry_text(entry: &Value, place: &str) -> String {
+    let name = text(&entry["name"]);
+    let types =
+        |key: &str| -> Vec<&str> { arr(&entry[key]).iter().map(|v| text(&v["type"])).collect() };
+    let mut out = if entry["parameters"].is_array() || entry["returns"].is_array() {
+        let parameters: Vec<String> = arr(&entry["parameters"])
+            .iter()
+            .map(|p| {
+                let default = Some(s(&p["default"])).filter(|_| !p["default"].is_null());
+                format!(
+                    "{}: {}{}",
+                    text(&p["name"]),
+                    text(&p["type"]),
+                    default.map_or(String::new(), |d| format!(" = {d}"))
+                )
+            })
+            .collect();
+        let returns = types("returns").join(", ");
+        let returns = if returns.is_empty() {
+            String::new()
+        } else {
+            format!(" -> {returns}")
+        };
+        format!("{name}({}){returns}", parameters.join(", "))
+    } else if entry["type"].is_string() {
+        format!("{name}: {}", text(&entry["type"]))
+    } else if !entry["value"].is_null() {
+        format!("{name} = {}", s(&entry["value"]))
+    } else {
+        name.to_owned()
+    };
+    out.push_str(&format!("\n{place}\n"));
+    let deprecation = text(&entry["deprecation_message"]).trim();
+    if !deprecation.is_empty() {
+        out.push_str(&format!("Deprecated: {deprecation}\n"));
+    }
+    let tags = joined(&entry["tags"]);
+    if !tags.is_empty() {
+        out.push_str(&format!("Tags: {tags}\n"));
+    }
+    let summary = text(&entry["summary"]).trim();
+    let description = text(&entry["description"]).trim();
+    if !summary.is_empty() {
+        out.push_str(&format!("\n{summary}\n"));
+    }
+    if !description.is_empty() && description != summary {
+        out.push_str(&format!("\n{description}\n"));
+    }
+    for (title, key) in [("Parameters", "parameters"), ("Returns", "returns")] {
+        let rows: Vec<String> = arr(&entry[key])
+            .iter()
+            .filter(|v| !text(&v["summary"]).trim().is_empty())
+            .map(|v| {
+                let label = Some(text(&v["name"]))
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(text(&v["type"]));
+                format!("- {label}: {}", line(&v["summary"]))
+            })
+            .collect();
+        if !rows.is_empty() {
+            out.push_str(&format!("\n{title}:\n{}\n", rows.join("\n")));
+        }
+    }
+    out
 }
 
 fn throws(prose: &str) -> bool {
@@ -1827,142 +2490,119 @@ impl Corpus {
     }
 }
 
-const HELP: &str = "harness api — flat lookup over the Roblox API dump + creator-docs clone.
-
-Reference verbs answer what a call IS; doc verbs answer what it is FOR.
-Output is records, not a report: one record per line, pipe-delimited, fixed
-field positions; `void` fills an empty field. Schemas are listed below.
-
-  header   name|super|tags|sample|summary
-  member   sig|ret|threadsafety|tags|sample|summary
-  ops      op|a|b|ret|src
-  docs     path|title|description
-  ENV      ENV|cause|remedy
-
-Exit codes: 0 ok · 2 crash · 3 environment precondition unmet.
-Security-filtered by default: only Security.Read == \"None\" members surface;
---all lifts the filter for a deliberate lookup.
-
-Additive evidence verbs emit JSON lines with schema roblox-evidence-v1:
-  access Class          Class restrictions, ancestry and documentation.
-  inventory Class       All inherited properties, including restricted ones.
-  behavior TopicOrAPI   Sourced operational decisions and scoped unknowns.
-  batch VERB QUERY ...  Batch access/inventory/behavior pairs; shared evidence
-                        appears once in roblox-evidence-batch-v1. Resolve $ref
-                        through shared, then apply any sibling fields.
-These verbs do not change legacy records. Unknown is not permission. ReadSafe
-is parallel read safety, not write permission, replication, or startup timing.";
-
+/// Runs one `harness api` verb and returns its exit code.
 pub fn run(args: &[OsString]) -> Result<i32> {
-    let all = args.iter().any(|a| a == "--all");
-    let args: Vec<String> = args
+    let mut args: Vec<String> = args
         .iter()
-        .filter(|a| *a != "--all")
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let mut c = Corpus::new();
-    if args.is_empty() {
-        println!("{HELP}");
+    let is_help = |a: &String| a == "--help" || a == "-h";
+    if args.is_empty() || is_help(&args[0]) {
+        print!("{}", crate::family_help("api").unwrap_or_default());
         return Ok(0);
     }
-    let verb = args[0].as_str();
-    let rest = &args[1..];
-    if verb == "--sync" {
-        return c.sync();
+    let verb = args.remove(0);
+    let Some(help) = verb_help(&verb) else {
+        println!("miss|{verb}|unknown verb; run harness api --help");
+        return Ok(2);
+    };
+    if args.iter().any(is_help) {
+        print!("{help}");
+        return Ok(0);
     }
-    if verb == "batch" {
-        return Ok(batch(&c, rest));
+    let mut take = |flag: &str| {
+        let before = args.len();
+        args.retain(|a| a != flag);
+        args.len() < before
+    };
+    let json =
+        ["access", "inventory", "behavior", "batch"].contains(&verb.as_str()) && take("--json");
+    let all = verb == "class" && take("--all");
+    let names = args.join(" ");
+    if !verb.starts_with("--")
+        && (names.trim().is_empty() || args.iter().any(|a| a.starts_with("--")))
+        || ["class", "enum"].contains(&verb.as_str()) && args.len() != 1
+    {
+        print!("{help}");
+        return Ok(2);
     }
-    if ["access", "inventory", "behavior"].contains(&verb) {
-        if rest.len() != 1 {
-            evidence_print(
-                json!({"record":"miss","query":verb,"next":"supply one class or behavior topic"}),
-            );
+    let mut c = Corpus::new();
+    if ["access", "inventory", "behavior", "batch"].contains(&verb.as_str()) {
+        let queries = if verb == "batch" {
+            batch_lookups(&args)
+        } else {
+            Some(vec![(verb.clone(), names.trim().to_owned())])
+        };
+        let Some(queries) = queries else {
+            print!("{help}");
             return Ok(2);
-        }
-        if moved_member_query(verb, &rest[0]) {
-            return Ok(member_tool_hint(&rest[0]));
+        };
+        let mut lookups = Vec::new();
+        for (verb, query) in &queries {
+            match Lookup::parse(verb, query) {
+                Ok(lookup) => lookups.push(lookup),
+                Err(forms) => {
+                    let miss = json!({"record":"miss","query":query,"next":forms});
+                    if json {
+                        println!("{}", evidence_record(miss));
+                    } else {
+                        println!("{}", miss_row(&miss));
+                    }
+                    return Ok(2);
+                }
+            }
         }
         if !c.need_dump() {
             return Ok(3);
         }
-        let p = c.provenance();
-        for record in c.evidence(verb, &rest[0], &p) {
-            evidence_print(record);
-        }
-        return Ok(0);
+        return Ok(match (json, verb.as_str()) {
+            (false, _) => print_lookups(&c, &lookups),
+            (true, "batch") => print_batch_json(&c, &lookups),
+            (true, _) => print_json(&c, &lookups[0]),
+        });
     }
-    if [
-        "class",
-        "instance",
-        "props",
-        "services",
-        "enum",
-        "enumitems",
-        "find",
-        "--check-overlay",
-        "--emit-globals",
-    ]
-    .contains(&verb)
+    if ["class", "enum", "find", "--check-overlay", "--emit-globals"].contains(&verb.as_str())
         && !c.need_dump()
+        || ["docs", "doc", "--emit-globals"].contains(&verb.as_str()) && !c.need_docs()
     {
         return Ok(3);
     }
-    if [
-        "library",
-        "ops",
-        "sample",
-        "docs",
-        "doc",
-        "code",
-        "--emit-globals",
-    ]
-    .contains(&verb)
-        && !c.need_docs()
-    {
-        return Ok(3);
-    }
-    let name = rest.first().map(String::as_str).unwrap_or("");
-    match verb {
-        "class" | "instance" | "props" => c.legacy_class(name, verb, all),
-        "services" => {
-            let mut names: Vec<_> = c
-                .classes()
-                .iter()
-                .filter(|v| contains(&v["Tags"], "Service"))
-                .map(|v| text(&v["Name"]))
-                .collect();
-            names.sort();
-            println!("{}", names.join(","));
+    match verb.as_str() {
+        "--sync" => return c.sync(),
+        "docs" => return Ok(c.docs(&names)),
+        "doc" => {
+            let complete = c.docs_text(&args);
+            println!("\n{}", c.source_row(&c.provenance()));
+            return Ok(if complete { 0 } else { 2 });
         }
-        "enum" | "enumitems" => c.enum_print(name, verb == "enumitems"),
-        "find" => c.find(rest, all),
-        "library" => c.library(name),
-        "ops" => {
-            let rows = c.ops(name);
-            if rows.is_empty() {
-                println!("miss|{name}|no math_operations");
-            } else {
-                for (o, a, b, r, src) in rows {
-                    println!(
-                        "{}|{}|{}|{}|{src}",
-                        field(&o),
-                        field(&a),
-                        field(&b),
-                        field(&r)
-                    );
-                }
+        "class" | "enum" | "find" => {
+            let p = c.provenance();
+            let rows = match verb.as_str() {
+                "class" => c.class_rows(&names, all, &p),
+                "enum" => c.enum_rows(&names),
+                _ => Some(c.find(&args)).filter(|rows| !rows.is_empty()),
+            };
+            let Some(mut rows) = rows else {
+                println!(
+                    "miss|{names}|no such name; harness api find <word> searches classes, members and enums"
+                );
+                return Ok(2);
+            };
+            let total = rows.len();
+            if verb == "find" {
+                rows.truncate(200);
             }
+            print_rows(&rows);
+            if rows.len() < total {
+                println!("note|200 of {total} names; add a word to narrow");
+            }
+            println!("{}", c.source_row(&p));
         }
-        "docs" => return Ok(c.docs(rest)),
-        "doc" => c.doc(name, false),
-        "code" => c.doc(name, true),
-        "sample" => c.sample(name)?,
         "--emit-globals" => {
-            let updates = rest
+            let updates = args
                 .iter()
                 .position(|x| x == "--updates")
-                .and_then(|i| rest.get(i + 1))
+                .and_then(|i| args.get(i + 1))
                 .map(String::as_str);
             c.globals(updates)?;
         }
@@ -1986,10 +2626,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
             }
             return Ok(if dead { 2 } else { 0 });
         }
-        _ => {
-            println!("miss|{verb}|unknown verb");
-            return Ok(2);
-        }
+        _ => unreachable!("every verb in USAGE is handled"),
     }
     Ok(0)
 }

@@ -1,3 +1,5 @@
+//! Script templates for new services, controllers, GUIs, updates, modules and scripts, created in
+//! Studio in one batch.
 use super::{frame, safe, BOILER};
 use anyhow::{ensure, Result};
 use schemars::JsonSchema;
@@ -33,11 +35,11 @@ pub(crate) enum BoilerplateKind {
     Update,
     DataModule,
     ToolHandler,
-    /// A ModuleScript replicated to all clients, under ReplicatedStorage/Modules.
+    /// A ModuleScript under ReplicatedStorage/Modules, or under `parent`.
     Module,
-    /// A shared-tree server Script under ServerScriptService.
+    /// A server Script under ServerScriptService, or under `parent`.
     ServerScript,
-    /// A shared-tree LocalScript under StarterPlayerScripts.
+    /// A LocalScript under StarterPlayerScripts, or under `parent`.
     ClientScript,
 }
 
@@ -51,6 +53,10 @@ impl BoilerplateKind {
                 | Self::ServerScript
                 | Self::ClientScript
         )
+    }
+
+    fn takes_parent(self) -> bool {
+        matches!(self, Self::Module | Self::ServerScript | Self::ClientScript)
     }
 
     /// Parent instance path and class in the Studio layout; a place uses its `PlaceServices`,
@@ -120,15 +126,28 @@ impl BoilerplateKind {
     }
 }
 
-fn validate(kind: BoilerplateKind, name: &str, place: Option<&str>) -> Result<()> {
+/// Where a script goes: the standard folder of its kind for shared code or one place, or an
+/// escaped instance path the caller names.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Placement<'a> {
+    pub(crate) place: Option<&'a str>,
+    pub(crate) parent: Option<&'a str>,
+}
+
+fn validate(kind: BoilerplateKind, name: &str, at: Placement) -> Result<()> {
     ensure!(safe(name) && name.len() <= 128 && !name.eq_ignore_ascii_case("init"),
         "name must be 1–128 ASCII letters and digits, starting with a letter. The module name init is reserved.");
     ensure!(
-        !(kind == BoilerplateKind::ServerScript && name.eq_ignore_ascii_case("Server")
+        at.parent.is_none() || kind.takes_parent(),
+        "parent goes with the module, server-script and client-script kinds only"
+    );
+    ensure!(
+        at.parent.is_some_and(|parent| parent != kind.studio_parent(None).0)
+            || !(kind == BoilerplateKind::ServerScript && name.eq_ignore_ascii_case("Server")
             || kind == BoilerplateKind::ClientScript && name.eq_ignore_ascii_case("Client")),
         "the project scaffold owns the Server and Client bootstrap scripts"
     );
-    if let Some(place) = place {
+    if let Some(place) = at.place {
         ensure!(
             safe(place) && place.len() <= 128,
             "place must be a name of up to 128 ASCII letters and digits starting with a letter"
@@ -148,12 +167,12 @@ pub(crate) fn plan_boilerplate_studio(
     set: &SourceSet,
     kind: BoilerplateKind,
     name: &str,
-    place: Option<&str>,
+    at: Placement,
     date: &str,
 ) -> Result<(Value, Vec<BatchEntry>)> {
-    validate(kind, name, place)?;
-    let (parent, class_name) = kind.studio_parent(place);
-    let path = crate::studio_write::child(parent, name);
+    validate(kind, name, at)?;
+    let (standard, class_name) = kind.studio_parent(at.place);
+    let path = crate::studio_write::child(at.parent.unwrap_or(standard), name);
     let source = kind.render(date);
     let mut writes = StudioWrites::new(set);
     if let Some(existing) = writes.read(&path)? {
@@ -168,16 +187,24 @@ pub(crate) fn plan_boilerplate_studio(
 }
 
 /// `write_boilerplate` with a Studio target: reads the place and commits one create batch.
+/// `parent` takes any container path.
 pub(crate) fn write_boilerplate_studio(
     target: &StudioTarget,
     kind: BoilerplateKind,
     name: &str,
     place: Option<&str>,
+    parent: Option<&str>,
 ) -> Result<Value> {
+    let parent = parent.map(crate::studio_write::container_path).transpose()?;
+    let at = Placement {
+        place,
+        parent: parent.as_deref(),
+    };
+    validate(kind, name, at)?;
     let mut rpc = target.connect()?;
-    let set = crate::studio_write::read_write_roots(&mut rpc)?;
+    let set = crate::studio_write::read_write_roots(&mut rpc, at.parent)?;
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let (result, batch) = plan_boilerplate_studio(&set, kind, name, place, &date)?;
+    let (result, batch) = plan_boilerplate_studio(&set, kind, name, at, &date)?;
     crate::studio_write::commit(&mut rpc, &batch)?;
     Ok(result)
 }
@@ -207,7 +234,11 @@ mod tests {
                 entry("ServerScriptService/PlaceServices/Queue", "return 1\n"),
             ],
         };
-        let plan = |kind, name, place| plan_boilerplate_studio(&set, kind, name, place, date);
+        let plan_at = |kind, name, at| plan_boilerplate_studio(&set, kind, name, at, date);
+        let plan = |kind, name, place| {
+            let parent = None;
+            plan_at(kind, name, Placement { place, parent })
+        };
         let (result, batch) = plan(BoilerplateKind::Service, "Inventory", None).unwrap();
         assert_eq!(result["path"], "ServerScriptService/Services/Inventory");
         assert_eq!(result["created"], true);
@@ -232,6 +263,22 @@ mod tests {
             .unwrap();
         assert!(error.to_string().contains("target exists"), "{error}");
         assert!(plan(BoilerplateKind::Module, "Units", Some("Lobby")).is_err());
+
+        let under = |kind, name, parent| {
+            let place = None;
+            plan_at(kind, name, Placement { place, parent: Some(parent) })
+        };
+        let (result, batch) =
+            under(BoilerplateKind::ClientScript, "Client", "ReplicatedStorage/Sword").unwrap();
+        assert_eq!(result["path"], "ReplicatedStorage/Sword/Client");
+        assert_eq!(batch[0].create.as_ref().unwrap().parent, "ReplicatedStorage/Sword");
+        for (kind, name, parent, cause) in [
+            (BoilerplateKind::Service, "Shop", "ServerStorage", "parent goes with"),
+            (BoilerplateKind::ServerScript, "Server", "ServerScriptService", "bootstrap"),
+        ] {
+            let error = under(kind, name, parent).err().unwrap();
+            assert!(error.to_string().contains(cause), "{error}");
+        }
     }
 
     #[test]
@@ -250,10 +297,12 @@ mod tests {
             )),
         };
         let result =
-            write_boilerplate_studio(&target, BoilerplateKind::Module, "Units", None).unwrap();
+            write_boilerplate_studio(&target, BoilerplateKind::Module, "Units", None, None)
+                .unwrap();
         assert_eq!(result["path"], "ReplicatedStorage/Modules/Units");
         let again =
-            write_boilerplate_studio(&target, BoilerplateKind::Module, "Units", None).unwrap();
+            write_boilerplate_studio(&target, BoilerplateKind::Module, "Units", None, None)
+                .unwrap();
         assert_eq!(again["created"], false);
         let value: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
         assert_eq!(value["scripts"][0]["source"], "const m = {}\n\nreturn m\n");

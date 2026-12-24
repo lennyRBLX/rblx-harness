@@ -1,9 +1,12 @@
 -- HRI: offline doubles for live singleton calls; not engine scheduling or access evidence.
-return function(Core, Bridge, commands)
+return function(Harness)
+	local commands = Harness.commands
 	local objects, threads = {}, {}
 	local methods = {}
+	-- No fixture here watches anything, so the bridge's teardown handler never runs.
+	local destroying = { Connect = function() end }
 	local function instance(class, name, parent)
-		local object = { class = class, ClassName = class, Name = name or class, Parent = parent, attrs = {} }
+		local object = { class = class, ClassName = class, Name = name or class, Parent = parent, attrs = {}, Destroying = destroying }
 		setmetatable(object, {
 			__index = function(self, key)
 				return methods[key] or self:FindFirstChild(key)
@@ -102,9 +105,11 @@ return function(Core, Bridge, commands)
 	function live:Broken()
 		error("broken on purpose", 0)
 	end
+	local engine, bridgeModules = { game = game, Instance = Instance }, {}
 	local function requireModule(module)
-		if module == root.PatchCore then
-			return Core
+		if module.Parent == root then
+			bridgeModules[module] = bridgeModules[module] or Harness.Load(module, engine, requireModule)
+			return bridgeModules[module]
 		end
 		assert(module == target, "unexpected require")
 		return live
@@ -120,10 +125,12 @@ return function(Core, Bridge, commands)
 		return task.spawn(callback)
 	end
 	function task.delay() end
-	Bridge(game, root.Runner, requireModule, function(value)
+	engine.task = task
+	function engine.typeof(value)
 		return type(value) == "table" and rawget(value, "class") and "Instance" or typeof(value)
-	end, task)
-	assert(commands.poll(game).Status == "Ready")
+	end
+	Harness.Load(root.Runner, engine, requireModule)
+	assert(commands.status(game).Status == "Ready")
 
 	-- A method call runs on the live table and changes its state.
 	live.Count = 3
@@ -144,11 +151,13 @@ return function(Core, Bridge, commands)
 	assert(shaped.Values["3"].Instance == "Shop" and shaped.Values["3"].ClassName == "ModuleScript")
 	print("HRI values pass")
 
-	-- A yielding call reports Running, and result collects it after it returns.
+	-- A yielding call reports Running, and its request ID collects it after it returns.
 	local slow = commands.slow(game)
 	assert(slow.Status == "Running", slow.Status)
+	local running = commands.status(game).RunningCalls
+	assert(#running == 1 and running[1] == slow.RequestId)
 	assert(coroutine.resume(threads[#threads]))
-	local collected = commands.result(game)
+	local collected = commands.collect(game)
 	assert(collected.Status == "Returned" and collected.Values["1"] == "done")
 	print("HRI running pass")
 

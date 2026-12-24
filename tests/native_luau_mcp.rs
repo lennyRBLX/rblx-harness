@@ -12,11 +12,11 @@ fn mcp_tools_are_studio_only_and_the_language_server_replaces_file_lookups() {
 
     // File lookups and the file type checker are gone; the lsp_* tools stand in for them.
     let expected = [
-        "api_access", "debug_console", "lsp_diagnostics", "lsp_edit", "lsp_inspect",
+        "api_access", "debug_console", "edit_script", "lsp_diagnostics", "lsp_edit", "lsp_inspect",
         "lsp_navigate", "lsp_symbols", "microprofiler_scopes", "microprofiler_snapshot",
-        "performance_audit", "profile_flamegraph", "profile_frames", "profile_memory",
-        "project_inspect", "script_hotspots", "studio_stats", "test_compare", "test_decode",
-        "write_boilerplate",
+        "profile_flamegraph", "profile_frames", "profile_memory",
+        "project_inspect", "read_script", "script_hotspots", "search_scripts", "studio_stats", "test_compare",
+        "test_decode", "write_boilerplate",
     ];
     assert_eq!(rblx_harness::docs::mcp_tool_names(), expected);
 
@@ -25,8 +25,8 @@ fn mcp_tools_are_studio_only_and_the_language_server_replaces_file_lookups() {
     assert_eq!(result["isError"], true, "{result}");
     assert!(result.to_string().contains("no-places"), "{result}");
 
-    // write_boilerplate and performance_audit read and write Studio only: an unreachable
-    // Studio is a named error, and nothing reaches the project.
+    // write_boilerplate writes to Studio only: an unreachable Studio is a named error, and
+    // nothing reaches the project.
     let studio = home.path().join("studio.sh");
     std::fs::write(&studio, "#!/bin/sh\nexit 1\n").unwrap();
     #[cfg(unix)]
@@ -36,12 +36,8 @@ fn mcp_tools_are_studio_only_and_the_language_server_replaces_file_lookups() {
     }
     let studio = studio.to_string_lossy().into_owned();
     let envs = [("ROBLOX_STUDIO_MCP", studio.as_str()), ("RBLX_HARNESS_TESTING", "1")];
-    for (tool, args) in [
-        ("write_boilerplate", json!({"kind": "module", "name": "Units", "studio_id": "absent"})),
-        ("performance_audit", json!({"studio_id": "absent", "paths": ["ReplicatedStorage/Units"]})),
-    ] {
-        let result = mcp::call_env(root, home.path(), &envs, tool, args);
-        assert_eq!(result["isError"], true, "{tool}: {result}");
-    }
+    let args = json!({"kind": "module", "name": "Units", "studio_id": "absent"});
+    let result = mcp::call_env(root, home.path(), &envs, "write_boilerplate", args);
+    assert_eq!(result["isError"], true, "{result}");
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
 }

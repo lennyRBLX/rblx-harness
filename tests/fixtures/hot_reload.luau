@@ -1,9 +1,13 @@
 -- HR1: Offline contract doubles, not engine scheduling/access evidence.
-return function(Core, Bridge, commands, coreSource, bridgeSource, oldSource, newSource)
+return function(Harness, input)
+	local Core, commands = Harness.Core, Harness.commands
+	local oldSource, newSource = input.old, input.new
 	local objects, deferred, timers = {}, {}, {}
 	local methods = {}
+	-- No fixture here watches anything, so the bridge's teardown handler never runs.
+	local destroying = { Connect = function() end }
 	local function instance(class, name, parent)
-		local object = {class = class, Name = name or class, Parent = parent, attrs = {}, Archivable = true}
+		local object = {class = class, Name = name or class, Parent = parent, attrs = {}, Destroying = destroying, Archivable = true}
 		setmetatable(object, {__index = function(self, key)
 			return methods[key] or self:FindFirstChild(key)
 		end})
@@ -81,12 +85,18 @@ return function(Core, Bridge, commands, coreSource, bridgeSource, oldSource, new
 	server = true
 	assert(commands.bootstrap(game, Instance).Status == "Booting")
 	local root = container:FindFirstChild("__HarnessHotReload_HR1")
-	assert(root.PatchCore.Source == coreSource and root.Runner.Source == bridgeSource)
+	for name, source in input.sources do
+		assert(type(name) ~= "string" or root[name].Source == source, name)
+	end
 	local exports = {Read = function() return "old" end, Removed = true}
 	local consumer, cached = exports, exports.Read
 	local failure, externalChange = false, false
+	local engine, bridgeModules = { game = game, Instance = Instance }, {}
 	local function requireModule(module)
-		if module == root.PatchCore then return Core end
+		if module.Parent == root then
+			bridgeModules[module] = bridgeModules[module] or Harness.Load(module, engine, requireModule)
+			return bridgeModules[module]
+		end
 		if module == target then return exports end
 		assert(module.Source == newSource)
 		if failure then error("candidate failure") end
@@ -109,18 +119,29 @@ return function(Core, Bridge, commands, coreSource, bridgeSource, oldSource, new
 		for _, timer in timers do timer() end
 		table.clear(timers)
 	end
-	Bridge(game, root.Runner, requireModule, function(value)
+	engine.task = task
+	function engine.typeof(value)
 		return type(value) == "table" and rawget(value, "class") and "Instance" or typeof(value)
-	end, task)
-	assert(commands.poll(game).Status == "Ready")
+	end
+	-- A booting bridge has no command handler; status reads its attributes instead.
+	assert(commands.bridge(game).Status == "Booting")
+	Harness.Load(root.Runner, engine, requireModule)
+	local idle = commands.bridge(game)
+	assert(idle.Status == "Ready" and idle.Session == "HR1" and idle.Side == "Server")
+	assert(#idle.Targets == 0 and not idle.Pending and not idle.Faulted)
 	local accepted = commands.patch(game)
 	assert(accepted.Accepted and consumer.Read() == "old")
 	assert(not pcall(commands.patch, game), "in-flight patch must refuse")
+	assert(commands.bridge(game).Pending)
 	flush()
 	local status = commands.status(game)
 	assert(status.Status == "Applied" and status.RequestId == accepted.RequestId and status.Revision == 1)
 	assert(consumer == exports and consumer.Read() == "new" and cached() == "old")
 	assert(consumer.Removed == nil and consumer.Added == 7 and target.Source == oldSource)
+	local patched = commands.bridge(game)
+	assert(#patched.Targets == 1 and patched.Targets[1].Path == target:GetFullName())
+	assert(patched.Targets[1].Mode == "Flat" and patched.Targets[1].Revision == 1)
+	assert(patched.Targets[1].CanUndo and patched.Targets[1].Source == nil)
 	assert(not pcall(commands.patch, game), "stale revision must refuse")
 	commands.undo(game)
 	flush()
@@ -158,13 +179,13 @@ return function(Core, Bridge, commands, coreSource, bridgeSource, oldSource, new
 	-- A new bridge has an independent session budget; timeout faults mutations.
 	local fresh = instance("Folder", "__HarnessHotReload_HR1", container)
 	fresh:SetAttribute("Session", "HR1")
-	instance("ModuleScript", "PatchCore", fresh)
+	for _, name in { "PatchCore", "Calls", "GuiTargets", "Watch" } do
+		instance("ModuleScript", name, fresh)
+	end
 	instance("BindableFunction", "Command", fresh)
 	local runner = instance("Script", "Runner", fresh)
 	root.Parent, root = nil, fresh
-	Bridge(game, runner, requireModule, function(value)
-		return type(value) == "table" and rawget(value, "class") and "Instance" or typeof(value)
-	end, task)
+	Harness.Load(runner, engine, requireModule)
 	failure, externalChange = false, true
 	commands.patch(game)
 	flush()
@@ -172,9 +193,10 @@ return function(Core, Bridge, commands, coreSource, bridgeSource, oldSource, new
 	exports.External, externalChange = nil, false
 	commands.patch(game)
 	for _, timer in timers do timer() end
-	assert(commands.status(game).Status == "TimedOut")
+	assert(commands.status(game).Status == "TimedOut" and commands.bridge(game).Faulted)
 	flush()
 	assert(not pcall(commands.patch, game) and consumer.Read() == "old")
 	fresh:SetAttribute("Session", "another-playtest")
-	assert(not pcall(commands.poll, game))
+	assert(not pcall(commands.bridge, game))
+	print("HR1 pass")
 end

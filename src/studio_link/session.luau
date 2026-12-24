@@ -1,14 +1,24 @@
--- Multi-client test sessions (shared.__HarnessSession holds the launch outcome in Edit):
--- `live` lists LIVE scripts and their Enabled flags, `flags` sets Enabled flags and restores
--- them on failure, `launch` starts ExecuteMultiplayerTestAsync in a spawned thread and
--- `launch_status` reads its outcome. In a test datamodel `players` counts players, `ping`
--- answers, `end` calls EndTest in a spawned thread and `wait` polls one attribute.
+-- Test sessions (shared.__HarnessSession holds the launch outcome in Edit): `live` lists LIVE
+-- scripts and their Enabled flags, `flags` sets Enabled flags and restores them on failure,
+-- `launch` starts a multiplayer test, or a Run without clients, in a spawned thread and
+-- `launch_status` reads its outcome. In a test datamodel `ping` names its side and players,
+-- `end` calls EndTest in a spawned thread and `wait` watches the done, error and progress
+-- attributes of one instance. In a client `network` sets, resets or reads the network
+-- conditions (shared.__HarnessNetwork holds the values from before the first change).
 local RunService = game:GetService("RunService")
 
 local function encode(value: any): string
 	return reply(HttpService:JSONEncode(value))
 end
 
+local NETWORK = {
+	"InboundNetworkMinDelayMs",
+	"InboundNetworkJitterMs",
+	"InboundNetworkLossPercent",
+	"OutboundNetworkMinDelayMs",
+	"OutboundNetworkJitterMs",
+	"OutboundNetworkLossPercent",
+}
 local LIVE_ROOTS = { "ServerScriptService", "StarterPlayer", "ReplicatedFirst", "StarterGui", "Workspace" }
 
 if Request.op == "live" then
@@ -65,17 +75,27 @@ elseif Request.op == "launch" then
 	local state = { Launch = "pending" }
 	shared.__HarnessSession = state
 	task.spawn(function()
-		local ok, result = pcall(StudioTestService.ExecuteMultiplayerTestAsync, StudioTestService, Request.clients, Request.args)
+		local ok, result
+		if Request.clients == 0 then
+			ok, result = pcall(StudioTestService.ExecuteRunModeAsync, StudioTestService, Request.args)
+		else
+			ok, result = pcall(StudioTestService.ExecuteMultiplayerTestAsync, StudioTestService, Request.clients, Request.args)
+		end
 		state.Launch = (if ok then "done " else "error ") .. tostring(result)
 	end)
 	return encode({ status = "launching" })
 elseif Request.op == "launch_status" then
 	local state = shared.__HarnessSession
 	return encode({ launch = if type(state) == "table" then state.Launch else nil })
-elseif Request.op == "players" then
-	return encode({ players = #game:GetService("Players"):GetPlayers(), server = RunService:IsServer() })
 elseif Request.op == "ping" then
-	return encode({ ok = true })
+	local Players = game:GetService("Players")
+	local player = Players.LocalPlayer
+	return encode({
+		running = RunService:IsRunning(),
+		server = RunService:IsServer(),
+		players = #Players:GetPlayers(),
+		player = if player then player.Name else nil,
+	})
 elseif Request.op == "end" then
 	local StudioTestService = game:GetService("StudioTestService")
 	task.spawn(function()
@@ -83,22 +103,61 @@ elseif Request.op == "end" then
 	end)
 	return encode({ status = "ending" })
 elseif Request.op == "wait" then
+	local function shown(value: any): any
+		local kind = type(value)
+		return if kind == "nil" or kind == "string" or kind == "boolean" or kind == "number" then value else tostring(value)
+	end
 	local deadline = os.clock() + Request.seconds
-	local seen = false
+	local status, progress = "missing", nil
 	repeat
 		local target = resolve(Request.path)
 		if target then
-			seen = true
+			status = "pending"
+			progress = target:GetAttribute(Request.progress)
+			local failure = target:GetAttribute(Request.error)
+			if failure ~= nil and failure ~= false and failure ~= "" then
+				return encode({ status = "error", error = shown(failure), progress = shown(progress) })
+			end
 			local value = target:GetAttribute(Request.attribute)
-			if value ~= nil then
-				local shown = if type(value) == "string" or type(value) == "boolean" or type(value) == "number"
-					then value
-					else tostring(value)
-				return encode({ status = "done", value = shown })
+			if value ~= nil and value ~= false then
+				return encode({ status = "done", value = shown(value), progress = shown(progress) })
+			end
+			if progress ~= nil and shown(progress) ~= Request.seen then
+				break
 			end
 		end
 		task.wait(0.25)
 	until os.clock() >= deadline
-	return encode({ status = if seen then "pending" else "missing" })
+	return encode({ status = status, progress = shown(progress) })
+elseif Request.op == "network" then
+	local network = settings().Network
+	local function read(): { [string]: number }
+		local values = {}
+		for _, name in NETWORK do
+			values[name] = network[name]
+		end
+		return values
+	end
+	local before = read()
+	local original = shared.__HarnessNetwork
+	if Request.set then
+		shared.__HarnessNetwork = original or before
+		for _, name in NETWORK do
+			network[name] = Request.set[name]
+		end
+	elseif Request.reset and original then
+		for _, name in NETWORK do
+			network[name] = original[name]
+		end
+		shared.__HarnessNetwork = nil
+	end
+	local player = game:GetService("Players").LocalPlayer
+	return encode({
+		before = before,
+		now = read(),
+		changed = original ~= nil,
+		player = player.Name,
+		ping_ms = player:GetNetworkPing() * 1000,
+	})
 end
 error("studio-session-op: unknown op " .. tostring(Request.op))

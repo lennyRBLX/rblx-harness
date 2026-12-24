@@ -37,6 +37,38 @@ call({ op = "diff", key = "small", reset = true, budget = 100000 })
 local overflow = call({ op = "diff", key = "small", budget = 120 })
 assert(overflow.overflow == true and overflow.added == nil, "overflow")
 
+-- An open draft is the script's text; its row holds the digest of the stored source.
+local shown = {}
+services.ScriptEditorService.GetEditorSource = function(_, target)
+	return shown[target] or target.Source
+end
+local before = call({ op = "diff", key = "k", ack = dup.gen, budget = 100000 })
+assert(count(before.drafts) == 0 and count(before.not_utf8) == 0, "no drafts")
+shown[server] = "print('draft')\n"
+local drafted = call({ op = "diff", key = "k", ack = before.gen, budget = 100000 })
+assert(count(drafted.changed) == 1 and drafted.changed[1] == "ServerScriptService/Server", "a draft is a change")
+assert(count(drafted.drafts) == 1 and drafted.drafts[1][1] == "ServerScriptService/Server", "draft path")
+local storedDigest = drafted.drafts[1][2]
+assert(string.match(storedDigest, "^fnv1a32:%x+:9$"), "stored digest " .. storedDigest)
+server.Source = "print(10)\n"
+local held = call({ op = "diff", key = "k", ack = drafted.gen, budget = 100000 })
+assert(count(held.changed) == 0, "a stored change under a draft leaves the text as it was")
+assert(held.drafts[1][2] ~= storedDigest, "the stored digest follows the source")
+shown[server] = nil
+local settled = call({ op = "diff", key = "k", ack = held.gen, budget = 100000 })
+assert(count(settled.drafts) == 0 and count(settled.changed) == 1, "a discarded draft shows the source")
+
+-- A script that is not UTF-8 is listed and closed, whether its source or its draft holds the bytes.
+server.Source = "print('\xff')\n"
+local broken = call({ op = "diff", key = "k", ack = settled.gen, budget = 100000 })
+assert(count(broken.not_utf8) == 1 and broken.not_utf8[1] == "ServerScriptService/Server", "not UTF-8")
+assert(count(broken.removed) == 1 and broken.removed[1] == "ServerScriptService/Server", "a broken script closes")
+local fresh = call({ op = "diff", key = "fresh", reset = true, budget = 100000 })
+assert(count(fresh.not_utf8) == 1, "a reset lists it too")
+shown[server] = "print(11)\n"
+local mended = call({ op = "diff", key = "k", ack = broken.gen, budget = 100000 })
+assert(count(mended.not_utf8) == 0 and count(mended.added) == 1 and count(mended.drafts) == 1, "a draft can mend it")
+
 call({ op = "drop", key = "k" })
 assert(call({ op = "diff", key = "k", budget = 100000 }).missing_key == true, "dropped")
 print("SYNC_OK")

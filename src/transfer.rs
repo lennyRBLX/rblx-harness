@@ -1,7 +1,8 @@
 //! `harness packages`: carry a harness package from `packages/` or `shared/test_support/` into a
-//! running Studio as a transient in-memory `.rbxm`. Nothing is written to disk, nothing is read
-//! back from Studio except counts and instance paths, and no asset is uploaded. `push --git`
-//! extracts one folder of a project commit to a temporary directory removed after the push.
+//! running Studio as a transient in-memory `.rbxm`, and remove pushed ones. Nothing is written to
+//! disk, nothing is read back from Studio except counts and instance paths, and no asset is
+//! uploaded. `push --git` extracts one folder of a project commit to a temporary directory
+//! removed after the push.
 use crate::source_digest::{digest, escape_segment};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
@@ -25,6 +26,16 @@ pub const CHUNK_LIMIT: usize = 4 * 1024 * 1024;
 const SOURCE_LIMIT: u64 = 64 * 1024 * 1024;
 const DEPTH_LIMIT: usize = 64;
 const TEST_SUPPORT: &str = "TestSupport";
+/// The set that runs Jest specs, named apart from its `jest` module.
+const JEST_SET: &str = "Jest";
+/// Source paths of the `Jest` set, in push order: `jest` and `JestGlobals` link into `_Index`.
+const JEST_PACKAGES: &[&str] = &[
+    "packages/ReplicatedStorage/Packages/_Index",
+    "packages/ReplicatedStorage/Packages/jest.luau",
+    "packages/ReplicatedStorage/Packages/JestGlobals.luau",
+    "packages/ReplicatedStorage/Packages/jest.config.luau",
+    "shared/test_support",
+];
 /// `packages/StarterPlayer` holds these containers one level below the service.
 const NESTED_SERVICES: &[&str] = &["StarterPlayer"];
 
@@ -224,6 +235,23 @@ pub fn resolve<'a>(packages: &'a [Package], query: &str) -> Result<&'a Package> 
                 .join(", ")
         ),
     }
+}
+
+/// The packages of the set named `query`, in push order, or none when `query` names no set.
+fn resolve_set<'a>(packages: &'a [Package], query: &str) -> Result<Option<Vec<&'a Package>>> {
+    if query != JEST_SET {
+        return Ok(None);
+    }
+    JEST_PACKAGES
+        .iter()
+        .map(|rel| {
+            packages
+                .iter()
+                .find(|p| p.rel == *rel)
+                .ok_or_else(|| anyhow!("the {JEST_SET} set needs {rel}, which this harness lacks"))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -866,6 +894,160 @@ pub fn push(transport: &mut dyn Transport, request: &PushRequest, built: &Built)
     Ok(result)
 }
 
+/// Finds every tagged root, resolves the request against them and unparents the chosen ones. A
+/// refusal names the cause and removes nothing. `TryBeginRecording` returns nil inside a connector
+/// call, whose own recording already makes the call one undo step.
+const REMOVE_BODY: &str = r#"
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local ChangeHistoryService = game:GetService("ChangeHistoryService")
+local Spec = HttpService:JSONDecode(__SPEC__)
+local PLACE_SERVICES = {
+	"Workspace", "Lighting", "MaterialService", "ReplicatedFirst", "ReplicatedStorage",
+	"ServerScriptService", "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer",
+	"Teams", "SoundService", "Chat", "TextChatService", "LocalizationService", "TestService",
+}
+
+local function Fail(Reason: string, Detail: any): string
+	return HttpService:JSONEncode({ status = "error", reason = Reason, detail = Detail })
+end
+
+if RunService:IsRunning() then
+	return Fail("not-edit", "Select stopped Edit")
+end
+
+local function ServiceOf(Name: string): Instance?
+	local Found, Service = pcall(game.GetService, game, Name)
+	return if Found then Service else nil
+end
+
+local Roots = {}
+local function Collect(Item: Instance)
+	for _, Child in Item:GetChildren() do
+		if Child:GetAttribute("HarnessPackage") ~= nil then
+			table.insert(Roots, Child)
+		elseif Child:GetAttribute("HarnessBackup") ~= true then
+			Collect(Child)
+		end
+	end
+end
+for _, Name in PLACE_SERVICES do
+	local Service = ServiceOf(Name)
+	if Service then
+		Collect(Service)
+	end
+end
+
+local function PlaceOf(Path: { string }?): Instance?
+	local Current = if Path and Path[1] then ServiceOf(Path[1]) else nil
+	for Index = 2, if Path then #Path else 0 do
+		Current = if Current then Current:FindFirstChild((Path :: { string })[Index]) else nil
+	end
+	return Current
+end
+
+local Chosen, Missing = {}, {}
+if Spec.all then
+	Chosen = Roots
+end
+for _, Target in Spec.targets do
+	local Place = PlaceOf(Target.parent)
+	local Found, Paths = {}, {}
+	for _, Root in Roots do
+		if Root:GetAttribute("HarnessPackage") == Target.name
+			and (not Target.exact or Root.Parent == Place) then
+			table.insert(Found, Root)
+			table.insert(Paths, Root:GetFullName())
+		end
+	end
+	if #Found > 1 then
+		return Fail("ambiguous", Paths)
+	elseif Found[1] then
+		table.insert(Chosen, Found[1])
+	else
+		local Untagged = if Place then Place:FindFirstChild(Target.name) else nil
+		if Untagged then
+			return Fail("untagged", Untagged:GetFullName())
+		end
+		table.insert(Missing, Target.name)
+	end
+end
+
+local Removed = {}
+for _, Root in Chosen do
+	local Scripts = if Root:IsA("LuaSourceContainer") then 1 else 0
+	for _, Descendant in Root:GetDescendants() do
+		if Descendant:IsA("LuaSourceContainer") then
+			Scripts += 1
+		end
+	end
+	table.insert(Removed, {
+		name = Root:GetAttribute("HarnessPackage"), path = Root:GetFullName(), scripts = Scripts,
+	})
+end
+
+local Began, Recording = pcall(ChangeHistoryService.TryBeginRecording, ChangeHistoryService, "HarnessPackageRemove")
+for _, Root in Chosen do
+	Root.Parent = nil
+end
+if Began and Recording then
+	pcall(ChangeHistoryService.FinishRecording, ChangeHistoryService, Recording, Enum.FinishRecordingOperation.Commit)
+end
+return HttpService:JSONEncode({ status = "removed", removed = Removed, missing = Missing })
+"#;
+
+/// One package to remove. `exact` looks only under `parent`; otherwise the tag is looked up in
+/// the whole place and `parent` only says where an untagged copy would sit.
+pub struct RemoveTarget {
+    pub name: String,
+    pub parent: Vec<String>,
+    pub exact: bool,
+}
+
+/// Remove the tagged roots `targets` names, or every tagged root when `all` is set, in one call.
+/// Returns the removed roots and the names no root carries. A refused request removes nothing.
+pub fn remove(
+    transport: &mut dyn Transport,
+    targets: &[RemoveTarget],
+    all: bool,
+) -> Result<Value> {
+    let targets: Vec<Value> = targets
+        .iter()
+        .map(|t| json!({"name": t.name, "parent": t.parent, "exact": t.exact}))
+        .collect();
+    let spec = serde_json::to_string(&json!({"targets": targets, "all": all}))?;
+    let reply = transport
+        .execute(&REMOVE_BODY.replace("__SPEC__", &long_string(&spec)))
+        .context("the removal has an unknown outcome; inspect the place before retrying")?;
+    let result = json_in(&reply).ok_or_else(|| {
+        anyhow!(
+            "remove returned no result: {}",
+            reply.chars().take(200).collect::<String>()
+        )
+    })?;
+    if result["status"] == "removed" {
+        return Ok(result);
+    }
+    let detail = &result["detail"];
+    match result["reason"].as_str().unwrap_or("unknown") {
+        "untagged" => bail!(
+            "{} does not carry this package's HarnessPackage attribute",
+            detail.as_str().unwrap_or("")
+        ),
+        "ambiguous" => bail!(
+            "several roots carry this package; pass --parent: {}",
+            detail
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        reason => bail!("{reason} {detail}"),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Studio adapter. Keep Studio access behind these two functions so the client can move.
 
@@ -889,7 +1071,7 @@ fn studio_transport(mcp_cmd: Option<&str>, studio_id: &str) -> Result<StudioTran
         .ok_or_else(|| anyhow!("studio_id is not in the current Studio list"))?;
     ensure!(
         studio["mode"] != "Play",
-        "Stop the playtest; packages push needs stopped Edit"
+        "Stop the playtest; packages push and remove need stopped Edit"
     );
     crate::studio_link::check_writable(studio)?;
     Ok(StudioTransport {
@@ -904,7 +1086,8 @@ fn studio_transport(mcp_cmd: Option<&str>, studio_id: &str) -> Result<StudioTran
 #[derive(Parser)]
 #[command(name = "packages push")]
 struct PushArgs {
-    /// Package name, harness-relative path, or TestSupport.
+    /// Package name, harness-relative path, TestSupport, or Jest for TestSupport and the bundled
+    /// Jest packages.
     name: Option<String>,
     /// Push every package and TestSupport to its default parent.
     #[arg(long)]
@@ -923,6 +1106,24 @@ struct PushArgs {
     /// repository, as `git show <rev>:<dir>` names it. Needs --parent.
     #[arg(long, conflicts_with = "all", requires = "parent")]
     git: Option<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "packages remove")]
+struct RemoveArgs {
+    /// Package name or harness-relative path, or Jest for the whole set.
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    name: Option<String>,
+    /// Remove every root that carries the HarnessPackage attribute.
+    #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    studio_id: String,
+    /// Instance path of the package's parent, when several roots carry its name.
+    #[arg(long, conflicts_with = "all")]
+    parent: Option<String>,
+    #[arg(long)]
+    mcp_cmd: Option<String>,
 }
 
 fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -1028,7 +1229,8 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     match args.first().and_then(|a| a.to_str()) {
         Some("list") => {
             ensure!(args.len() == 1, "usage: harness packages list");
-            for package in discover(&crate::gates::harness_root())? {
+            let packages = discover(&crate::gates::harness_root())?;
+            for package in &packages {
                 println!(
                     "{}|{}|{}",
                     package.name,
@@ -1036,9 +1238,14 @@ pub fn run(args: &[OsString]) -> Result<i32> {
                     package.parent.join(".")
                 );
             }
+            if let Some(set) = resolve_set(&packages, JEST_SET)? {
+                let names: Vec<_> = set.iter().map(|p| p.name.as_str()).collect();
+                println!("{JEST_SET}|set|{}", names.join(","));
+            }
             Ok(0)
         }
         Some("push") => run_push(&args[1..]),
+        Some("remove") => run_remove(&args[1..]),
         Some("record") => crate::packages::run_record(&args[1..]),
         Some("status") => crate::packages::run_status(&args[1..]),
         _ => {
@@ -1083,7 +1290,13 @@ fn run_push(args: &[OsString]) -> Result<i32> {
         None => (discover(&harness)?, revision(&harness)),
     };
     let selected: Vec<&Package> = match (&a.name, &a.git) {
-        (Some(name), None) => vec![resolve(&packages, name)?],
+        (Some(name), None) => match resolve_set(&packages, name)? {
+            Some(set) => {
+                ensure!(a.parent.is_none(), "--parent applies to one package, not a set");
+                set
+            }
+            None => vec![resolve(&packages, name)?],
+        },
         _ => packages.iter().collect(),
     };
     let parent = a.parent.as_deref().map(parse_parent).transpose()?;
@@ -1123,6 +1336,71 @@ fn run_push(args: &[OsString]) -> Result<i32> {
         }
     }
     Ok(if failed == 0 { 0 } else { 2 })
+}
+
+fn run_remove(args: &[OsString]) -> Result<i32> {
+    let mut argv = vec![OsString::from("packages remove")];
+    argv.extend_from_slice(args);
+    let a = match RemoveArgs::try_parse_from(argv) {
+        Ok(v) => v,
+        Err(e) => {
+            e.print()?;
+            return Ok(if e.use_stderr() { 2 } else { 0 });
+        }
+    };
+    let packages = discover(&crate::gates::harness_root())?;
+    let parent = a.parent.as_deref().map(parse_parent).transpose()?;
+    let targets: Vec<RemoveTarget> = match &a.name {
+        None => Vec::new(),
+        Some(name) => match resolve_set(&packages, name)? {
+            Some(set) => {
+                ensure!(parent.is_none(), "--parent applies to one package, not a set");
+                set.into_iter()
+                    .map(|p| RemoveTarget {
+                        name: p.name.clone(),
+                        parent: p.parent.clone(),
+                        exact: true,
+                    })
+                    .collect()
+            }
+            // A `push --git` root carries a name this harness does not list.
+            None => {
+                let known = resolve(&packages, name).ok();
+                vec![RemoveTarget {
+                    name: known.map_or(name, |p| &p.name).clone(),
+                    exact: parent.is_some(),
+                    parent: parent
+                        .or_else(|| known.map(|p| p.parent.clone()))
+                        .unwrap_or_default(),
+                }]
+            }
+        },
+    };
+    let mut transport = studio_transport(a.mcp_cmd.as_deref(), &a.studio_id)?;
+    let result = match remove(&mut transport, &targets, a.all) {
+        Ok(result) => result,
+        Err(error) => {
+            println!("packages-remove|FAILED|{error:#}");
+            return Ok(2);
+        }
+    };
+    let removed = result["removed"].as_array().map_or(&[][..], Vec::as_slice);
+    for root in removed {
+        println!(
+            "packages-remove|REMOVED|{}|{}|scripts={}",
+            root["name"].as_str().unwrap_or(""),
+            root["path"].as_str().unwrap_or(""),
+            root["scripts"]
+        );
+    }
+    for name in result["missing"].as_array().into_iter().flatten() {
+        println!("packages-remove|MISSING|{}", name.as_str().unwrap_or(""));
+    }
+    if removed.is_empty() {
+        println!("packages-remove|NONE|no root carries the HarnessPackage attribute asked for");
+        return Ok(2);
+    }
+    Ok(0)
 }
 
 #[cfg(test)]
