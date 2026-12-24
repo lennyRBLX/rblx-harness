@@ -1,7 +1,8 @@
 //! `studio screen`: the Mac's lock state, pictures of a Studio view or built-in window, and
 //! clicks and key presses. Everything but the lock reading goes through the Studio connector,
-//! so it works without focusing Studio. Every reply carries the lock state, and input holds the
-//! drive lease first.
+//! so it works without focusing Studio. Pictures and input wake the display first: Studio draws
+//! nothing while it sleeps, and holds input until it wakes. Every reply carries the lock state,
+//! and input holds the drive lease first.
 use super::{unescape_segment, StudioRpc};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
@@ -14,10 +15,16 @@ use std::{
     io::Write,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
 };
 
 /// Seconds a Studio connector call may take.
 const CALL_SECONDS: u64 = 30;
+/// Longest wait for the lock to clear once the display wakes. A password lock stays.
+const WAKE_WAIT: Duration = Duration::from_secs(4);
+/// Time Studio needs to draw again after the display wakes.
+const DRAW_WAIT: Duration = Duration::from_secs(1);
 /// Normalized fragments of the names of built-in windows that show script text.
 const SCRIPT_WINDOWS: &[&str] = &[
     "script", "find", "replace", "breakpoint", "callstack", "watch", "debug", "snippet",
@@ -108,6 +115,8 @@ struct Target {
     #[arg(long, hide = true)]
     lock_cmd: Option<String>,
     #[arg(long, hide = true)]
+    wake_cmd: Option<String>,
+    #[arg(long, hide = true)]
     mcp_cmd: Option<String>,
 }
 
@@ -145,6 +154,40 @@ fn lock_state(cmd: Option<&str>) -> &'static str {
     }
     let locked = Regex::new(r"<key>CGSSessionScreenIsLocked</key>\s*<true/>").unwrap();
     if locked.is_match(&text) { "locked" } else { "unlocked" }
+}
+
+/// Wakes the display, keeps it awake until this process exits and returns the lock state after.
+/// It enters no password, so a screen locked with one stays locked.
+fn wake_display(target: &Target) -> &'static str {
+    let lock = target.lock_cmd.as_deref();
+    let before = lock_state(lock);
+    let pid = std::process::id().to_string();
+    let argv = match target.wake_cmd.as_deref().map(shell_words::split) {
+        Some(Ok(argv)) if !argv.is_empty() => argv,
+        Some(_) => return before,
+        None => ["caffeinate", "-d", "-u", "-w", &pid].map(String::from).to_vec(),
+    };
+    let child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return before };
+    if before != "locked" {
+        return before;
+    }
+    let end = Instant::now() + WAKE_WAIT;
+    let mut state = before;
+    while state == "locked" && Instant::now() < end {
+        if matches!(child.try_wait(), Ok(Some(status)) if !status.success()) {
+            return state;
+        }
+        sleep(Duration::from_millis(250));
+        state = lock_state(lock);
+    }
+    sleep(DRAW_WAIT);
+    state
 }
 
 /// A project-relative picture path inside a dot folder, with one of `extensions`.
@@ -493,14 +536,13 @@ pub fn run(args: &[OsString]) -> Result<i32> {
             if screen == "unknown" { 3 } else { 0 }
         }
         Action::Capture { target, out } => {
-            finish(lock_state(target.lock_cmd.as_deref()), false, capture(target, out))
+            finish(wake_display(target), false, capture(target, out))
         }
         Action::Click { target, lease, path, x, y } => {
-            let outcome = click(target, lease, path.as_deref(), *x, *y);
-            finish(lock_state(target.lock_cmd.as_deref()), true, outcome)
+            finish(wake_display(target), true, click(target, lease, path.as_deref(), *x, *y))
         }
         Action::Press { target, lease, key } => {
-            finish(lock_state(target.lock_cmd.as_deref()), true, press(target, lease, key))
+            finish(wake_display(target), true, press(target, lease, key))
         }
     })
 }

@@ -502,7 +502,8 @@ See the [shared tool rules](shared/CORE.md#tools).
 | `… press --studio-id <id> --side Client --key <KeyCode>` | Press and release one key in a running client |
 
 - Studio can stay in the background. Each reply is one JSON line with `screen`: `locked`, `unlocked`, or `unknown` when the console session cannot be read. Exit 2 means refused, 3 means Studio is unavailable.
-- Locked: client view and built-in window captures work. Clicks and key presses are measured only unlocked; a locked reply carries a `note` to read the effect back. `sent` means the connector accepted the input.
+- Pictures, clicks and key presses wake the display first and hold it awake for the call. While it sleeps, Studio draws nothing and keeps input until it wakes. On a Mac that asks for no password after sleep, waking also clears `locked`.
+- A password lock stays: captures work once the display is awake, but clicks and key presses are unmeasured. That reply carries a `note` to read the effect back. `sent` means the connector accepted the input.
 - Real screen only, named in `needs_real_screen`: a test server's view, input to the Edit view, typing in a window, native windows such as Properties and Output, and dialogs.
 - Pictures go in a dot folder of the project. `--out` replaces an existing file.
 - `--window` matches a window or plugin name, such as `Explorer`, `AssetManager` or `MaterialManager`. The window must be open. Windows that show script text and installed plugins' windows are refused. During Play, windows owned by the Edit datamodel are refused, because they draw blank.

@@ -90,9 +90,13 @@ impl Fake {
         (output.status.code().unwrap_or(-1), value, text)
     }
 
-    /// Runs one `studio screen` action on the fake Studio with the faked lock reading.
+    /// Runs one `studio screen` action on the fake Studio with the faked lock reading, which no
+    /// wake clears.
     fn screen(&self, args: &[&str]) -> (i32, Value, String) {
-        let lock = lock_cmd(self.lock);
+        self.screen_waking(args, &lock_cmd(self.lock), "/usr/bin/false")
+    }
+
+    fn screen_waking(&self, args: &[&str], lock: &str, wake: &str) -> (i32, Value, String) {
         let studio = format!(
             "/usr/bin/python3 '{}' '{}'",
             fixture("fake_studio.py").display(),
@@ -100,7 +104,7 @@ impl Fake {
         );
         let mut all = vec!["studio", "screen"];
         all.extend_from_slice(args);
-        all.extend_from_slice(&["--studio-id", "fake", "--mcp-cmd", &studio, "--lock-cmd", &lock]);
+        all.extend_from_slice(&["--studio-id", "fake", "--mcp-cmd", &studio, "--lock-cmd", lock, "--wake-cmd", wake]);
         self.harness(&all)
     }
 }
@@ -168,6 +172,28 @@ fn studio_screen_capture_saves_one_picture_in_a_dot_folder() {
     }
     assert_eq!(files(&fake.project()), [out]);
     assert_eq!(fake.sent("screen_capture").len(), 1, "a refused path reached Studio");
+}
+
+#[test]
+fn studio_screen_wakes_the_display_before_pictures_and_input() {
+    let fake = Fake::new("Play", "locked");
+    let reading = fake.dir.path().join("lock.plist");
+    let lock = format!("/bin/cat '{}'", reading.display());
+    let wake = format!("/bin/cp '{}' '{}'", fixture("unlocked.plist").display(), reading.display());
+    for args in [
+        &["capture", "--side", "Client", "--out", ".harness/captures/view.jpg"][..],
+        &["click", "--side", "Client", "--x", "5", "--y", "5", "--owner", "mine"],
+        &["press", "--side", "Client", "--key", "K", "--owner", "mine"],
+    ] {
+        // The display sleeps, and waking it clears the lock.
+        fs::copy(fixture("locked.plist"), &reading).unwrap();
+        let (code, reply, text) = fake.screen_waking(args, &lock, &wake);
+        assert_eq!((code, &reply["screen"], &reply["note"]), (0, &json!("unlocked"), &Value::Null), "{text}");
+    }
+    // A lock that stays is reported with the input it took.
+    let (code, reply, text) = fake.screen(&["press", "--side", "Client", "--key", "K", "--owner", "mine"]);
+    assert_eq!((code, &reply["screen"]), (0, &json!("locked")), "{text}");
+    assert!(reply["note"].is_string(), "{text}");
 }
 
 #[test]
