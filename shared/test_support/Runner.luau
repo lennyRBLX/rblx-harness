@@ -38,20 +38,24 @@ const m = {}
 
 -- privates
 
-local function bound(maximum: number, value: number?, default: number?): number
+local function bound(name: string, maximum: number, value: number?, default: number?): number
 	const chosen = if value == nil then default else value
-	assert(
-		type(chosen) == "number" and chosen == chosen and chosen > 0 and chosen <= maximum,
-		"invalid bound"
-	)
-	return chosen
+	const valid = type(chosen) == "number" and chosen > 0 and chosen <= maximum
+	if not valid then
+		error(`{name} must be a number above 0 and at most {maximum}, not {chosen}`, 2)
+	end
+
+	return chosen :: number
 end
 
-local function identity(id: any): string
+local function identity(name: string, id: any): string
 	const valid = type(id) == "string"
 		and #id <= TOKEN_LIMIT
 		and string.match(id, "^[%w_%.:/%-]+$")
-	assert(valid, "invalid identity")
+	if not valid then
+		error(`{name} must be 1 to {TOKEN_LIMIT} letters, digits or _ . : / -, not "{id}"`, 2)
+	end
+
 	return id
 end
 
@@ -156,11 +160,11 @@ end
 -- run is collected or its collection window ends.
 local function runAsync(given: Instance | string, spec: any): any
 	const side = if RunService:IsServer() then "SERVER" else "CLIENT"
-	const timeout = bound(600, spec.timeout, 60)
-	const readyTimeout = bound(600, spec.readyTimeout, 30)
-	const collectionTimeout = bound(300, spec.collectionTimeout, 30)
-	const cleanupTimeout = bound(30, spec.cleanupTimeout, 5)
-	const spikeLimit = bound(256, spec.spikeLimit, 128)
+	const timeout = bound("timeout", 600, spec.timeout, 60)
+	const readyTimeout = bound("readyTimeout", 600, spec.readyTimeout, 30)
+	const collectionTimeout = bound("collectionTimeout", 300, spec.collectionTimeout, 30)
+	const cleanupTimeout = bound("cleanupTimeout", 30, spec.cleanupTimeout, 5)
+	const spikeLimit = bound("spikeLimit", 256, spec.spikeLimit, 128)
 	assert(spikeLimit % 1 == 0, "integer spike limit required")
 	const alone = type(given) == "string"
 	const driver = if alone then makeFolder(given) else given
@@ -475,7 +479,8 @@ local function runAsync(given: Instance | string, spec: any): any
 	-- counts as one check when its case, or else the workload, ends.
 	function context:series(id: string, limit: number): any
 		assert(#series < SERIES_LIMIT, "series limit")
-		const entry = { id = identity(id), limit = limit, count = 0, worst = nil, text = nil }
+		const name = identity("series id", id)
+		const entry = { id = name, limit = limit, count = 0, worst = nil, text = nil }
 		table.insert(series, entry)
 		return entry
 	end
@@ -507,7 +512,8 @@ local function runAsync(given: Instance | string, spec: any): any
 	function context:case(id: string, options: any, body: (any) -> ()): string
 		assert(not open, "cases cannot nest")
 		assert(#result.cases < CASE_LIMIT, "case limit")
-		const target = if options.frameRate then bound(1000, options.frameRate) else nil
+		const rate = options.frameRate
+		const target = if rate then bound("frameRate", 1000, rate) else nil
 		const now = os.clock()
 		if not tracking then
 			tracking = true
@@ -516,9 +522,9 @@ local function runAsync(given: Instance | string, spec: any): any
 
 		publish(PROGRESS_ATTRIBUTE, id)
 		open = {
-			id = identity(id),
+			id = identity("case id", id),
 			target = target,
-			tolerance = if target then bound(1000, options.tolerance) else nil,
+			tolerance = if target then bound("tolerance", 1000, options.tolerance) else nil,
 			passed = 0,
 			failed = 0,
 			firstSeries = #series + 1,
@@ -553,10 +559,10 @@ local function runAsync(given: Instance | string, spec: any): any
 			kind == "script" or kind == "scheduling" or kind == "setup" or kind == "teardown",
 			"unsupported timing kind"
 		)
-		const threshold = math.floor(bound(600000, thresholdMs) * 1000 + 0.5)
+		const threshold = math.floor(bound("thresholdMs", 600000, thresholdMs) * 1000 + 0.5)
 		assert(threshold > 0, "threshold below precision")
 		assert(
-			operations == nil or bound(OPERATION_LIMIT, operations) % 1 == 0,
+			operations == nil or bound("operations", OPERATION_LIMIT, operations) % 1 == 0,
 			"operations must be a whole number"
 		)
 		for _, existing in result.metrics do
@@ -647,9 +653,9 @@ local function runAsync(given: Instance | string, spec: any): any
 			setAttribute(driver, WORKLOAD_ATTRIBUTE, "running")
 			local capture = nil
 			if spec.capture then
-				const seconds = bound(5, spec.capture.seconds, 0.5)
+				const seconds = bound("capture.seconds", 5, spec.capture.seconds, 0.5)
 				assert(seconds >= 0.05, "profiler window must be at least 0.05 seconds")
-				const frames = bound(256, spec.capture.frames, 32)
+				const frames = bound("capture.frames", 256, spec.capture.frames, 32)
 				assert(frames % 1 == 0, "profiler frame limit must be a whole number")
 				capture = MicroProfilerCapture.Stage(driver, run)
 				setAttribute(driver, PROFILER_ATTRIBUTE, "capturing")

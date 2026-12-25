@@ -548,6 +548,11 @@ fn missing_path() {
     assert_eq!(code, Some(0), "{text}");
     assert_eq!(report["paths"], json!([live, main]), "{text}");
 
+    // A container stands for the scripts under it.
+    let (code, report, text) = f.check(&["--path", "ServerScriptService.Tests"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(report["paths"], json!([live]), "{text}");
+
     // The language-server tools share the grammar.
     let (code, diagnostics, text) = f.run(
         &[

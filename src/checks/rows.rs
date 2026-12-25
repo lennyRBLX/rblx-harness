@@ -103,6 +103,13 @@ pub(super) fn rows(report: &Value) -> Vec<Row> {
                 finding: false,
             });
         }
+        if let Some(note) = family["note"].as_str() {
+            rows.push(Row {
+                text: format!("{}: {note}", text(&family["family"])),
+                once: Some(note.to_string()),
+                finding: false,
+            });
+        }
     }
     rows
 }

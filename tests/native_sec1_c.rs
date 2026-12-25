@@ -555,6 +555,57 @@ fn studio_session_reports_the_log_of_a_lost_client() {
     assert_eq!(lost.as_array().unwrap().len(), 2, "{text}");
 }
 
+#[test]
+fn studio_session_recovers_a_dead_test_and_turns_live_scripts_off() {
+    let (fake, _broker) = session_fake();
+    let tag = fake.tag(100);
+    let other = "ServerScriptService/Tests/LIVE.Other";
+    // The tag may stand alone. A second agent cannot start or end the test while it runs.
+    let start = ["studio", "session", "start", &tag, "--clients", "1", "--timeout", "5", "--settle", "0"];
+    let (code, out, text) = fake.run_with(&start, &["--enable", "Wall"]);
+    assert_eq!((code, &out["left_on"][0]), (0, &json!(other)), "{text}");
+    let end = ["studio", "session", "end", &tag];
+    let (code, out, text) = fake.run_with(&end, &["--owner", "someone"]);
+    assert_eq!((code, &out["cause"]), (2, &json!("other-owner")), "{text}");
+
+    // The test's windows close without `end`: the next start puts its flags back first.
+    fake.edit(|s| s["test_windows"] = json!([]));
+    let (code, out, text) = fake.run(&start);
+    assert_eq!((code, &out["recovered"]["live"]), (0, &json!("LIVE.Wall")), "{text}");
+    assert!(!enabled(&fake, "ServerScriptService/Tests/LIVE.Wall"));
+    let (code, out, text) = fake.run_with(&end, &["--live-off"]);
+    assert_eq!((code, &out["status"], &out["turned_off"][0]), (0, &json!("ended"), &json!(other)), "{text}");
+    assert!(!enabled(&fake, other));
+}
+
+#[test]
+fn studio_session_relaunches_an_empty_end_and_names_a_lapsed_sign_in() {
+    let (fake, _broker) = session_fake();
+    let log = fake.dir.path().join("0.751.0_Studio_edit_last.log").display().to_string();
+    let line = "2026-12-25T22:17:00.1Z,1.1,1f0,6,Error [FLog::TeamTestWorkflowManager] Error on checking Team Server Status: HTTP 401\n";
+    let listing = PS.replace("RobloxCrashHandler --studioPid 100", &format!(
+        "RobloxCrashHandler --studioPid 100 --attachment=attachment_0.751.0_Studio_edit_last.log={log} --x"));
+    fs::write(fake.listing(), listing).unwrap();
+    // A refusal from before the start says nothing about it.
+    fs::write(&log, line).unwrap();
+    fake.edit(|s| s["launch_plan"] = json!(["nil", "ok", "nil"]));
+    let tag = fake.tag(100);
+    let ps = proc_cmd(&fake.listing(), None);
+    let kill = proc_cmd(&fake.listing(), Some(&fake.state));
+    let start = || {
+        fake.run(&["studio", "session", "start", "--tag", &tag, "--clients", "1", "--timeout", "5",
+                   "--settle", "0", "--ps-cmd", &ps, "--kill-cmd", &kill])
+    };
+    let (code, out, text) = start();
+    assert_eq!((code, &out["status"], &out["attempt"]), (0, &json!("running"), &json!(2)), "{text}");
+    assert_eq!(fake.run(&["studio", "session", "end", "--tag", &tag]).0, 0);
+
+    fake.edit(|s| s["launch_logs"] = json!({log.as_str(): line}));
+    let (code, out, text) = start();
+    assert_eq!((code, &out["status"]), (2, &json!("signed-out")), "{text}");
+    assert_eq!(fake.state()["launches"], 3, "launched again without a sign-in");
+}
+
 /// An Edit Studio opened by hand, its test server and two clients whose windows share a title.
 const WINDOWS_PS: &str = "  100 Wed Dec 23 13:39:54 2026     10:15:36 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n\
   101 Wed Dec 23 23:40:01 2026        15:30 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio -editpid 100 -placeId 7 -task StartServer\n\

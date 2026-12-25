@@ -152,7 +152,8 @@ enum Side {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TestDecode {
-    /// Project-relative saved Studio log, UTF-8, up to 8 MiB.
+    /// Project-relative saved Studio log, UTF-8, up to 8 MiB, or the saved result of
+    /// `harness studio output`.
     path: String,
     /// Side that printed the run.
     side: Side,
@@ -308,7 +309,7 @@ impl Harness {
             };
             let mut collector =
                 buffer::Collector::new(Some((side.into(), input.script, input.run)));
-            collector.feed(&fs::read_to_string(file)?);
+            collector.feed(&buffer::saved_console(fs::read_to_string(file)?)?);
             let records = collector
                 .finish()
                 .map_err(|e| match e.to_string().as_str() {

@@ -10,7 +10,7 @@ use std::{
     io::Read,
     path::{Component, Path, PathBuf},
     process::Command,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Parser)]
@@ -42,6 +42,9 @@ struct Args {
     pid: Option<i64>,
     #[arg(long, default_value_t = 300)]
     ttl: i64,
+    /// Seconds to wait in line for a busy drive scope, first come first served.
+    #[arg(long, default_value_t = 0, requires = "drive")]
+    wait: u64,
     #[arg(long)]
     overlap: bool,
     #[arg(long, default_value = "HEAD")]
@@ -132,6 +135,33 @@ fn purge_expired_drive(tx: &Connection, rows: &mut Vec<Lease>, now: f64) -> Resu
         }
     }
     rows.retain(|lease| !(lease.paths == [DRIVE] && lease.expires <= now));
+    Ok(())
+}
+
+/// Longest `--wait` in seconds, and how often a waiter looks again.
+const WAIT_MAX: u64 = 3600;
+const WAIT_POLL: Duration = Duration::from_secs(1);
+/// Seconds after its last look that a waiter loses its place in the drive line.
+const WAITER_TTL: f64 = 15.0;
+
+/// The owners in line for the drive scope, first come first.
+fn drive_line(tx: &Connection, now: f64) -> Result<Vec<String>> {
+    tx.execute("DELETE FROM drive_waiters WHERE seen<?", [now - WAITER_TTL])?;
+    let mut stmt = tx.prepare("SELECT owner FROM drive_waiters ORDER BY id")?;
+    let owners = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(owners)
+}
+
+/// Keeps `owner`'s place in the drive line, or with `stay` false gives it up.
+fn stand_in_line(tx: &Connection, owner: &str, stay: bool, now: f64) -> Result<()> {
+    if stay {
+        tx.execute(
+            "INSERT INTO drive_waiters (owner,seen) VALUES (?,?) ON CONFLICT(owner) DO UPDATE SET seen=excluded.seen",
+            params![owner, now],
+        )?;
+    } else {
+        tx.execute("DELETE FROM drive_waiters WHERE owner=?", [owner])?;
+    }
     Ok(())
 }
 
@@ -241,7 +271,8 @@ fn overlaps(a: &[String], b: &[String]) -> bool {
         })
     })
 }
-fn alive(pid: i64) -> bool {
+/// Whether the process `pid` runs.
+pub(crate) fn alive(pid: i64) -> bool {
     if !(1..(1i64 << 31)).contains(&pid) {
         return true;
     }
@@ -269,6 +300,7 @@ struct Lease {
 /// Every store's leases on Studio places, so that they conflict across projects.
 const SHARED: &str = "shared.studio_leases";
 const TABLES: &str = "CREATE TABLE IF NOT EXISTS leases (lease INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT UNIQUE NOT NULL, parent TEXT, worktree TEXT NOT NULL, paths TEXT NOT NULL, pid INTEGER, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS drive_waiters (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT UNIQUE NOT NULL, seen REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS shared.studio_leases (store TEXT NOT NULL, lease INTEGER NOT NULL, owner TEXT NOT NULL, parent TEXT, worktree TEXT NOT NULL, paths TEXT NOT NULL, pid INTEGER, expires REAL NOT NULL, PRIMARY KEY (store, lease));";
 
 fn cache_dir() -> Result<PathBuf> {
@@ -526,12 +558,12 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
             identity(p)?;
         }
     }
+    ensure!(
+        (30..=3600).contains(&args.ttl),
+        "--ttl must be 30 to 3600 seconds"
+    );
     if args.action == "begin" {
         ensure!(owner != args.parent, "--parent must differ from --owner");
-        ensure!(
-            (30..=3600).contains(&args.ttl),
-            "--ttl must be 30 to 3600 seconds"
-        );
         if let Some(p) = args.pid {
             ensure!(
                 (1..(1i64 << 31)).contains(&p) && alive(p),
@@ -549,11 +581,17 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
     let root = root.to_string_lossy();
     let now = now();
     purge_expired_drive(&tx, &mut rows, now)?;
-    let result = match args.action.as_str() {
+    let line = drive_line(&tx, now)?;
+    let drives = |r: &Lease| r.paths.iter().any(|p| p == DRIVE);
+    let mut result = match args.action.as_str() {
         "begin" => {
             let owner = owner.as_deref().unwrap();
             let paths = selected.as_ref().unwrap();
             let existing = rows.iter().find(|r| r.owner == owner);
+            // A new taker lets the first in line go before it.
+            let next = line
+                .first()
+                .filter(|w| args.drive && *w != owner && !existing.is_some_and(drives));
             if let Some(r) = existing.filter(|r| r.worktree != root || r.parent != args.parent) {
                 json!({"state":"stale","error":format!(
                     "{owner} already holds lease {} in {} with parent {}; end it there or pass another --owner",
@@ -565,8 +603,16 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
                     .chain(&shared)
                     .filter(|r| r.owner != owner && clashes(r, &root, paths))
                     .collect();
+                let blocked = !busy.is_empty() || next.is_some();
+                if args.drive {
+                    stand_in_line(&tx, owner, blocked && args.wait > 0, now)?;
+                }
                 if !busy.is_empty() {
                     held_by(&busy, now)
+                } else if let Some(next) = next {
+                    json!({"state":"busy","owners":[],"omitted":0,"error":format!(
+                        "{next} is next in line to drive Studio; pass --wait <seconds> to stand in line"
+                    )})
                 } else if let Some(r) = existing.filter(|r| r.paths == *paths && r.pid == args.pid)
                 {
                     tx.execute(
@@ -617,8 +663,8 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
                             .collect();
                         if outside.is_empty() {
                             tx.execute(
-                                "UPDATE leases SET expires=? WHERE lease=?",
-                                params![now + 300.0, id],
+                                "UPDATE leases SET expires=max(expires, ?) WHERE lease=?",
+                                params![now + args.ttl as f64, id],
                             )?;
                             json!({"state":"owned","lease":id})
                         } else {
@@ -646,9 +692,39 @@ fn operate(args: &Args, root: &Path) -> Result<Value> {
             }
         }
     };
+    let lease = result["lease"].as_i64();
+    if args.drive || rows.iter().any(|r| Some(r.id) == lease && drives(r)) {
+        let waiting: Vec<String> =
+            drive_line(&tx, now)?.into_iter().filter(|w| Some(w) != owner.as_ref()).collect();
+        if !waiting.is_empty() {
+            result["waiting"] = json!(waiting);
+        }
+    }
     publish(&tx, &store)?;
     tx.commit()?;
     Ok(result)
+}
+
+/// `operate`, with a busy `--wait` request looking again each second until it holds the scope or
+/// its time is up. The last look gives up its place in line.
+fn operate_in_turn(args: &mut Args, root: &Path) -> Result<Value> {
+    ensure!(
+        args.wait == 0 || args.action == "begin",
+        "--wait goes with begin --drive"
+    );
+    ensure!(args.wait <= WAIT_MAX, "--wait must be 0 to {WAIT_MAX} seconds");
+    let deadline = Instant::now() + Duration::from_secs(args.wait);
+    loop {
+        if Instant::now() >= deadline {
+            args.wait = 0;
+        }
+        let result = operate(args, root)?;
+        let blocked = result["owners"].is_array();
+        if !blocked || args.wait == 0 {
+            return Ok(result);
+        }
+        std::thread::sleep(WAIT_POLL);
+    }
 }
 fn hook() -> Result<()> {
     let mut input = Vec::new();
@@ -691,6 +767,11 @@ pub const DRIVING_TOOLS: &[&str] = &[
     "close_place",
 ];
 
+/// How `agent` stands in line for the lease its driving calls run under.
+fn line_command(agent: &str) -> String {
+    format!("wait your turn with `harness coord begin --drive --owner {agent}:drive --parent {agent} --wait 540`")
+}
+
 /// The drive decision for one PreToolUse event: `None` allows, `Some(reason)` refuses.
 fn drive(root: &Path, event: &Value) -> Result<Option<String>> {
     let tool = event["tool_name"].as_str().unwrap_or("");
@@ -722,16 +803,28 @@ fn drive(root: &Path, event: &Value) -> Result<Option<String>> {
         tx.commit()?;
         return Ok(Some(format!(
             "Another agent ({holder}) is driving Studio: play, input and opening or closing places. \
-Its lease ends within {left} s, or when it stops. Do other work and retry later; do not stop its playtest."
+Its lease ends within {left} s, or when it stops. Do other work, then {}; do not stop its playtest.",
+            line_command(agent)
         )));
     }
+    let own = rows.iter().find(|r| r.owner == owner);
+    let line = drive_line(&tx, now)?;
+    if let Some(next) = line.first().filter(|w| **w != owner && own.is_none()) {
+        let next = next.trim_end_matches(":drive").to_string();
+        tx.commit()?;
+        return Ok(Some(format!(
+            "Another agent ({next}) is next in line to drive Studio. Do other work, then {}.",
+            line_command(agent)
+        )));
+    }
+    stand_in_line(&tx, &owner, false, now)?;
     let stopping = name == "start_stop_play" && event["tool_input"]["is_start"] == false;
     let expires = if stopping {
         now + DRIVE_STOP_TTL
     } else {
-        now + DRIVE_TTL as f64
+        own.map_or(0.0, |r| r.expires).max(now + DRIVE_TTL as f64)
     };
-    match rows.iter().find(|r| r.owner == owner) {
+    match own {
         Some(r) => {
             tx.execute(
                 "UPDATE leases SET expires=? WHERE lease=?",
@@ -806,7 +899,7 @@ fn studio_snapshot(root: &Path, args: &Args) -> Value {
 
 /// `harness coord …`: runs one lease request and prints its state as JSON.
 pub fn run(args: &[OsString]) -> Result<i32> {
-    let args =
+    let mut args =
         Args::try_parse_from(std::iter::once(OsString::from("coord")).chain(args.iter().cloned()))?;
     if args.action == "hook" {
         match hook() {
@@ -820,7 +913,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     }
     let result = (|| -> Result<Value> {
         let root = resolve(&expand(&args.root))?;
-        let mut result = operate(&args, &root)?;
+        let mut result = operate_in_turn(&mut args, &root)?;
         if args.action == "begin" && result["state"] == "owned" && !args.instances.is_empty() {
             result["snapshot"] = studio_snapshot(&root, &args);
         }

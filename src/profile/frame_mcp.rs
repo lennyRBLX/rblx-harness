@@ -35,6 +35,12 @@ pub(crate) struct FrameArgs {
     pub minimum_frames: Option<usize>,
     /// Frame interval in milliseconds above which a frame is a spike. Default 20.
     pub spike_ms: Option<f64>,
+    /// Timed CPU scopes to summarize per frame, exact or a prefix ending in `/`, 1 to 32. With a
+    /// marker, only the frames of its window count.
+    #[schemars(length(min = 1, max = 32))]
+    pub scopes: Option<Vec<String>>,
+    /// Add one row per captured frame. Default false.
+    pub frame_rows: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -52,6 +58,9 @@ pub(crate) struct MemoryArgs {
 const MAX_FRAMES: usize = 256;
 const VIEWER_FORMAT: &str = "RobloxMicroProfiler.InitData.v1";
 const MAX_MARKERS: usize = 64;
+const MAX_SCOPES: usize = 32;
+/// Spikes listed, the longest ones in frame order; `spike_count` counts them all.
+const MAX_SPIKES: usize = 32;
 const MAX_SAMPLES: usize = 10000;
 
 fn read_json(mut input: fs::File) -> Result<Value> {
@@ -221,6 +230,15 @@ struct Marker {
     max_ms: f64,
 }
 
+impl Marker {
+    fn add(&mut self, other: &Marker) {
+        self.starts += other.starts;
+        self.completed += other.completed;
+        self.inclusive_ms += other.inclusive_ms;
+        self.max_ms = self.max_ms.max(other.max_ms);
+    }
+}
+
 #[derive(Default)]
 struct Edges {
     unmatched: usize,
@@ -333,7 +351,37 @@ fn rank_markers(markers: BTreeMap<String, Marker>) -> (usize, Vec<Value>) {
     (count, rows)
 }
 
-/// Mean, median, 95th percentile and maximum of frame intervals in milliseconds, or null.
+/// What the scopes that `wanted` names took in one frame, or none when none of them completed.
+fn scope_total(wanted: &str, seen: &BTreeMap<String, Marker>) -> Option<Marker> {
+    let mut total = Marker::default();
+    for (name, marker) in seen {
+        if name == wanted || (wanted.ends_with('/') && name.starts_with(wanted)) {
+            total.add(marker);
+        }
+    }
+    (total.completed > 0).then_some(total)
+}
+
+/// One scope's cost per frame over the frames of `window` that completed it.
+fn scope_row(name: &str, totals: &[(usize, Marker)], frames: &[Value], window: Window) -> Value {
+    let inside: Vec<_> = totals
+        .iter()
+        .filter(|(index, _)| window.is_none_or(|(first, last)| (first..=last).contains(index)))
+        .collect();
+    let worst = inside.iter().max_by(|a, b| a.1.inclusive_ms.total_cmp(&b.1.inclusive_ms));
+    json!({
+        "name": name, "frames": inside.len(),
+        "calls": inside.iter().map(|(_, m)| m.completed).sum::<usize>(),
+        "frame_ms": interval_times(inside.iter().map(|(_, m)| m.inclusive_ms).collect()),
+        "max_call_ms": inside.iter().map(|(_, m)| m.max_ms).reduce(f64::max),
+        "worst_frame": worst.map(|(index, _)| json!({
+            "index": index, "frame_id": frames[*index]["frame_id"],
+            "absolute_frame_id": frames[*index]["absolute_frame_id"],
+        })),
+    })
+}
+
+/// Mean, median, 95th percentile and maximum of per-frame milliseconds, or null.
 fn interval_times(mut periods: Vec<f64>) -> Value {
     if periods.is_empty() {
         return Value::Null;
@@ -364,6 +412,11 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
             .is_none_or(|n| (1..=MAX_FRAMES).contains(&n) && args.marker.is_some()),
         "expected_frames requires a numbered marker and a count in 1..256"
     );
+    let scopes = args.scopes.as_deref().unwrap_or_default();
+    ensure!(
+        args.scopes.is_none() || (1..=MAX_SCOPES).contains(&scopes.len()),
+        "scopes must hold 1 to {MAX_SCOPES} names"
+    );
     let data = load_viewer(root, &args.path)?;
     let place_id = place(&data);
     ensure!(
@@ -378,8 +431,8 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
     let mut periods = Vec::new();
     let mut spikes = Vec::new();
     let mut intervals = Vec::new();
+    let mut totals: Vec<Vec<(usize, Marker)>> = scopes.iter().map(|_| Vec::new()).collect();
     let mut previous_start = None;
-    let mut spike_count = 0;
     for (index, frame) in frames.iter().enumerate() {
         let (start, end) = interval(frame, index)?;
         ensure!(
@@ -389,13 +442,14 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
         previous_start = Some(start);
         let period = end - start;
         let timing_usable = frame["incomplete"] == false && frame["paused"] == false && period > 0.;
-        let edges = observe(
-            frame,
-            gpu_flags,
-            &timers,
-            &mut cpu_markers,
-            &mut gpu_markers,
-        )?;
+        let mut seen = BTreeMap::new();
+        let edges = observe(frame, gpu_flags, &timers, &mut seen, &mut gpu_markers)?;
+        for (scope, totals) in scopes.iter().zip(&mut totals) {
+            totals.extend(scope_total(scope, &seen).map(|total| (index, total)));
+        }
+        for (name, marker) in seen {
+            cpu_markers.entry(name).or_insert_with(Marker::default).add(&marker);
+        }
         let entry = json!({
             "index":index, "interval_ms":period,
             "frame_id":frame["frame_id"], "absolute_frame_id":frame["absolute_frame_id"],
@@ -411,14 +465,16 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
         if timing_usable {
             periods.push(period);
             if period > spike {
-                spike_count += 1;
-                if spikes.len() < 128 {
-                    spikes.push(entry.clone());
-                }
+                spikes.push((period, entry.clone()));
             }
         }
         intervals.push(entry);
     }
+    let spike_count = spikes.len();
+    spikes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    spikes.truncate(MAX_SPIKES);
+    spikes.sort_by_key(|(_, row)| row["index"].as_u64());
+    let spikes: Vec<Value> = spikes.into_iter().map(|(_, row)| row).collect();
     ensure!(
         periods.len() >= minimum,
         "insufficient usable frame intervals"
@@ -465,15 +521,24 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
     let bounds = window.as_ref().map(|w| (w.first, w.last));
     let physics = physics::split(&data, bounds)?;
     let fast_clusters = fast_clusters::count(&data, bounds)?;
-    Ok(json!({
+    let rows = scopes.iter().zip(&totals);
+    let rows: Vec<Value> = rows.map(|(name, totals)| scope_row(name, totals, frames, bounds)).collect();
+    let mut report = json!({
         "path":args.path, "source":"microprofiler","place_id":place_id,"side":data["Harness"]["Side"],"coverage":"sample","frame_count":frames.len(),
-        "usable_timing_frames":periods.len(),"frames":intervals,
+        "usable_timing_frames":periods.len(),
         "frame_interval_ms":interval_times(periods),
         "spike_threshold_ms":spike,"spike_count":spike_count,"spikes":spikes,
         "marker_metric":"Inclusive durations of matching enter/leave events within one thread and frame",
         "marker_count":marker_count,"markers":markers,"gpu_marker_count":gpu_marker_count,"gpu_markers":gpu_markers,"window":window,
         "physics":physics,"fast_clusters":fast_clusters,
-    }))
+    });
+    if args.scopes.is_some() {
+        report["scopes"] = json!(rows);
+    }
+    if args.frame_rows == Some(true) {
+        report["frames"] = json!(intervals);
+    }
+    Ok(report)
 }
 
 /// The `physics` and `fast_clusters` blocks `frames` gives every frame of a viewer export that

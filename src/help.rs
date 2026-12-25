@@ -144,7 +144,7 @@ const COMMANDS: &[Command] = &[
         flags: &[
             ("--changed", "Check the script a multi_edit hook event on stdin names."),
             STUDIO_ID,
-            ("--path <instance path>", "Script to check. Repeat for more."),
+            ("--path <instance path>", "Script to check, or a container for every script under it. Repeat for more."),
             ("--only <families>", "Comma list of correctness, replication, style, performance, modules. Default: the first four."),
             ("--summary", "Leave out the finding rows. With --json, print counts per script."),
             ("--json", "Print the whole report as JSON."),
@@ -162,7 +162,7 @@ const COMMANDS: &[Command] = &[
         flags: &[
             ("--fix", "Apply the available repairs in one batch commit."),
             STUDIO_ID,
-            ("--path <instance path>", "Script to check. Repeat for more."),
+            ("--path <instance path>", "Script to check, or a container for every script under it. Repeat for more."),
         ],
         more: &[
             ("--now <epoch>", "Time in seconds to judge dated comments by."),
@@ -241,6 +241,7 @@ const COMMANDS: &[Command] = &[
             SCOPE_PLACE,
             SCOPE_INSTANCE,
             ("--drive", "Reserve the right to drive Studio: play, input, opening and closing places."),
+            ("--wait <seconds>", "Time to wait in line for a busy --drive, 0 to 3600. Default 0."),
         ],
         more: &[
             ("--ttl <seconds>", "Time until renewal is due, 30 to 3600. Default 300."),
@@ -261,6 +262,7 @@ const COMMANDS: &[Command] = &[
             SCOPE_PLACE,
             SCOPE_INSTANCE,
             ("--drive", "Check the Studio drive scope."),
+            ("--ttl <seconds>", "Time a renewal adds at least, 30 to 3600. Default 300. A longer lease keeps its end."),
             ("--base <rev>", "Commit for --overlap. Default HEAD."),
         ],
         example: "harness coord check --path src/shop",
@@ -554,6 +556,7 @@ const COMMANDS: &[Command] = &[
         ],
         more: &[
             ("--settle <s>", "Time to wait before the one relaunch. Default 20."),
+            ("--wait <s>", "Time to wait in line for the drive lease, 0 to 3600. Default 0."),
             OWNER,
             LEASE,
         ],
@@ -595,9 +598,12 @@ const COMMANDS: &[Command] = &[
         about: "End the test, reset its network conditions and restore the recorded Enabled flags.",
         flags: &[
             EDIT_TAG,
+            ("--live-off", "Leave every LIVE script off, also those that were on before the test. Works without a session."),
         ],
         more: &[
-            ("--timeout <s>", "Time to wait for the test windows to close. Default 30."),
+            ("--timeout <s>", "Time to wait for the test windows and their processes to close. Default 30."),
+            OWNER,
+            LEASE,
         ],
         example: "harness studio session end --tag edit-7KQ2",
     },

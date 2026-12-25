@@ -267,6 +267,38 @@ fn studio_scaffold_test_specs_are_created_in_studio() {
 }
 
 #[test]
+fn check_project_names_a_testsupport_older_than_the_harness() {
+    let game = Game::new(1001, json!({}));
+    organized(&game, "Lobby");
+    let home = tempfile::tempdir().unwrap();
+    let options = StudioOptions {
+        studio_id: None,
+        mcp_cmd: Some(game.mcp_cmd()),
+        home: Some(home.path().to_path_buf()),
+    };
+    let stale = || -> Vec<String> {
+        let (_, notes) = validate_report(&game.root, &options);
+        notes.into_iter().filter(|n| n.starts_with("harness-package:Lobby|STALE")).collect()
+    };
+    assert_eq!(stale(), [""; 0], "a place without TestSupport is not stale");
+    let mut scripts = game.state()["scripts"].as_array().unwrap().clone();
+    let support = Path::new(env!("CARGO_MANIFEST_DIR")).join("shared/test_support");
+    for file in fs::read_dir(support).unwrap().flatten() {
+        let name = file.file_name().to_string_lossy().trim_end_matches(".luau").to_string();
+        scripts.push(json!({"path": format!("ReplicatedStorage/TestSupport/{name}"), "class": "ModuleScript",
+                            "source": fs::read_to_string(file.path()).unwrap()}));
+    }
+    game.set_state("scripts", json!(scripts));
+    assert_eq!(stale(), [""; 0]);
+    let runner = scripts.iter_mut().find(|s| s["path"] == "ReplicatedStorage/TestSupport/Runner").unwrap();
+    runner["source"] = json!("return {}\n");
+    game.set_state("scripts", json!(scripts));
+    let notes = stale();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains(" 1 of ") && notes[0].contains("push TestSupport --studio-id fake --replace"), "{notes:?}");
+}
+
+#[test]
 fn studio_check_project_reads_the_studio_tree_and_session_start() {
     let game = Game::new(1001, json!({}));
     let mut manifest: Value =

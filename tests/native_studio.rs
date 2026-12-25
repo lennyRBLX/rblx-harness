@@ -315,6 +315,7 @@ fn hot_reload_and_source_verbs_run_in_the_chosen_studio_windows() {
         "good": {"mode": "Play", "reply": {"Status": "Returned", "Count": 1, "Values": {"1": 5}}},
         "bad": {"mode": "Held", "reply": {"Status": "Failed", "Message": "boom"}},
         "refused": {"mode": "Held", "reply": {"error": "Bootstrap this side first"}},
+        "gone": {"mode": "Held", "reply": {"Status": "Missing", "Scripts": [], "Missing": [{"Path": "ReplicatedStorage.Gone"}]}},
         "probe": {"mode": "Held", "reply": {"Status": "Failed", "Message": "ServerScriptService.X.@probe@:4: boom"}},
     });
     let cmd = format!("/usr/bin/python3 '{}' '{}' '{windows}'", script.display(), log.display());
@@ -377,6 +378,14 @@ fn hot_reload_and_source_verbs_run_in_the_chosen_studio_windows() {
     assert_eq!((code, &reply), (Some(0), &windows["edit"]["reply"]));
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0]["datamodel_type"], "Edit");
+
+    // A path without a script leaves the other digests in the reply and exits 2; a side reads in
+    // any case and a path in any form.
+    let (code, reply, calls) =
+        call(&["source", "snapshot", "--side", "client", "--path", "ReplicatedStorage/Gone", "--studio-id", "gone"]);
+    assert_eq!((code, &reply["Missing"][0]["Path"]), (Some(2), &json!("ReplicatedStorage.Gone")), "{reply}");
+    assert_eq!(calls[0]["datamodel_type"], "Client");
+    assert!(calls[0]["code"].as_str().unwrap().contains(r#"{"ReplicatedStorage", "Gone"}"#), "{calls:?}");
 
     // `--place` finds the window in the mode the side needs.
     let status = ["reload", "status", "--session", "W1", "--place", "Game", "--side", "Server"];

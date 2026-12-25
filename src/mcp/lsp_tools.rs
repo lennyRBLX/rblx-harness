@@ -93,9 +93,11 @@ struct Symbols {
     limit: Option<usize>,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum NavigateKind {
+    /// The default.
+    #[default]
     Definition,
     TypeDefinition,
     /// Every use, the declaration included.
@@ -113,6 +115,7 @@ enum NavigateKind {
 struct Navigate {
     #[serde(skip_serializing_if = "Option::is_none")]
     place: Option<String>,
+    #[serde(default)]
     kind: NavigateKind,
     /// Script instance path, such as ReplicatedStorage/Modules/Inventory.
     path: String,

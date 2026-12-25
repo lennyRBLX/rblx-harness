@@ -211,9 +211,16 @@ fn under(path: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Resolves instance-path specs against `set`: the found paths in order, and one
-/// `{spec, reason}` per spec that names no single script. `strict` refuses a dot path whose
-/// match has dotted names; hook events, which come from the Studio MCP, resolve them.
+/// The escaped path of a spec read as a container: a dot path splits at every dot.
+pub(super) fn container_path(spec: &PathSpec) -> String {
+    let names = paths::spec_names(spec);
+    names.iter().map(|name| escape_segment(name)).collect::<Vec<_>>().join("/")
+}
+
+/// Resolves instance-path specs against `set`: the found paths in order, a container's scripts
+/// for the container, and one `{spec, reason}` per spec that names neither. `strict` refuses a
+/// dot path whose match has dotted names; hook events, which come from the Studio MCP and name
+/// one script, resolve them and take no container.
 pub fn resolve_specs(
     set: &SourceSet,
     specs: &[String],
@@ -242,6 +249,18 @@ pub fn resolve_specs(
             Ok(path) => missing.push(json!({"spec": spec,
                 "reason": format!("ambiguous: several sibling scripts share {path}")})),
             Err(error) => {
+                // A container stands for the scripts under it.
+                let container = parsed.as_ref().map(container_path).unwrap_or_default();
+                let inside: Vec<&str> =
+                    known.iter().copied().filter(|path| under(path, &container)).collect();
+                if strict && !inside.is_empty() {
+                    for path in inside {
+                        if !found.iter().any(|f| f == path) {
+                            found.push(path.to_string());
+                        }
+                    }
+                    continue;
+                }
                 let backup = match &parsed {
                     Ok(PathSpec::Exact(path)) => backups.iter().find(|b| under(path, b)),
                     _ => None,
@@ -636,12 +655,16 @@ pub fn rule_report(
         };
         for family in found.into_iter().chain(modules) {
             status = status.max(family.status);
-            rules.push(json!({
+            let mut row = json!({
                 "family": family.name,
                 "status": family.status,
                 "findings": family.findings,
                 "report": format!("{}{}", family.stdout, family.stderr).trim(),
-            }));
+            });
+            if let Some(note) = family.note {
+                row["note"] = json!(note);
+            }
+            rules.push(row);
         }
     }
     let lines: serde_json::Map<String, Value> = present

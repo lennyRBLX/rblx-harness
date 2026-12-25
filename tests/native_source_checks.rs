@@ -481,6 +481,32 @@ fn studio_source_sets_scope_rules_by_instance_path_class_and_run_context() {
     }
 }
 
+#[test]
+fn copy_checks_leave_out_scripts_that_do_not_parse() {
+    if !lute_present() {
+        println!("UNRUN|copy checks require tools/bin/lute");
+        return;
+    }
+    home();
+    let places = set(vec![
+        entry("ServerScriptService/Modules/Clean", "ModuleScript", None, "const m = {}\n\nreturn m\n"),
+        entry("ReplicatedStorage/Packages/Broken", "ModuleScript", None, "local = = 1\n"),
+    ]);
+    let checked = check_source_set(
+        &places,
+        &SourceCheck {
+            families: vec!["style".into()],
+            selected: Some(vec!["ServerScriptService/Modules/Clean".into()]),
+            now: None,
+        },
+    )
+    .unwrap();
+    let style = &checked[0];
+    assert_eq!(style.status, 0, "{style:?}");
+    let note = style.note.as_deref().unwrap_or_default();
+    assert!(note.contains("ReplicatedStorage/Packages/Broken"), "{style:?}");
+}
+
 fn uuid_like() -> String {
     format!(
         "{:x}",

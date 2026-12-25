@@ -442,6 +442,27 @@ fn leases_work_outside_git_and_studio_scopes_conflict_across_projects() {
 }
 
 #[test]
+fn test_decode_reads_a_saved_output_result_through_its_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let raw = b"HTB1\nR\tcase\tpass\t1\t0\t0\t-\n";
+    let lines = encode_records(raw, "SERVER", "Test", "run1").unwrap();
+    // The console has rotated past the run; the snapshot kept its lines.
+    let snapshot = json!({"schema": "harness-console-v1", "console": "later noise", "transport": lines, "errors": []});
+    let console = root.join(".cache/harness/console");
+    fs::create_dir_all(&console).unwrap();
+    let artifact = console.join("saved.json");
+    fs::write(&artifact, snapshot.to_string()).unwrap();
+    fs::write(root.join("result.txt"), format!("a line\nOUTPUT|append|artifact={}\n", artifact.display())).unwrap();
+    fs::write(root.join("copy.json"), snapshot.to_string()).unwrap();
+    for path in ["result.txt", "copy.json"] {
+        let args = json!({"path": path, "side": "SERVER", "script": "Test", "run": "run1"});
+        let answer = mcp::call(&root, &root, "test_decode", args);
+        assert_eq!(answer["structuredContent"]["records"][0]["result"]["passed"], 1, "{path}: {answer}");
+    }
+}
+
+#[test]
 fn test_buffer_capture_coverage_collection_and_cleanup_boundaries() {
     let raw = b"HTB1\nR\tcase\tpass\t1\t0\t0\t-\nM\trun\tload\tscript\t2\t15\t10\t8\t1\t0\t100\nP\trun\tload\tscript\t2\t10\nM\tcandidate\tload\tscript\t2\t10\t5\t8\t0\t0\t100\n";
     let mut large = String::from("HTB1\nR\tcase\tpass\t1\t0\t0\t-\n");

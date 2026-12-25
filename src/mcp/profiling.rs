@@ -103,11 +103,12 @@ impl Harness {
     }
 
     /// Use first on a saved MicroProfiler viewer-data capture, to find frame spikes or measure a
-    /// marked workload window. Supply a marker to bound the window and check its coverage. To
-    /// attribute a frame's time next, use profile_flamegraph. Returns frame intervals in
-    /// milliseconds, spikes with frame IDs, markers, the window, a physics block that splits
-    /// the physics step into engine and script time, and a fast_clusters block that counts avatar
-    /// and skinned mesh updates and tells geometry rebuilds from checks.
+    /// marked workload window. Supply a marker to bound the window and check its coverage, and
+    /// scopes to read the per-frame cost of several timed scopes in one call. To attribute a
+    /// frame's time next, use profile_flamegraph. Returns frame intervals in milliseconds, up to
+    /// 32 spikes with frame IDs, markers, the window, a physics block that splits the physics
+    /// step into engine and script time, and a fast_clusters block that counts avatar and skinned
+    /// mesh updates and tells geometry rebuilds from checks.
     #[tool(
         annotations(
             read_only_hint = true,

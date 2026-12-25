@@ -578,6 +578,46 @@ fn studio_drive_lease_lets_one_agent_drive_studio() {
     assert!(denied(&drive("session-a", "user_keyboard_input", json!({}))));
 }
 
+#[test]
+fn studio_drive_lease_goes_to_the_first_in_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    git::init(&repo);
+    git::commit_all(&repo, "init");
+    let repo = repo.canonicalize().unwrap();
+    let coord = |args: &[&str]| -> Value {
+        let full = [&["--root", repo.to_str().unwrap(), "coord"], args].concat();
+        let out = run_in(&repo, tmp.path(), &full, None);
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(&out)))
+    };
+    let begin = |owner: &str, extra: &[&str]| {
+        coord(&[&["begin", "--drive", "--owner", owner], extra].concat())
+    };
+    let held = begin("a", &["--ttl", "3600"]);
+    let number = held["lease"].to_string();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| begin("b", &["--wait", "30"]));
+        let start = std::time::Instant::now();
+        // A renewal with the default time leaves the hour in place and names who waits.
+        let line = loop {
+            let renewed = coord(&["check", "--owner", "a", "--lease", &number]);
+            if renewed["waiting"] == json!(["b"]) || start.elapsed().as_secs() > 20 {
+                break renewed;
+            }
+        };
+        assert_eq!(line["waiting"], json!(["b"]), "{line}");
+        let owners = coord(&["check", "--drive"]);
+        assert_eq!(owners["owners"], json!(["a"]), "{owners}");
+        assert_eq!(coord(&["end", "--owner", "a", "--lease", &number])["state"], "ended");
+        // Whoever asks without waiting goes behind the line.
+        let late = begin("c", &[]);
+        assert_eq!(late["state"], "busy", "{late}");
+        let taken = waiting.join().unwrap();
+        assert_eq!(taken["state"], "owned", "{taken}");
+    });
+    assert_eq!(coord(&["check", "--drive"])["owners"], json!(["b"]));
+}
+
 // ---------------------------------------------------------------------------------------------
 // API notes, units, house entries and behavior topics
 

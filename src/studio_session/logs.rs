@@ -1,5 +1,5 @@
-//! Roblox logs of test clients that never joined: which log file each client process writes, and
-//! the load errors in it.
+//! Roblox logs of a test that did not start: which log file each Studio process writes, the load
+//! errors of clients that never joined, and a lapsed sign-in.
 use super::{rows, windows, ProcessControl, Tagged};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -81,10 +81,25 @@ fn load_errors(text: &str) -> Vec<String> {
     found.split_off(found.len().saturating_sub(LINES))
 }
 
-fn tail(path: &Path) -> std::io::Result<String> {
+/// The log `edit` writes and its length now, to read what it adds from here on.
+pub(super) fn mark(control: &ProcessControl, edit: &Tagged) -> Option<(PathBuf, u64)> {
+    let log = log_files(&control.listing().ok()?).remove(&edit.pid)?;
+    let length = fs::metadata(&log).map_or(0, |info| info.len());
+    Some((log, length))
+}
+
+/// Whether Studio has had a request refused for want of a Roblox sign-in since `mark`. It asks for
+/// the Team Create status about every 10 s.
+pub(super) fn signed_out(mark: Option<&(PathBuf, u64)>) -> bool {
+    mark.and_then(|(log, length)| tail(log, *length).ok())
+        .is_some_and(|text| text.lines().any(|l| l.contains("TeamTestWorkflowManager") && l.contains("HTTP 401")))
+}
+
+/// The end of a log, from `start` on.
+fn tail(path: &Path, start: u64) -> std::io::Result<String> {
     let mut file = fs::File::open(path)?;
     let length = file.metadata()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(TAIL)))?;
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL).max(start)))?;
     let mut bytes = Vec::new();
     file.take(TAIL).read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -128,7 +143,7 @@ pub(super) fn lost_clients(
     }
     lost.into_iter()
         .map(|(mut row, log)| {
-            let text = log.as_deref().and_then(|path| tail(path).ok());
+            let text = log.as_deref().and_then(|path| tail(path, 0).ok());
             row["log"] = json!(log.map(|path| path.display().to_string()));
             row["errors"] = json!(text.map(|text| load_errors(&text)).unwrap_or_default());
             row

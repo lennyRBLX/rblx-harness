@@ -123,6 +123,10 @@ pub(super) struct FrameReport {
     /// Marker window and coverage, when a marker was supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<Value>,
+    /// One row per requested scope: frames that ran it, calls, milliseconds per such frame
+    /// (mean, p50, p95 and max), its longest call and its worst frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Value>,
     /// Physics-step milliseconds per frame as engine, script and total time: mean and worst
     /// frame over the window. `status` is `unavailable` when a scope in `missing_scopes` was
     /// not captured.

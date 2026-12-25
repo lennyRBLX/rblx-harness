@@ -2,7 +2,7 @@
 //! printed for the agent or run in the chosen Studio windows.
 use super::{
     asset, check, deliver, expected_digest, literal, luau_value, member_code, pairs_code,
-    parse_pairs, side_guard, target_code, Inputs, Member, Windows,
+    parse_pairs, running_side, side_guard, target_code, Inputs, Member, Windows,
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use clap::{Parser, Subcommand};
@@ -34,7 +34,7 @@ pub(super) struct Reload {
 #[derive(clap::Args)]
 struct Bridge {
     /// Running datamodel that holds the bridge.
-    #[arg(long, value_parser = ["Server", "Client"])]
+    #[arg(long, value_parser = running_side)]
     side: String,
     /// Session ID: 1-48 ASCII letters, digits, underscores or hyphens.
     #[arg(long, value_parser = session_id)]

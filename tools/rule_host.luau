@@ -55,11 +55,12 @@ for _, job in request.jobs do
 	table.insert(jobs, { tool = job.tool, documents = documents, errors = errors })
 end
 
-local reuse = { rows = {}, errors = {} }
+-- A script that does not parse has no functions to compare. Its own style job reports it.
+local reuse = { rows = {}, errors = {}, unparsed = {} }
 for _, index in request.reuse or {} do
 	local entry = entries[index]
 	if entry.root == nil then
-		table.insert(reuse.errors, `{entry.label}: {entry.parseError}`)
+		table.insert(reuse.unparsed, entry.label)
 	else
 		for _, row in fingerprints.rows(entry.text, entry.root) do
 			table.insert(reuse.rows, { index, row[1], row[2], row[3] })

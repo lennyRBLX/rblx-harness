@@ -175,8 +175,9 @@ fn studio_checks(
                 *id,
             )?;
             let findings = organize::tree_findings(&manifest_layout, place, &probes);
-            let (package_errors, package_notes) =
+            let (package_errors, mut package_notes) =
                 crate::packages::project_findings(&mut rpc, manifest, place, *id);
+            package_notes.extend(crate::transfer::stale_support(&mut rpc, place, &studio)?);
             Ok((findings, package_errors, package_notes))
         })();
         checked += 1;

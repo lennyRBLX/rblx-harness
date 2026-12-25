@@ -225,6 +225,25 @@ pub fn is_transport_error(error: &anyhow::Error) -> bool {
     text.starts_with("studiomcp-timeout") || text.starts_with("studiomcp-unreachable")
 }
 
+/// A connector's refusal without the script names and lines of its own plugin, with the reason
+/// when it lost the window. The line of the caller's Luau stays; that of a harness error does not.
+fn tool_error(text: &str) -> String {
+    let mut rest = text;
+    while let Some((_, tail)) =
+        rest.strip_prefix("sabuiltin_Assistant").and_then(|tail| tail.split_once(": "))
+    {
+        rest = tail;
+    }
+    let own = rest.strip_prefix("AssistantCommand:").and_then(|tail| tail.split_once(": "));
+    if let Some((_, tail)) = own.filter(|(_, tail)| tail.starts_with("studio-")) {
+        rest = tail;
+    }
+    if rest.starts_with("Place is not open") || rest.starts_with("Target is closed") {
+        return format!("{rest}: the window closed or its playtest ended; list the open windows and retry");
+    }
+    rest.to_string()
+}
+
 pub struct StudioRpc {
     argv: Vec<String>,
     child: Child,
@@ -379,7 +398,7 @@ impl StudioRpc {
         if result["isError"].as_bool().unwrap_or(false) {
             bail!(
                 "studiomcp-tool-error: {}",
-                if text.is_empty() { name } else { &text }
+                if text.is_empty() { name.to_string() } else { tool_error(&text) }
             )
         }
         Ok(text)
@@ -1279,6 +1298,15 @@ fn parse_batch(reply: &Value) -> Result<BatchResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_errors_drop_the_plugin_frames_and_name_a_closed_window() {
+        let frames = "sabuiltin_Assistant.rbxm.Assistant.Tools.ExecuteLuauTool:285: sabuiltin_Assistant.rbxm.Assistant.Util.CommandExecution:80: ";
+        let read = |text: &str| tool_error(&format!("{frames}{text}"));
+        assert_eq!(read("AssistantCommand:34: boom"), "AssistantCommand:34: boom");
+        assert_eq!(read("AssistantCommand:9: studio-read-root: X is missing"), "studio-read-root: X is missing");
+        assert!(tool_error("Place is not open").contains("the window closed"));
+    }
 
     #[test]
     fn reply_decoding_refuses_truncation_and_missing_markers() {

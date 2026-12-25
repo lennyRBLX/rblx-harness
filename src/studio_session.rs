@@ -4,7 +4,7 @@
 //! the launch and EndTest run in spawned threads inside Studio.
 use crate::studio_link::{
     check_writable, decode_reply, is_transport_error, luau_request,
-    screen::{harness, hold_lease, Lease},
+    screen::{harness, hold_lease, lease_owner, Lease},
     StudioRpc,
 };
 use anyhow::{anyhow, bail, ensure, Result};
@@ -195,9 +195,23 @@ fn record_windows(record: &Value) -> Vec<Target> {
         .collect()
 }
 
-/// Restores the recorded Enabled flags in Edit.
-fn restore_flags(rpc: &mut StudioRpc, studio_id: &str, record: &Value) -> Result<usize> {
-    let flags = record["flags"].as_array().cloned().unwrap_or_default();
+/// Whether the test `record` describes still has a window open, or is being launched by a living
+/// harness process.
+fn session_lives(rpc: &mut StudioRpc, record: &Value, edit: &str) -> Result<bool> {
+    let windows = record_windows(record);
+    if windows.is_empty() {
+        return Ok(record["pid"].as_i64().is_some_and(crate::coord::alive));
+    }
+    Ok(!open_windows(rpc, &windows, edit)?.is_empty())
+}
+
+/// The LIVE scripts of the Edit window with their Enabled flags, and whether it plays.
+fn live_scripts(rpc: &mut StudioRpc, studio_id: &str) -> Result<(Vec<Value>, bool)> {
+    let live = op(rpc, studio_id, "Edit", json!({"op": "live"}))?;
+    Ok((live["scripts"].as_array().cloned().unwrap_or_default(), live["running"] == true))
+}
+
+fn set_flags(rpc: &mut StudioRpc, studio_id: &str, flags: &[Value]) -> Result<usize> {
     if flags.is_empty() {
         return Ok(0);
     }
@@ -210,6 +224,17 @@ fn restore_flags(rpc: &mut StudioRpc, studio_id: &str, record: &Value) -> Result
         reply["path"].as_str().unwrap_or("")
     );
     Ok(flags.len())
+}
+
+/// Restores the recorded Enabled flags in Edit. A script that has gone since needs none.
+fn restore_flags(rpc: &mut StudioRpc, studio_id: &str, record: &Value) -> Result<usize> {
+    let mut flags = record["flags"].as_array().cloned().unwrap_or_default();
+    if flags.is_empty() {
+        return Ok(0);
+    }
+    let (scripts, _) = live_scripts(rpc, studio_id)?;
+    flags.retain(|flag| scripts.iter().any(|s| s["path"] == flag["path"]));
+    set_flags(rpc, studio_id, &flags)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -340,6 +365,28 @@ impl ProcessControl {
         Ok(())
     }
 
+    /// The test server and clients that the Edit process `editpid` launched.
+    fn tests_of(&self, editpid: u32) -> Result<Vec<u32>> {
+        let test = |p: &StudioProcess| {
+            p.editpid == Some(editpid)
+                && p.pid != editpid
+                && matches!(p.role.as_str(), "server" | "client")
+        };
+        Ok(self.list()?.iter().filter(|p| test(p)).map(|p| p.pid).collect())
+    }
+
+    /// Waits until the test processes of `editpid` have exited and returns those still running.
+    fn wait_exited(&self, editpid: u32, wait: Duration) -> Result<Vec<u32>> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = self.tests_of(editpid)?;
+            if left.is_empty() || Instant::now() >= deadline {
+                return Ok(left);
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
     /// Stops the test server and clients that the Edit window `edit` launched; never the Edit
     /// process. Returns the pids ended and those still running.
     fn end_tests(&self, edit: &Tagged, grace: Duration) -> Result<(Vec<u32>, Vec<u32>)> {
@@ -356,15 +403,7 @@ impl ProcessControl {
             "ended-tag: the window {} has closed",
             edit.tag
         );
-        let targets: Vec<u32> = listed
-            .iter()
-            .filter(|p| {
-                p.editpid == Some(editpid)
-                    && p.pid != editpid
-                    && matches!(p.role.as_str(), "server" | "client")
-            })
-            .map(|p| p.pid)
-            .collect();
+        let targets = self.tests_of(editpid)?;
         for pid in &targets {
             self.signal(*pid, false)?;
         }
@@ -950,6 +989,38 @@ fn recorded_lease(given: Lease, record: Option<&Value>) -> Lease {
     }
 }
 
+/// Holds the drive lease for a start, after up to `seconds` in line for it.
+fn take_turn(lease: &Lease, seconds: u64) -> Result<std::result::Result<String, Value>> {
+    if let (Some(owner), None) = (lease_owner(lease), lease.lease) {
+        if seconds > 0 {
+            let held = format!("{owner}:drive");
+            harness(
+                &["coord", "begin", "--drive", "--owner", &held, "--parent", &owner,
+                  "--ttl", "600", "--wait", &seconds.to_string()],
+                "",
+            )?;
+        }
+    }
+    hold_lease(lease, "start_stop_play")
+}
+
+/// The refusal for a caller whose `--owner` is not the one that runs the recorded session, while
+/// that one still holds the drive lease. Without the lease the session is abandoned.
+fn other_owner(given: &Lease, record: Option<&Value>) -> Result<Option<Value>> {
+    let Some((owner, holder)) = given.owner.as_deref().zip(record.and_then(|r| r["lease"]["owner"].as_str()))
+    else {
+        return Ok(None);
+    };
+    if owner == holder {
+        return Ok(None);
+    }
+    let held = harness(&["coord", "check", "--drive"], "")?["owners"][0]
+        .as_str()
+        .is_some_and(|name| name.trim_end_matches(":drive") == holder);
+    Ok(held.then(|| json!({"cause": "other-owner", "owner": holder,
+        "detail": format!("{holder} runs this session and holds the drive lease")})))
+}
+
 /// Releases the lease `session start` took. A lease the caller numbered stays the caller's.
 fn release(lease: &Value) -> Value {
     if !lease["number"].is_null() {
@@ -996,6 +1067,9 @@ struct StartArgs {
     /// Seconds to wait after a hung test closes before the one relaunch.
     #[arg(long, default_value_t = 20)]
     settle: u64,
+    /// Seconds to wait in line for the drive lease.
+    #[arg(long, default_value_t = 0)]
+    wait: u64,
     #[command(flatten)]
     lease: Lease,
     #[arg(long, hide = true)]
@@ -1032,11 +1106,19 @@ struct KeepaliveArgs {
 struct EndArgs {
     #[command(flatten)]
     edit: EditName,
-    /// Seconds to wait for the test windows to close.
+    /// Seconds to wait for the test windows and their processes to close.
     #[arg(long, default_value_t = 30)]
     timeout: u64,
+    /// Leave every LIVE script off, also those that were on before the test. Works without a
+    /// session too.
+    #[arg(long)]
+    live_off: bool,
+    #[command(flatten)]
+    lease: Lease,
     #[arg(long, hide = true)]
     mcp_cmd: Option<String>,
+    #[arg(long, hide = true)]
+    ps_cmd: Option<String>,
 }
 
 fn live_name(name: &str) -> String {
@@ -1081,7 +1163,14 @@ fn launch(rpc: &mut StudioRpc, a: &StartArgs, studio_id: &str, args: &Value) -> 
             return Ok(Launch::Failed(error.into()));
         }
         if launch.starts_with("done") {
-            return Ok(Launch::Failed(format!("the test ended before every player joined: {launch}")));
+            let reason = format!("the test ended before every player joined: {launch}");
+            // Studio answers `done nil` at once when an earlier test is still closing, and may
+            // open the windows all the same.
+            return Ok(if a.clients > 0 && launch == "done nil" {
+                Launch::Hung { reason, windows, unknown }
+            } else {
+                Launch::Failed(reason)
+            });
         }
         if a.clients > 0 {
             let new: Vec<String> =
@@ -1168,25 +1257,45 @@ fn start(a: StartArgs) -> Result<i32> {
         Ok(found) => found,
         Err(code) => return Ok(code),
     };
-    if let Some(record) = read_record(&studio_id) {
-        return Ok(refuse("refused", json!({"cause": "session-active", "live": record["live"],
-            "detail": "end the running session with `harness studio session end` first"})));
+    let owner = match take_turn(&a.lease, a.wait)? {
+        Ok(owner) => owner,
+        Err(refusal) => return Ok(refuse("refused", refusal)),
+    };
+    let lease = json!({"owner": owner, "number": a.lease.lease});
+    let result = start_held(&a, &edit, &studio_id, &args, &lease);
+    // A session this owner runs keeps the lease.
+    if !read_record(&studio_id).is_some_and(|r| r["lease"]["owner"] == lease["owner"]) {
+        release(&lease);
     }
+    result
+}
+
+/// Starts the test under `lease`. The session record is left only when a test runs.
+fn start_held(a: &StartArgs, edit: &Tagged, studio_id: &str, args: &Value, lease: &Value) -> Result<i32> {
     let control = ProcessControl::new(a.ps_cmd.as_deref(), a.kill_cmd.as_deref())?;
     let mut rpc = connect(a.mcp_cmd.as_deref())?;
     let studios = rpc.list_studios()?;
     let entry = studios
         .iter()
-        .find(|s| s["id"] == studio_id.as_str())
+        .find(|s| s["id"] == studio_id)
         .ok_or_else(|| anyhow!("unknown-studio: {} is not in the Studio list", studio_id))?;
     check_writable(entry)?;
+    let stale = read_record(studio_id);
+    if let Some(record) = &stale {
+        if session_lives(&mut rpc, record, studio_id)? {
+            return Ok(refuse("refused", json!({"cause": "session-active", "live": record["live"],
+                "owner": record["lease"]["owner"],
+                "detail": "end the running session with `harness studio session end` first"})));
+        }
+        restore_flags(&mut rpc, studio_id, record)?;
+        remove_record(studio_id);
+    }
 
     let wanted = a.enable.first().map(|name| live_name(name));
-    let live = op(&mut rpc, &studio_id, "Edit", json!({"op": "live"}))?;
-    if live["running"] == true {
+    let (scripts, running) = live_scripts(&mut rpc, studio_id)?;
+    if running {
         return Ok(refuse("refused", json!({"cause": "not-edit", "detail": "stop the playtest first"})));
     }
-    let scripts = live["scripts"].as_array().cloned().unwrap_or_default();
     let chosen = |script: &Value| wanted.as_deref().is_some_and(|name| script["name"] == name);
     if wanted.is_some() {
         let pair: Vec<&Value> = scripts.iter().filter(|s| chosen(s)).collect();
@@ -1198,11 +1307,6 @@ fn start(a: StartArgs) -> Result<i32> {
                 "detail": "a LIVE pair is one server Script and at most one client script with the same name"})));
         }
     }
-    let owner = match hold_lease(&a.lease, "start_stop_play")? {
-        Ok(owner) => owner,
-        Err(refusal) => return Ok(refuse("refused", refusal)),
-    };
-    let lease = json!({"owner": owner, "number": a.lease.lease});
     // Enable the pair, disable every other enabled LIVE script, and record the originals.
     let mut set = Vec::new();
     let mut flags = Vec::new();
@@ -1213,37 +1317,48 @@ fn start(a: StartArgs) -> Result<i32> {
             flags.push(json!({"path": script["path"], "enabled": script["enabled"]}));
         }
     }
+    // LIVE scripts that were on at rest run in every plain playtest and come back on at the end.
+    let left_on = on_paths(&scripts);
     let mut record = json!({"studio_id": studio_id, "live": wanted, "clients": a.clients,
-                            "flags": flags, "windows": [], "lease": lease});
+                            "flags": flags, "windows": [], "lease": lease, "pid": std::process::id()});
     // `None` once the test runs, else the refusal to print after the flags are back.
     let outcome = (|| -> Result<Option<(&str, Value)>> {
-        write_record(&studio_id, &record)?;
+        write_record(studio_id, &record)?;
         if !set.is_empty() {
-            rpc.ensure_writable(Some(&studio_id))?;
-            let reply = op(&mut rpc, &studio_id, "Edit", json!({"op": "flags", "set": set}))?;
+            rpc.ensure_writable(Some(studio_id))?;
+            let reply = op(&mut rpc, studio_id, "Edit", json!({"op": "flags", "set": set}))?;
             if reply["status"] != "set" {
                 record["flags"] = json!([]);
                 return Ok(Some(("refused", json!({"cause": "flags", "reply": reply}))));
             }
         }
         let mut attempts = Vec::new();
+        let log = logs::mark(&control, edit);
         for attempt in 1..=2 {
             let began = SystemTime::now();
-            match launch(&mut rpc, &a, &studio_id, &args)? {
+            match launch(&mut rpc, a, studio_id, args)? {
                 Launch::Ready(mut windows) => {
                     // Tags stay out of the record: they live in the broker's memory only.
                     record["windows"] = windows
                         .iter()
                         .map(|w| json!({"studio_id": w.studio_id, "side": w.side.name(), "player": w.player}))
                         .collect();
-                    write_record(&studio_id, &record)?;
+                    write_record(studio_id, &record)?;
                     add_tags(&mut windows);
-                    print(json!({"status": "running", "live": wanted, "studio_id": studio_id,
-                                 "tag": edit.tag, "windows": reply_rows(&windows),
-                                 "attempt": attempt, "hung": attempts}));
+                    let mut out = json!({"status": "running", "live": wanted, "studio_id": studio_id,
+                                         "tag": edit.tag, "windows": reply_rows(&windows),
+                                         "attempt": attempt, "hung": attempts});
+                    if let Some(record) = &stale {
+                        out["recovered"] = json!({"live": record["live"], "owner": record["lease"]["owner"]});
+                    }
+                    if !left_on.is_empty() {
+                        out["left_on"] = json!(left_on);
+                    }
+                    print(out);
                     return Ok(None);
                 }
                 Launch::Failed(reason) => {
+                    control.end_tests(edit, Duration::from_secs(10))?;
                     return Ok(Some(("failed", json!({"reason": reason, "hung": attempts}))));
                 }
                 Launch::Hung { reason, mut windows, unknown } => {
@@ -1255,19 +1370,30 @@ fn start(a: StartArgs) -> Result<i32> {
                     let lost = if a.clients == 0 {
                         Vec::new()
                     } else {
-                        logs::lost_clients(&control, &edit, &joined, began)
+                        logs::lost_clients(&control, edit, &joined, began)
                     };
+                    let signed_out = logs::signed_out(log.as_ref());
+                    let in_progress = reason.contains("still in progress");
                     attempts.push(json!({"reason": reason, "lost_clients": lost}));
                     for server in windows.iter().filter(|w| w.side == Side::Server) {
                         let _ = ask(&mut rpc, server, json!({"op": "end", "reason": "harness-hung-start"}));
                     }
-                    control.end_tests(&edit, Duration::from_secs(10))?;
+                    let (_, left) = control.end_tests(edit, Duration::from_secs(10))?;
                     windows.extend(unknown.iter().map(|id| Target::new(id, None, Side::Client)));
-                    let open = wait_closed(&mut rpc, &windows, &studio_id, 30)?;
-                    if attempt == 2 || !open.is_empty() {
-                        return Ok(Some(("hung", json!({"attempts": attempts, "open": reply_rows(&open),
+                    let open = wait_closed(&mut rpc, &windows, studio_id, 30)?;
+                    if signed_out {
+                        return Ok(Some(("signed-out", json!({"attempts": attempts, "open": reply_rows(&open),
                             "tag": edit.tag,
-                            "detail": "end the test processes with `harness studio sessions --end <tag>`, wait 20 s, then start again"}))));
+                            "detail": "Studio's Roblox sign-in has lapsed (HTTP 401 in its log), so no test can load the place; ask the developer to sign in in the open Edit window without closing it"}))));
+                    }
+                    if attempt == 2 || !open.is_empty() {
+                        let detail = if in_progress && left.is_empty() && open.is_empty() {
+                            "Studio still counts an earlier test as running, with no test process left to stop; ask the developer to save the place and restart Studio"
+                        } else {
+                            "end the test processes with `harness studio sessions --end <tag>`, wait 20 s, then start again"
+                        };
+                        return Ok(Some(("hung", json!({"attempts": attempts, "open": reply_rows(&open),
+                            "tag": edit.tag, "detail": detail}))));
                     }
                     std::thread::sleep(Duration::from_secs(a.settle));
                 }
@@ -1278,9 +1404,8 @@ fn start(a: StartArgs) -> Result<i32> {
     if matches!(outcome, Ok(None)) {
         return Ok(0);
     }
-    let restored = restore_flags(&mut rpc, &studio_id, &record);
-    remove_record(&studio_id);
-    release(&record["lease"]);
+    let restored = restore_flags(&mut rpc, studio_id, &record);
+    remove_record(studio_id);
     let (status, detail) = outcome?.unwrap_or_default();
     restored?;
     Ok(refuse(status, detail))
@@ -1302,6 +1427,9 @@ fn keepalive(a: KeepaliveArgs) -> Result<i32> {
     if test.windows.is_empty() {
         return Ok(refuse("refused", json!({"cause": "unsure-match", "windows": test.unmatched,
             "detail": "no window of this test has a known Studio ID"})));
+    }
+    if let Some(refusal) = other_owner(&a.lease, test.record.as_ref())? {
+        return Ok(refuse("refused", refusal));
     }
     let lease = recorded_lease(a.lease, test.record.as_ref());
     let interval = Duration::from_secs(a.interval.clamp(10, 15));
@@ -1344,14 +1472,31 @@ fn keepalive(a: KeepaliveArgs) -> Result<i32> {
 }
 
 fn end(a: EndArgs) -> Result<i32> {
-    let (_, studio_id) = match edit_studio(&a.edit)? {
+    let (edit, studio_id) = match edit_studio(&a.edit)? {
         Ok(found) => found,
         Err(code) => return Ok(code),
     };
-    let Some(record) = read_record(&studio_id) else {
-        return Ok(refuse("refused", json!({"cause": "no-session"})));
-    };
+    let record = read_record(&studio_id);
+    if let Some(refusal) = other_owner(&a.lease, record.as_ref())? {
+        return Ok(refuse("refused", refusal));
+    }
     let mut rpc = connect(a.mcp_cmd.as_deref())?;
+    let Some(record) = record else {
+        let (scripts, running) = live_scripts(&mut rpc, &studio_id)?;
+        if a.live_off && !running {
+            print(json!({"status": "live-off", "turned_off": turn_off(&mut rpc, &studio_id, &scripts)?}));
+            return Ok(0);
+        }
+        let on = on_paths(&scripts);
+        let detail = if on.is_empty() {
+            "no session is recorded for this Edit window"
+        } else {
+            "no session is recorded for this Edit window; turn these LIVE scripts off with --live-off"
+        };
+        return Ok(refuse("refused", json!({"cause": "no-session", "left_on": on, "detail": detail})));
+    };
+    let control = ProcessControl::new(a.ps_cmd.as_deref(), None)?;
+    let deadline = Instant::now() + Duration::from_secs(a.timeout);
     let windows = record_windows(&record);
     let open = open_windows(&mut rpc, &windows, &studio_id)?;
     let network = network::reset_changed(&mut rpc, &open);
@@ -1360,12 +1505,38 @@ fn end(a: EndArgs) -> Result<i32> {
             .is_ok_and(|r| r["status"] == "ending")
     });
     let open = wait_closed(&mut rpc, &windows, &studio_id, a.timeout)?;
+    // Studio lists a window as closed before its process exits, and a start in between fails.
+    let left = control.wait_exited(edit.pid, deadline.saturating_duration_since(Instant::now()))?;
     let restored = restore_flags(&mut rpc, &studio_id, &record)?;
     remove_record(&studio_id);
-    let status = if open.is_empty() { "ended" } else { "still-open" };
-    print(json!({"status": status, "end_test": ended, "restored": restored, "network_reset": network,
-                 "drive_lease": release(&record["lease"]), "open": reply_rows(&open)}));
-    Ok(if open.is_empty() { 0 } else { 2 })
+    let closed = open.is_empty() && left.is_empty();
+    let mut out = json!({"status": if closed { "ended" } else { "still-open" }, "end_test": ended,
+                         "restored": restored, "network_reset": network,
+                         "drive_lease": release(&record["lease"]), "open": reply_rows(&open)});
+    if !left.is_empty() {
+        out["running"] = json!(left);
+        out["detail"] = json!(format!("stop the test processes with `harness studio sessions --end {}`", edit.tag));
+    }
+    let (scripts, _) = live_scripts(&mut rpc, &studio_id)?;
+    if a.live_off {
+        out["turned_off"] = json!(turn_off(&mut rpc, &studio_id, &scripts)?);
+    } else if !on_paths(&scripts).is_empty() {
+        out["left_on"] = json!(on_paths(&scripts));
+    }
+    print(out);
+    Ok(if closed { 0 } else { 2 })
+}
+
+fn on_paths(scripts: &[Value]) -> Vec<Value> {
+    scripts.iter().filter(|s| s["enabled"] == true).map(|s| s["path"].clone()).collect()
+}
+
+/// Turns off the LIVE scripts that are on and returns their paths.
+fn turn_off(rpc: &mut StudioRpc, studio_id: &str, scripts: &[Value]) -> Result<Vec<Value>> {
+    let on = on_paths(scripts);
+    let flags: Vec<Value> = on.iter().map(|path| json!({"path": path, "enabled": false})).collect();
+    set_flags(rpc, studio_id, &flags)?;
+    Ok(on)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1536,9 +1707,14 @@ fn wait(a: WaitArgs) -> Result<i32> {
     }
 }
 
+/// Parses a window command. Leading words without a flag are window tags.
 fn parse<T: Parser>(name: &str, args: &[OsString]) -> std::result::Result<T, i32> {
     let mut argv = vec![OsString::from(name)];
-    argv.extend_from_slice(args);
+    let bare = args.iter().take_while(|a| !a.to_string_lossy().starts_with('-')).count();
+    for tag in &args[..bare] {
+        argv.extend([OsString::from("--tag"), tag.clone()]);
+    }
+    argv.extend_from_slice(&args[bare..]);
     T::try_parse_from(argv).map_err(|e| {
         let _ = e.print();
         if e.use_stderr() {

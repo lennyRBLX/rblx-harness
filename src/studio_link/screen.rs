@@ -252,14 +252,18 @@ pub(crate) fn harness(args: &[&str], input: &str) -> Result<Value> {
     serde_json::from_slice(&output.stdout).context("the lease command gave no JSON reply")
 }
 
+/// The agent a lease is for: the one named, or this agent session.
+pub(crate) fn lease_owner(lease: &Lease) -> Option<String> {
+    lease
+        .owner
+        .clone()
+        .or_else(|| Some(crate::lsp::session_key()).filter(|key| key != "session"))
+}
+
 /// Holds the drive lease before `tool` is sent: renews the numbered lease, or takes one the way
 /// the driving hook does for that tool. Returns the lease's owner.
 pub(crate) fn hold_lease(lease: &Lease, tool: &str) -> Result<std::result::Result<String, Value>> {
-    let owner = lease
-        .owner
-        .clone()
-        .or_else(|| Some(crate::lsp::session_key()).filter(|key| key != "session"));
-    let Some(owner) = owner else {
+    let Some(owner) = lease_owner(lease) else {
         return Ok(Err(json!({"cause": "drive-lease",
             "detail": "pass --owner <id>: input needs the drive lease, and no agent session names its owner"})));
     };

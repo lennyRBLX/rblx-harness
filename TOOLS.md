@@ -163,9 +163,11 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 | `modules` | `tools/module_audit/rules/` | Harness module headers (WRIT66) and typed public functions (WRIT67, WRIT68) |
 
 - `check studio` defaults to `correctness`, `replication`, `style` and `performance`. Style needs the API globals cache.
+- A `--path` that names a container checks every script under it. WRIT20 leaves out other scripts that do not parse and names them in a note.
 - Each rule is the file `<ID>.luau` in its family's folder. A finding prints its rule ID, subject and remedy, and a style remedy names its `style.md` anchor.
 - Against the session baseline, a finding on an unchanged line is old. Only new errors block. WRIT52–WRIT57, WRIT59–WRIT63, WRIT68 and every `performance` rule but OPT24 and OPT25 advise and leave the exit status at 0.
 - A script's status is `blocked`, `missing`, `unrun` (types not checked), `unavailable` (a family could not run) or `clear`. The first three exit 2. The last line says whether types were checked.
+- `check project` notes `harness-package|STALE` with the push command when a place's `TestSupport` differs from the harness's.
 - `check project` ends with `project-gate|READY|…`, or with `project-gate|FAILED|errors=<n>` and exit 2. It rejects `*.lua`, `*.luau`, `*.rbxm(x)`, `*.rbxl(x)` and JSON instance maps outside `rblx-harness` and dot folders.
 - `--invariants` takes a JSON object. Its keys, all optional: `mode`, `enabled` (path to boolean), `counts` (`path`, optional `class`, and `equals`, `min` or `max`), `absent` (paths), `properties` (path to an object of expected values) and `absent_names` (names, or `{"name", "under"}`).
 - A `properties` path is an instance path, or `settings/<Name>` for a Studio settings object. An enum value is its item name, an instance value its path, and other engine types their text, such as `"0, 5, 0"`.
@@ -226,7 +228,7 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 | `harness inspect session --project <project> --output <stem>` | Write a local session audit |
 | `harness coord begin --owner <id> --path <path>... [--parent <id>]` | Reserve file scopes and return a lease token |
 | `… --owner <id> --place-id <id> --instance <path>...` | Reserve instance-path scopes in a Studio place |
-| `… --owner <id> --drive` | Reserve the Studio drive lease `studio:#drive` |
+| `… --owner <id> --drive [--wait <s>]` | Reserve the Studio drive lease `studio:#drive`, or wait in line for it |
 | `harness coord check [--owner <id> --lease <n>] [--path <path>] [--overlap]` | Validate and renew a lease, or list owners and compare worktrees |
 | `harness coord end --owner <id> --lease <n>` | Release a lease |
 
@@ -243,7 +245,7 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 
 | Cmd | Effect |
 |---|---|
-| `harness studio source snapshot --side <side> --path <json>... [<studio>]` | Return the stored and editor digests of each script, never its text |
+| `harness studio source snapshot --side <side> --path <json>... [<studio>]` | Return the stored and editor digests of each script, never its text; list the paths it did not find under `Missing` and exit 2 |
 | `… run --path <json> --method\|--function <name> [--args <json\|->] <studio>` | Call a module function from current editor text in stopped Edit |
 | `… persist <studio> --path <json> --expected-digest <digest> --source <text\|-> \| --pairs <json\|->` | Write accepted source in one commit and return its check result |
 | `harness studio reload bootstrap --side <side> --session <id> [<studio>]` | Create the bridge in a running `Server` or `Client` and wait until it is `Ready` |
@@ -286,7 +288,9 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 - A tag such as `client-M4XD` names one Studio process until it ends. Tags live in the broker's memory, so a restarted broker issues new ones.
 - An Edit tag stands for the test it runs: its server, or with `--side Client` every client.
 - A LIVE pair is one server Script and at most one client script named `LIVE.<Name>`. `start` enables the named pair, disables every other LIVE script and records the flags in `.harness/sessions/<studio id>.json`.
-- `start` and screen input take the [drive lease](#inspect-and-coord) and refuse while another agent holds it. `keepalive` and `wait` renew it, and `end` releases it.
+- `start` and screen input take the [drive lease](#inspect-and-coord) and refuse while another agent holds it; `start --wait <s>` waits in line. `keepalive` and `wait` renew it, and `end` releases it.
+- A start restores and removes the record of a test that is gone and reports it as `recovered`. `signed-out` means the Studio sign-in lapsed: the developer signs in again.
+- `end` returns once the test's processes have exited. It names LIVE scripts that were on before the test in `left_on`; `end --live-off` turns them off, with or without a session.
 - `screen` works with Studio in the background and wakes the display first. Under a password lock, captures work but input is unmeasured: read the effect back.
 - Real screen only, named in `needs_real_screen`: a test server's view, input to the Edit view, typing in a window, native windows such as Properties and Output, and dialogs.
 - `--window` refuses windows that show script text, installed plugins' windows and, during Play, windows the Edit datamodel owns.
@@ -302,7 +306,7 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 | `harness studio artifact <studio> --driver <path> --run <id> --out <file>` | Collect a TestSupport artifact to a file |
 | `… <tag> --path <path> --attribute <name>... \| --all --out <folder>` | Save named attributes of an instance, or all of them, from each window |
 
-- `output` reads Studio's log without Play or Luau execution. `--input <log>` reads a saved log.
+- `output` reads Studio's log without Play or Luau execution. `--input <log>` reads a saved log. To decode a saved file, call `test_decode` or `test_compare`: they take a log, a console snapshot or a saved `output` result.
 - Stopped Edit is not a server, so the Jest driver prints CLIENT records there. A side mismatch names the side to collect.
 - Under `--out <folder>` each window gets its own folder: `server`, `client-<player>` or `edit`. It holds `console.log`, one `<instance path>/<attribute>.json` or `.txt` per text value, and `index.json` with every value's type, length, digest and file.
 

@@ -37,6 +37,8 @@ const CRASH_LIMIT: usize = 5;
 const RETRY_BLOCKED: Duration = Duration::from_secs(10);
 /// Seconds one connector call may take.
 const STUDIO_SECONDS: u64 = 30;
+/// Longest wait for a place that was open to be listed again.
+const SETTLE: Duration = Duration::from_secs(5);
 
 pub struct Options {
     pub project: PathBuf,
@@ -70,6 +72,8 @@ struct Place {
     cache: SourceCache,
     studio_id: Option<String>,
     synced: bool,
+    /// Whether the last look at the open Studios found the place.
+    listed: bool,
     ack: Option<u64>,
     crashes: VecDeque<Instant>,
     /// Instance paths of `HarnessBackup` subtrees from the last diff; their scripts stay closed.
@@ -392,16 +396,19 @@ impl Broker {
     /// Brings the place's documents in step with its open Studio. One diff call when nothing
     /// changed; changed scripts are read in pages.
     fn sync(&self, rpc: &mut StudioRpc, place: &mut Place) -> Result<SyncCounts> {
-        let studios = rpc.list_studios()?;
-        let entries: Vec<&Value> = studios
-            .iter()
-            .filter(|s| {
-                s["place_id"]
-                    .as_u64()
-                    .or_else(|| s["place_id"].as_str()?.parse().ok())
-                    == Some(place.place_id)
-            })
-            .collect();
+        let place_id = place.place_id;
+        let holds = |s: &Value| {
+            s["place_id"].as_u64().or_else(|| s["place_id"].as_str()?.parse().ok()) == Some(place_id)
+        };
+        let mut studios = rpc.list_studios()?;
+        // Studio leaves a place out of its list for a moment while a test closes.
+        let deadline = Instant::now() + SETTLE;
+        while place.listed && !studios.iter().any(holds) && Instant::now() < deadline {
+            std::thread::sleep(SETTLE / 10);
+            studios = rpc.list_studios()?;
+        }
+        let entries: Vec<&Value> = studios.iter().filter(|s| holds(s)).collect();
+        place.listed = !entries.is_empty();
         // A playtest's windows share the PlaceId and its Edit data model is not current; answer
         // from the last Edit snapshot.
         if entries.iter().any(|s| s["mode"] == "Play") {
@@ -1028,6 +1035,7 @@ pub fn serve(options: Options) -> Result<i32> {
                     cache: SourceCache::new(),
                     studio_id: None,
                     synced: false,
+                    listed: false,
                     ack: None,
                     crashes: VecDeque::new(),
                     backups: Vec::new(),

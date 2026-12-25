@@ -173,6 +173,11 @@ drive("timings", {
 		for _, wrong in { 0, 1.5, -1 } do
 			assert(not pcall(context.metric, context, "wrong", "load", "script", 10, wrong), "accepted")
 		end
+		-- A refused value names its field and its range.
+		local _, id = pcall(context.series, context, "two words", 1)
+		assert(string.find(id, 'series id must be 1 to 96 letters, digits or _ . : / -, not "two words"', 1, true), id)
+		local _, limit = pcall(context.metric, context, "slow", "load", "script", 0)
+		assert(string.find(limit, "thresholdMs must be a number above 0 and at most 600000, not 0", 1, true), limit)
 		context:observe(context:metric("counted", "load", "setup", 10, 250), 0.002)
 		context:observe(context:metric("whole", "load", "setup", 10), 0.002)
 	end,

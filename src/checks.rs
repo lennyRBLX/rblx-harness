@@ -341,7 +341,10 @@ pub fn run_style(args: &[OsString]) -> Result<i32> {
                         .parse::<i64>()?,
                 )
             }
-            "--path" => paths.push(words.next().context("--path needs a value")?),
+            "--path" => {
+                let spec = words.next().context("--path needs a value")?;
+                paths.push(studio::container_path(&crate::lsp::paths::parse_spec(&spec)?));
+            }
             other => anyhow::bail!("unrecognized argument: {other}\n{STYLE_USAGE}"),
         }
     }
@@ -430,6 +433,9 @@ pub fn run_style(args: &[OsString]) -> Result<i32> {
     for family in families {
         print!("{}", family.stdout);
         eprint!("{}", family.stderr);
+        if let Some(note) = &family.note {
+            println!("{note}");
+        }
         status = status.max(family.status);
     }
     Ok(status)

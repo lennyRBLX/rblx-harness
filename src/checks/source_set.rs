@@ -41,6 +41,8 @@ pub struct SourceFamily {
     pub stdout: String,
     pub stderr: String,
     pub findings: Vec<SourceFinding>,
+    /// What a check that ran had to leave out.
+    pub note: Option<String>,
 }
 
 /// What to check in a `SourceSet`.
@@ -106,7 +108,21 @@ fn family(name: &str, status: i32, stdout: String, stderr: String) -> SourceFami
         stdout,
         stderr,
         findings: Vec::new(),
+        note: None,
     }
+}
+
+/// Names the scripts the copy check could not read, since they do not parse.
+fn unparsed_note(reuse: &Value) -> Option<String> {
+    let paths: Vec<&str> =
+        reuse["unparsed"].as_array()?.iter().filter_map(Value::as_str).collect();
+    let more = match paths.len().saturating_sub(5) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let named = paths.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+    (!paths.is_empty())
+        .then(|| format!("WRIT20 left out scripts that do not parse: {named}{more}"))
 }
 
 /// Runs the selected rule families over `set` and returns one result per family, in request
@@ -369,6 +385,9 @@ pub fn check_source_set(set: &SourceSet, check: &SourceCheck) -> Result<Vec<Sour
             &|p: &str| p.to_owned(),
         );
         let mut result = family(name, status, stdout, stderr);
+        if *name == "style" {
+            result.note = unparsed_note(&reply["reuse"]);
+        }
         result.findings = findings
             .into_iter()
             .map(|f| SourceFinding {

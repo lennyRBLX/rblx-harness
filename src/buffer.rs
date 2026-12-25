@@ -1,5 +1,5 @@
 //! Decodes test buffers, summarizes their results and compares their timings.
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
+    path::PathBuf,
     sync::LazyLock,
 };
 
@@ -495,6 +496,44 @@ pub(crate) fn transport_record(line: &str) -> Option<&str> {
     } else {
         record.split_whitespace().next()
     }
+}
+
+/// The console text a saved file stands for: its own text, the text of a console snapshot, or for
+/// the printed result of `studio output` the snapshot that its `OUTPUT|` line names.
+pub(crate) fn saved_console(text: String) -> Result<String> {
+    if let Some(console) = snapshot_console(&text) {
+        return Ok(console);
+    }
+    let named = text
+        .lines()
+        .rev()
+        .filter(|line| line.starts_with("OUTPUT|"))
+        .find_map(|line| line.split_once("|artifact="))
+        .map(|(_, path)| PathBuf::from(path.trim()));
+    let folder = dirs::home_dir().map(|home| home.join(".cache/harness/console"));
+    let Some(path) = named.filter(|p| p.parent() == folder.as_deref()) else {
+        return Ok(text);
+    };
+    if text.lines().any(|line| transport_record(line).is_some()) {
+        return Ok(text);
+    }
+    let saved = std::fs::read_to_string(&path)
+        .with_context(|| format!("the console snapshot {} is gone", path.display()))?;
+    snapshot_console(&saved).ok_or_else(|| anyhow!("{} is not a console snapshot", path.display()))
+}
+
+/// The console and buffer lines of a `harness-console-v1` snapshot. The console may have lost
+/// buffer lines that an earlier snapshot of the same run kept.
+fn snapshot_console(text: &str) -> Option<String> {
+    if !text.trim_start().starts_with('{') {
+        return None;
+    }
+    let saved: Value = serde_json::from_str(text).ok()?;
+    if saved["schema"] != "harness-console-v1" {
+        return None;
+    }
+    let kept = saved["transport"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    Some(saved["console"].as_str().into_iter().chain(kept).collect::<Vec<_>>().join("\n"))
 }
 
 fn lower_hex(s: &str) -> bool {

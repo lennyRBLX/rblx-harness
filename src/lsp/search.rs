@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 const MAX_QUERIES: usize = 16;
 const MAX_QUERY_CHARS: usize = 200;
-const MAX_CONTEXT: usize = 10;
+const MAX_CONTEXT: usize = 20;
 /// Longest line shown, in characters. A longer one is cut around its first match.
 const LINE_CHARS: usize = 300;
 

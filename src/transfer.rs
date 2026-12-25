@@ -4,6 +4,7 @@
 //! uploaded. `push --git` extracts one folder of a project commit to a temporary directory
 //! removed after the push.
 use crate::source_digest::{digest, escape_segment};
+use crate::studio_link::StudioRpc;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
 use clap::Parser;
@@ -489,6 +490,33 @@ pub fn build(package: &Package, revision: &str) -> Result<Built> {
         folders: ctx.folders,
         skipped: ctx.skipped,
     })
+}
+
+/// The note for an open place whose pushed `TestSupport` differs from this harness's. `rpc`
+/// targets the Studio `studio`.
+pub(crate) fn stale_support(rpc: &mut StudioRpc, place: &str, studio: &str) -> Result<Option<String>> {
+    let units = discover(&crate::gates::harness_root())?;
+    let Some(package) = units.iter().find(|p| p.name == TEST_SUPPORT) else {
+        return Ok(None);
+    };
+    let parent = package.parent.join("/");
+    let wanted: BTreeMap<String, String> = build(package, "")?
+        .digests
+        .into_iter()
+        .map(|(path, digest)| (format!("{parent}/{path}"), digest))
+        .collect();
+    let held = rpc.read_digests(&wanted.keys().cloned().collect::<Vec<_>>())?;
+    if held.values().all(Vec::is_empty) {
+        return Ok(None);
+    }
+    let same = |path: &String, digest: &String| held.get(path).is_some_and(|found| found == &[digest.clone()]);
+    let differ = wanted.iter().filter(|(path, digest)| !same(path, digest)).count();
+    Ok((differ > 0).then(|| {
+        format!(
+            "harness-package:{place}|STALE|{TEST_SUPPORT}: {differ} of {} scripts differ from this harness; run `harness packages push {TEST_SUPPORT} --studio-id {studio} --replace`",
+            wanted.len()
+        )
+    }))
 }
 
 /// The harness commit, marked `+dirty` when package sources differ from it.

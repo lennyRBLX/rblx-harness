@@ -43,9 +43,9 @@ struct Member {
 #[derive(Parser)]
 #[command(name = "harness studio source snapshot")]
 struct Snapshot {
-    #[arg(long, value_parser = ["Edit", "Server", "Client"])]
+    #[arg(long, value_parser = any_side)]
     side: String,
-    /// Script instance names as a JSON array, or `-` to read it from stdin; repeatable.
+    /// Script instance path: a JSON array of names, a `/` path or a dot path, or `-` to read it from stdin; repeatable.
     #[arg(long, required = true)]
     path: Vec<String>,
     #[command(flatten)]
@@ -181,14 +181,24 @@ fn side_guard(side: &str) -> Result<String> {
     };
     Ok(out)
 }
-const PATH_USAGE: &str = "--path must be a JSON array of nonempty instance names";
+const PATH_USAGE: &str = "--path must be a JSON array of nonempty instance names, a / path or a dot path";
 fn path_names(path: Option<&str>) -> Result<Vec<String>> {
-    let items: Vec<String> = serde_json::from_str(path.ok_or_else(|| anyhow!("{PATH_USAGE}"))?)
-        .map_err(|_| anyhow!("{PATH_USAGE}"))?;
-    if items.is_empty() || items.iter().any(|s| s.is_empty()) {
-        bail!("{PATH_USAGE}");
-    }
-    Ok(items)
+    let path = path.ok_or_else(|| anyhow!("{PATH_USAGE}"))?;
+    let names = crate::lsp::paths::container_names(path).map_err(|_| anyhow!("{PATH_USAGE}"))?;
+    // One bare word could only be a service, which holds no source.
+    ensure!(names.len() > 1 || path.trim_start().starts_with('['), "{PATH_USAGE}");
+    Ok(names)
+}
+/// The one of `sides` that `text` names, whatever its case.
+fn side_of(text: &str, sides: &[&str]) -> std::result::Result<String, String> {
+    let side = sides.iter().find(|side| side.eq_ignore_ascii_case(text));
+    side.map(|side| side.to_string()).ok_or_else(|| format!("use {}", sides.join(", ")))
+}
+fn any_side(text: &str) -> std::result::Result<String, String> {
+    side_of(text, &["Edit", "Server", "Client"])
+}
+fn running_side(text: &str) -> std::result::Result<String, String> {
+    side_of(text, &["Server", "Client"])
 }
 fn target_code(path: Option<&str>) -> Result<String> {
     let items = path_names(path)?;
@@ -336,6 +346,7 @@ fn deliver(
         exit = exit.max(match reply["Status"].as_str() {
             Some("Unavailable") if failed => 3,
             Some("Failed" | "TimedOut") if judged => 2,
+            Some("Missing") => 2,
             _ if failed => 2,
             _ => 0,
         });
@@ -360,15 +371,17 @@ fn deliver(
 fn snapshot(a: Snapshot) -> Result<i32> {
     let mut inputs = Inputs { stdin_taken: false };
     let mut out = side_guard(&a.side)?;
-    out.push_str(&format!("local Editor = game:GetService(\"ScriptEditorService\")\n{DIGEST_LUAU}local Scripts = {{}}\nlocal function Snapshot(Target)\n    assert(Target:IsA(\"LuaSourceContainer\"), \"Target must contain source\")\n    local Stored = Target.Source\n    local Draft = Editor:GetEditorSource(Target)\n    return {{Path = Target:GetFullName(), StoredDigest = Digest(Stored), EditorDigest = Digest(Draft), DraftMatches = Draft == Stored}}\nend\n"));
+    out.push_str(&format!("local Editor = game:GetService(\"ScriptEditorService\")\n{DIGEST_LUAU}local Scripts = {{}}\nlocal Missing = {{}}\nlocal function Snapshot(Target)\n    assert(Target:IsA(\"LuaSourceContainer\"), \"Target must contain source\")\n    local Stored = Target.Source\n    local Draft = Editor:GetEditorSource(Target)\n    return {{Path = Target:GetFullName(), StoredDigest = Digest(Stored), EditorDigest = Digest(Draft), DraftMatches = Draft == Stored}}\nend\n"));
     for path in &a.path {
         let path = inputs.take("--path", Some(path))?;
+        // A path that names no script leaves the others' digests in the reply.
         out.push_str(&format!(
-            "do\n{}table.insert(Scripts, Snapshot(Target))\nend\n",
-            target_code(path.as_deref())?
+            "do\nlocal Found, Cause = pcall(function()\n{}table.insert(Scripts, Snapshot(Target))\nend)\nif not Found then\n    table.insert(Missing, {{Path = {}, Cause = tostring(Cause)}})\nend\nend\n",
+            target_code(path.as_deref())?,
+            literal(&path_names(path.as_deref())?.join(".")),
         ));
     }
-    out.push_str("return {Scripts = Scripts}\n");
+    out.push_str("if #Missing > 0 then\n    return {Status = \"Missing\", Scripts = Scripts, Missing = Missing}\nend\nreturn {Scripts = Scripts}\n");
     deliver(&a.windows, &a.side, &out, false, |_| {})
 }
 

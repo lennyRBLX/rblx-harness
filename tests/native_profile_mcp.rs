@@ -43,6 +43,22 @@ fn profile_mcp_distinguishes_frame_time_scope_time_and_sampled_cpu() {
     assert!((0.40..0.41).contains(&scope_ms));
     assert!(report["frame_interval_ms"]["max"].as_f64().unwrap() > 17.);
 
+    // Scopes read their per-frame cost in one call, and frame rows come on request.
+    assert!(report["frames"].is_null() && report["scopes"].is_null(), "{frames}");
+    let scopes = mcp::call(
+        root,
+        root,
+        "profile_frames",
+        json!({"path": "frames.json", "scopes": ["Spatial/", "Missing"], "frame_rows": true}),
+    );
+    let report = &scopes["structuredContent"];
+    assert_eq!(report["frames"].as_array().unwrap().len(), 3, "{scopes}");
+    let row = &report["scopes"][0];
+    assert_eq!((&row["frames"], &row["calls"]), (&json!(3), &json!(3)), "{scopes}");
+    assert_eq!(row["frame_ms"]["max"], row["max_call_ms"], "{scopes}");
+    assert!(row["worst_frame"]["frame_id"].is_u64(), "{scopes}");
+    assert_eq!((&report["scopes"][1]["frames"], &report["scopes"][1]["frame_ms"]), (&json!(0), &Value::Null));
+
     let incomplete = mcp::call(
         root,
         root,

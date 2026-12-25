@@ -4,9 +4,9 @@ fake's place, reads, probes, commits and transfers, plus the `shared.__HarnessTr
 and test windows.
 
 State beyond the studio_link fake: `studios` (Edit entries), `test_windows` (`{"id", "role"}`
-entries listed after them), `launch_plan` (one of `ok`, `hang`, `lost` or `busy` per launch; default
-`ok`; a hung or lost test ignores EndTest; `lost` misses the last client and writes `launch_logs`,
-path to text), `run_mode` (a server-only run in the Edit window), `window_attributes` (studio id to
+entries listed after them), `launch_plan` (one of `ok`, `hang`, `lost`, `busy` or `nil` per launch;
+default `ok`; a hung or lost test ignores EndTest; `lost` misses the last client and writes
+`launch_logs`, path to text; `nil` ends at once without windows and appends them), `run_mode` (a server-only run in the Edit window), `window_attributes` (studio id to
 instance path to attributes only that window has), `wait_plan` (studio id to the attributes each
 `wait` call finds changed), `network` (studio id to its settings and ping, which nears the added
 delay with each reading unless `stuck_ping`), `collect_chunk` (most bytes in one chunk), `corrupt`
@@ -165,6 +165,11 @@ def session(state, req, datamodel, studio):
         n = state["launches"]
         if behavior == "busy":
             state["launch"] = "error Failed to start the test because a previous one is still in progress."
+            return reply({"status": "launching"})
+        if behavior == "nil":
+            state["launch"] = "done nil"
+            for path, text in state.get("launch_logs", {}).items():
+                open(path, "a").write(text)
             return reply({"status": "launching"})
         state["launch"] = "pending"
         state["launch_args"] = req["args"]

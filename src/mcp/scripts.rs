@@ -25,8 +25,11 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
+/// Longest wait for Studio to list a place again after a test opened or closed.
+const SETTLE: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -46,8 +49,8 @@ struct SearchScripts {
     /// Search only the scripts at or under this folder, service or script, by instance path.
     #[schemars(length(min = 1))]
     root: Option<String>,
-    /// Lines to add before and after each hit, 0 to 10. Default 0.
-    #[schemars(range(max = 10))]
+    /// Lines to add before and after each hit, 0 to 20. Default 0.
+    #[schemars(range(max = 20))]
     context: Option<usize>,
     /// Hits to return, 1 to 500. Default 100; a page of 12,000 characters may hold fewer.
     #[schemars(range(min = 1, max = 500))]
@@ -237,21 +240,24 @@ fn place_name(
         studio_id,
         mcp_cmd: None,
     };
-    let studios = target.connect()?.list_studios()?;
-    let studio = studios
-        .iter()
-        .find(|s| s["id"] == target.studio_id.as_str())
-        .ok_or_else(|| {
-            anyhow!(
+    let mut rpc = target.connect()?;
+    let deadline = Instant::now() + SETTLE;
+    let place_id = loop {
+        let studios = rpc.list_studios()?;
+        let studio = studios.iter().find(|s| s["id"] == target.studio_id.as_str());
+        let place_id = studio.and_then(|s| {
+            s["place_id"].as_u64().or_else(|| s["place_id"].as_str()?.parse().ok())
+        });
+        // Studio lists no PlaceId for a moment while a test opens or closes.
+        match (studio, place_id.unwrap_or(0)) {
+            (None, _) => bail!(
                 "unknown-studio: {} is not in the Studio list; take an id from list_roblox_studios",
                 target.studio_id
-            )
-        })?;
-    let place_id = &studio["place_id"];
-    let place_id = place_id
-        .as_u64()
-        .or_else(|| place_id.as_str()?.parse().ok())
-        .unwrap_or(0);
+            ),
+            (Some(_), 0) if Instant::now() < deadline => std::thread::sleep(SETTLE / 10),
+            (Some(_), place_id) => break place_id,
+        }
+    };
     let (name, _) = crate::studio::read_places_block(&root.join("AGENTS.md"))?
         .into_iter()
         .find(|(_, id)| *id == place_id)

@@ -81,7 +81,7 @@ pub(crate) fn test_compare(root: &Path, input: TestCompare) -> Result<Value> {
         input.script.clone(),
         input.run.clone(),
     )));
-    collector.feed(&read_text(file, &path, BYTE_LIMIT)?);
+    collector.feed(&buffer::saved_console(read_text(file, &path, BYTE_LIMIT)?)?);
     let records = collector
         .finish()
         .context("check the saved log, side, script and run")?;
@@ -276,7 +276,7 @@ pub(crate) fn debug_console(root: &Path, input: DebugConsole) -> Result<Value> {
         "start_line must be positive and limit must be 1–100"
     );
     let (path, file) = open_project_file(root, &input.path, BYTE_LIMIT)?;
-    let text = read_text(file, &path, BYTE_LIMIT)?;
+    let text = buffer::saved_console(read_text(file, &path, BYTE_LIMIT)?)?;
     let mut outlines = Outlines {
         root,
         place: input.place.as_deref(),
