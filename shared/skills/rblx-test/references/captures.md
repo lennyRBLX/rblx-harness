@@ -9,7 +9,7 @@
 ## Capture and save
 
 - Capture on the selected Studio datamodel while the workload runs. For an independent window, call [`microprofiler_snapshot`](../../../../TOOLS.md#profile) with `studio_id` and `datamodel` (`Edit`, `Client` or `Server`).
-- Run one profiler at a time. Call `CaptureAsync` from a thread that may yield, with up to 256 frames. Read counters from the same result because each capture resets frame limits and counter history. Turn the profiler off and destroy the client on every exit.
+- Run one profiler at a time. Call `CaptureAsync` from a thread that may yield (OPT25), with up to 256 frames. Read counters from the same result because each capture resets frame limits and counter history. Turn the profiler off and destroy the client on every exit (OPT24, OPT26).
 - Set `spec.capture = { seconds = 0.5, frames = 32 }` in the [test runner](procedure.md#runner-and-measurements) to capture during the workload. Use `context:scope(method, workload, index)` to label the run, test, phase and sample index.
 - Retrieve the runner window when `ProfilerState` is `available`, before stopping the playtest. Call `microprofiler_snapshot` with `studio_id`, `datamodel`, the exact driver `runner_path` from the DataModel (for example `["ServerScriptService", "Tests", "Measure.Shop"]`), and `run_id`. Leave the window limits unset.
 - Save viewer-data JSON for tools and HTML for people. `microprofiler_snapshot` returns a summary of the worst frames with full CPU event coverage and warns when too few qualify; the `report.json` it saves beside the viewer data holds every frame. Reuse saved captures whenever they cover the question. Profiler artifacts use their own collection path independent of the test buffer.

@@ -66,7 +66,7 @@ Follow the [logging rules](../../rblx-writer/references/logging.md) for console 
 
 ### Run and report
 
-- Run affected specs through the [shared Jest driver](../../../../TOOLS.md#jest-driver) in stopped Edit, filtered with `testPathPattern` or `testNamePattern`. Pass `drafts = true` to run specs and the modules they require from unsaved editor text; the result says which text ran. Run the full suite for broad changes or on request.
+- Run affected specs through the [shared Jest driver](../../../../TOOLS.md#test-support) in stopped Edit, filtered with `testPathPattern` or `testNamePattern`. Pass `drafts = true` to run specs and the modules they require from unsaved editor text; the result says which text ran. Run the full suite for broad changes or on request.
 - While iterating, run the target row and its direct controls. Before accepting, re-score every row and name any that got worse.
 - Report a check over several conditions per condition. Score every recorded item, and show a watched subset as its own column.
 - Judge acceptance from source on a fresh run. A decode reports a run `stale` when its recorded spec or subject digests differ from the scripts in the Studio it names. Rerun a stale result; never restore old source to make a run pass.

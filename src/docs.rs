@@ -118,14 +118,6 @@ pub fn run(root: &Path, args: &[OsString]) -> Result<i32> {
     Ok(0)
 }
 
-fn first_sentence(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let end = (0..bytes.len())
-        .find(|&i| bytes[i] == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace))
-        .map_or(text.len(), |i| i + 1);
-    text[..end].split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
@@ -139,9 +131,16 @@ fn harness_prefix(root: &Path) -> &'static str {
     }
 }
 
-/// The managed block: the `harness` CLI entry and the MCP tool entry.
+/// The managed block: the `harness` CLI entry and the MCP tool entry. The MCP entry names each
+/// group's tools only: a tool's own description says when to use it, and its schema holds its
+/// arguments and limits.
 pub(crate) fn tools_block(root: &Path) -> String {
     let prefix = harness_prefix(root);
+    let reference = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!(" The [harness reference]({prefix}TOOLS.md) maps every command.")
+    };
     let mut out = format!(
         "{TOOLS_BEGIN}\n## harness\n\n`{prefix}src/` · R / S / N · Roblox setup and development.\n\n| Cmd | Effect |\n|---|---|\n"
     );
@@ -152,20 +151,14 @@ pub(crate) fn tools_block(root: &Path) -> String {
         ));
     }
     out.push_str(&format!(
-        "\n- Put `--root <project>` before the family. Help lists each family's commands; the [harness reference]({prefix}TOOLS.md) holds flags and limits.\n- Regenerate this entry with `harness docs tools`.\n\n## rblx_harness MCP\n\n`{prefix}src/mcp.rs` · R / S · Project tools served to agents.\n\n| Group | Tool | Use |\n|---|---|---|\n"
+        "\n- Put `--root <project>` before the family. `--help` after a family or a command prints its usage, flags, defaults, limits and one example.{reference}\n- Regenerate this entry with `harness docs tools`.\n\n## rblx_harness MCP\n\n`{prefix}src/mcp.rs` · R / S · Project tools served to agents.\n\n| Group | Tools |\n|---|---|\n"
     ));
-    let described: BTreeMap<_, _> = crate::mcp::tools().into_iter().collect();
     for (group, names) in TOOL_GROUPS {
-        for name in *names {
-            let description = described.get(*name).map_or("", String::as_str);
-            out.push_str(&format!(
-                "| {group} | `{name}` | {} |\n",
-                cell(&first_sentence(description))
-            ));
-        }
+        let tools: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+        out.push_str(&format!("| {group} | {} |\n", tools.join(", ")));
     }
     out.push_str(&format!(
-        "\n- Paths are project-relative. Long results page.\n- Find shared modules with `lsp_symbols`; `lsp_inspect` hover reads their header comments.\n{TOOLS_END}"
+        "\n- Each tool's description says when to use it; its schema holds its arguments and limits. Paths are project-relative. Long results page.\n- Find shared modules with `lsp_symbols`; `lsp_inspect` hover reads their header comments.\n{TOOLS_END}"
     ));
     out
 }

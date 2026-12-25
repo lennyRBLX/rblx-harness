@@ -215,7 +215,7 @@ fn project_setup_installs_shared_rules_and_preserves_tool_reference() {
     let tools = read(root, "TOOLS.md");
     assert!(tools.contains("rblx-harness/TOOLS.md#conventions"));
     assert!(tools.contains("<!-- BEGIN rblx-harness tools -->\n## harness\n"));
-    assert!(tools.contains("| Find code | `project_inspect` |"));
+    assert!(tools.contains("| Find code | `project_inspect`, `search_scripts` |"));
     assert!(!root.join("PACKAGES.md").exists());
     let customized = format!("{tools}\n## Project tool\n");
     put(root, "TOOLS.md", &customized);

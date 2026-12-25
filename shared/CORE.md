@@ -24,7 +24,7 @@
 ## Tools
 
 - Put tools under `.tools/`: Write non-Luau tools in Rust. Extend a tool before adding one.
-- List each tool in root `TOOLS.md`: `## <name>`, a `` `path` · access · purpose. `` line, a `| Cmd | Effect |` table, then flag and limit bullets.
+- List each tool in root `TOOLS.md`: `## <name>`, a `` `path` · access · purpose. `` line, a `| Cmd | Effect |` table, then bullets only for facts that `--help` and the tool's schema leave out. Merge tools that share a command family into one entry.
 - Start each harness module with a one-sentence header (WRIT66). Type each public function's parameters and return (WRIT67) and give it a one-line doc comment.
 - After a tool changes, run `harness docs tools`. `harness check project` reports drift.
 

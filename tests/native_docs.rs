@@ -28,7 +28,7 @@ fn tool_index_drift_is_reported_and_regenerated() {
     assert_eq!(docs(root, "tools"), "docs|CURRENT|TOOLS.md\n");
     let tools = fs::read_to_string(root.join("TOOLS.md")).unwrap();
     assert!(tools.contains("| `harness docs --help` |"), "{tools}");
-    assert!(tools.contains("| Find code | `project_inspect` |"), "{tools}");
+    assert!(tools.contains("| Find code | `project_inspect`, `search_scripts` |"), "{tools}");
     assert!(!tools.contains("PACKAGES.md"), "{tools}");
     assert!(!root.join("PACKAGES.md").exists());
     let retired = Command::new(env!("CARGO_BIN_EXE_harness"))

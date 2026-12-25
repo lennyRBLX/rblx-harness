@@ -27,7 +27,7 @@ Read the lines a lookup returns with `read_script`. A closed place answers `plac
 - Reserve `table.create(n, fillTable)` for shared references. Create a distinct table per slot when entries need independent state. Use `table.clear` to reset owned scratch tables and retain capacity when alias behavior allows it. Distinguish cached nil from a miss. Bound pools and reset reused state. Use stacks or loops for unbounded traversal.
 - Use plain `string.find(..., 1, true)` for literals; escape external pattern input. Use format for precision, interpolation for substitution, `table.concat` for bulk.
 - Distinguish bytes, codepoints and graphemes. Validate external UTF-8, handle `utf8.len` failure, and truncate UI text at grapheme boundaries.
-- Use `os.clock` for elapsed time, epoch time for stored dates, `GetServerTimeNow` for shared timelines. Treat client timestamps as untrusted.
+- Use `os.clock` for elapsed time (BC8), epoch time for stored dates, `GetServerTimeNow` for shared timelines. Treat client timestamps as untrusted.
 - Use `error(message, 2)` for caller contract failures. Protected-call errors are unknown values; traceback handlers must not yield.
 - When passing a colon method to `pcall`, pass its receiver explicitly. Use protected calls when failures have defined handling or owned state must be released after failure. Do not wrap cleanup calls in `pcall` solely to discard errors.
 - Reuse project Signal/Trove/Retry packages. Keep metatable/newproxy patterns out of owned game code (WRIT18).

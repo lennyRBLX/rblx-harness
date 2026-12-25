@@ -14,4 +14,4 @@ Use the [harness tokens](rblx-harness/TOOLS.md#conventions).
 |---|---|
 | `harness --help` | List command families |
 
-- See the [harness command reference](rblx-harness/TOOLS.md) for flags and limits.
+- The [harness command reference](rblx-harness/TOOLS.md) maps every command. `--help` after a command prints its flags and limits.

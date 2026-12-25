@@ -202,7 +202,7 @@ const COMMANDS: &[Command] = &[
         about: "Compare files, Studio scripts or Studio drafts and print hunks as JSON.",
         flags: &[
             ("--path <path>", "Repository path, or instance path with --drafts. Repeat for more."),
-            ("--overlap", "Compare the paths across local worktrees."),
+            ("--overlap", "Compare the paths across local worktrees. A scan stops at 20 seconds or 20 peers; skipped coverage reads unknown."),
             ("--studio", "Compare a place's scripts with the session or lease baseline."),
             ("--drafts", "With --studio: compare editor drafts with stored source."),
             ("--place <name>", "Place name from the AGENTS.md places block. Needed when several are mapped."),
@@ -359,7 +359,7 @@ const COMMANDS: &[Command] = &[
         ],
         more: &[
             TARGET,
-            ("--mode <flat|singleton>", "flat replaces a flat export table; singleton rebinds functions. Default flat."),
+            ("--mode <flat|singleton>", "flat replaces a flat export table; singleton rebinds functions. Default flat. A target keeps the mode of its first patch."),
             ("--source <text|->", "flat: the whole candidate source, or - for stdin."),
             PAIRS,
             DIGEST,
@@ -386,7 +386,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         path: "studio reload invoke",
-        about: "Call a function on the live module and return its values, or collect a call that was still running.",
+        about: "Call a function on the live module and return its values, or collect a call that was still running. Instances return their full name and class; tables stop at depth 4 and 64 entries. The bridge keeps its last 24 calls.",
         flags: &[
             SIDE,
             RELOAD_SESSION,
@@ -417,7 +417,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         path: "studio reload gui",
-        about: "List the buttons and text boxes a client's player can click, and where. Takes --side Client.",
+        about: "List the buttons and text boxes a client's player can click, and where. Takes --side Client. Input points leave out the top inset that Screenshot points include; a covering object is not checked.",
         flags: &[
             SIDE,
             RELOAD_SESSION,
@@ -432,7 +432,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         path: "studio reload watch",
-        about: "Record an instance's signals and changes, or read the record.",
+        about: "Record an instance's signals and changes, or read the record. One bridge holds 512 events and counts the ones it drops.",
         flags: &[
             SIDE,
             RELOAD_SESSION,

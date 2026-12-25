@@ -43,4 +43,4 @@ Average first (total/count, ms to three decimals), spikes second. Keep raw buffe
 
 ## Bulk artifacts
 
-Write bytes with `require(TestSupport.Artifact).Write(driver, runId, value)`; in a run without a driver script, pass `context.driver`, the run folder. Collect with [studio artifact](../../../../TOOLS.md#test-results-and-captures) before releasing the driver. Each run is immutable and lives under `Artifacts/<run>/<page>`.
+Write bytes with `require(TestSupport.Artifact).Write(driver, runId, value)`; in a run without a driver script, pass `context.driver`, the run folder. Collect with [studio artifact](../../../../TOOLS.md#output-and-artifact) before releasing the driver. Each run is immutable and lives under `Artifacts/<run>/<page>`.

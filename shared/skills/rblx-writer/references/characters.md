@@ -4,7 +4,7 @@ Use these controls on the owning client and check [what other clients see](repli
 
 ## Movement
 
-- Call `Humanoid:Move` in `PreSimulation`. Default controls overwrite calls made in `Heartbeat`. (Studio 0.751, 2026-12)
+- Call `Humanoid:Move` in `PreSimulation` (BC9). Default controls overwrite calls made in `Heartbeat`. (Studio 0.751, 2026-12)
 - Let one system set facing each frame. Two writes from different systems slow walking to a crawl. (Studio 0.751, 2026-12)
 - Set `WalkSpeed` each `PreSimulation` without a separate velocity system. The body gains about 4.12 studs/s per step and holds steady speeds within 0.5%, even on slopes and in the air. (Studio 0.751, 2026-12)
 - To strafe along walls at full speed, `Blockcast` the body with its size reduced by 0.1 studs along the travel axis. This costs about 4 µs per step. With only a knee ray, the body sticks at about 5 studs/s. (Studio 0.751, 2026-12)
