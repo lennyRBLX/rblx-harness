@@ -24,9 +24,11 @@ pub(super) struct LspReport {
     pub sync: Value,
     /// Scripts read as open editor drafts, which differ from the stored source. Absent without
     /// any; at most 50, with `drafts_total` when there are more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafts: Option<Vec<String>>,
     /// Scripts left out because their text is not UTF-8. Absent without any; at most 50, with
     /// `not_utf8_total` when there are more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_utf8: Option<Vec<String>>,
     /// Feature fields: `items` rows name scripts by instance path with 1-based line and column.
     #[serde(flatten)]

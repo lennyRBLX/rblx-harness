@@ -77,12 +77,16 @@ struct ScriptHit {
     /// The line. One over 300 characters is cut around its first match, between `…`.
     text: String,
     /// True when `text` is cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     clipped: Option<bool>,
     /// The queries the line matches, when the call has several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     queries: Option<Vec<String>>,
     /// With context: the lines before, each as `<number>→<text>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     before: Option<String>,
     /// With context: the lines after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<String>,
 }
 
@@ -93,6 +97,7 @@ struct ScriptHits {
     /// Scripts searched.
     searched: usize,
     /// Vendored scripts left out. Absent when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     vendored_skipped: Option<usize>,
     /// Each query with its matching lines on all pages.
     queries: Vec<QueryCount>,
@@ -101,14 +106,18 @@ struct ScriptHits {
     /// Matching lines by path, then line.
     hits: Vec<ScriptHit>,
     /// The cursor of the next page. Absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     next_cursor: Option<usize>,
     /// Scripts searched as open editor drafts, which differ from the stored source. Absent
     /// without any; at most 50, with `drafts_total` when there are more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     drafts: Option<Vec<String>>,
     /// Scripts left out because their text is not UTF-8. Absent without any; at most 50, with
     /// `not_utf8_total` when there are more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     not_utf8: Option<Vec<String>>,
     /// `play-mode-stale` when the place is playing and the last Edit snapshot answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     stale: Option<String>,
 }
 
@@ -142,6 +151,7 @@ struct ReadScript {
 struct ScriptPage {
     place: String,
     /// The open Studio that holds the place. Absent while it plays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     studio_id: Option<String>,
     /// Exact instance path, joined with `/`.
     path: String,
@@ -156,12 +166,16 @@ struct ScriptPage {
     /// The lines, each as `<number>→<text>`.
     text: String,
     /// The start_line of the next page. Absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     next_line: Option<usize>,
     /// With find: matching lines from start_line to end_line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     matches: Option<usize>,
     /// Numbers of lines too long for a page, which `text` holds only the start of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     clipped: Option<Vec<usize>>,
     /// `play-mode-stale` when the place is playing and the last Edit snapshot answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     stale: Option<String>,
 }
 

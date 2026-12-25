@@ -75,7 +75,9 @@ your last edit.
 profile_flamegraph or script_hotspots attribute time, profile_memory reads memory, \
 microprofiler_scopes explains engine labels. Each returns numbers with units and frame IDs.";
 
-/// Check a result against its declared type, then send it as structured content.
+/// Check a result against its declared type, then send it as structured content. The check passes
+/// a missing `Option` field, but the output schema requires it unless it has
+/// `skip_serializing_if`.
 fn reply<T: DeserializeOwned>(value: Value, failed: bool) -> Result<CallToolResult> {
     serde_json::from_value::<T>(value.clone())
         .context("the harness built a result that breaks its output schema")?;

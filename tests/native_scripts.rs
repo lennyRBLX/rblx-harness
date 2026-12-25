@@ -18,10 +18,11 @@ use std::{
 const BIN: &str = env!("CARGO_BIN_EXE_harness");
 const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
 const SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-/// Ports 28127 to 28129, apart from the other broker tests.
+/// Ports 28127 to 28130, apart from the other broker tests.
 const READ_PLACE: u64 = 12768 * 17 + 8127;
 const EDIT_PLACE: u64 = 12768 * 17 + 8128;
 const SEARCH_PLACE: u64 = 12768 * 17 + 8129;
+const SCHEMA_PLACE: u64 = 12768 * 17 + 8130;
 
 const COMBAT: &str = "ServerScriptService/Tests/LIVE.Combat";
 const COMBAT_ARRAY: &str = r#"["ServerScriptService","Tests","LIVE.Combat"]"#;
@@ -543,6 +544,112 @@ fn search_scripts_finds_text_across_a_place_by_root_with_context_and_pages() {
     f.set_script(COMBAT, "source", json!("changed\n"));
     let stale = f.ok("search_scripts", json!({"queries": ["Load(1)"]}));
     assert_eq!((&stale["stale"], &stale["total"]), (&json!("play-mode-stale"), &json!(1)), "{stale}");
+    drop(broker);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output schemas
+
+/// Reply fields that are left out when they have nothing to say.
+const OPTIONAL: [&str; 9] = [
+    "studio_id",
+    "next_line",
+    "matches",
+    "clipped",
+    "vendored_skipped",
+    "next_cursor",
+    "drafts",
+    "not_utf8",
+    "stale",
+];
+
+#[test]
+fn script_and_language_server_replies_match_their_output_schemas() {
+    if !SUPPORTED {
+        println!("UNRUN|the custom luau-lsp build exists only for macOS arm64");
+        return;
+    }
+    const LONG: &str = "ServerScriptService/Long";
+    const BLOB: &str = "ServerScriptService/Blob";
+    let long: String = (1..=700)
+        .map(|i| format!("\tcount += {i} -- tally\n"))
+        .collect();
+    let f = Fixture::new(
+        SCHEMA_PLACE,
+        json!([
+            {"path": COMBAT, "class": "Script", "source": COMBAT_SOURCE},
+            {"path": LONG, "class": "ModuleScript", "source": long},
+            {"path": BLOB, "class": "ModuleScript",
+             "source": format!("return \"{}\"\n", "x".repeat(20_000))},
+            {"path": "ReplicatedStorage/Packages/_Index/signal/Signal", "class": "ModuleScript",
+             "source": "return 1\n"},
+        ]),
+    );
+    let broker = f.start();
+    let listed = mcp::list_tools(&f.project, &f.home);
+    // Each reply passes its tool's schema and holds exactly the `present` optional fields.
+    let check = |tool: &str, args: Value, present: &[&str]| {
+        let tools = listed["tools"].as_array().unwrap();
+        let schema = &tools.iter().find(|t| t["name"] == tool).unwrap()["outputSchema"];
+        let reply = f.ok(tool, args.clone());
+        let errors = mcp::schema_errors(schema, &reply, schema, tool);
+        assert!(errors.is_empty(), "{tool} {args}: {errors:#?}");
+        let held: Vec<&str> = OPTIONAL
+            .into_iter()
+            .filter(|name| reply.get(name).is_some())
+            .collect();
+        assert_eq!(held, present, "{tool} {args}");
+        reply
+    };
+
+    check("read_script", json!({"path": COMBAT}), &["studio_id"]);
+    check(
+        "read_script",
+        json!({"path": COMBAT, "find": "Load("}),
+        &["studio_id", "matches"],
+    );
+    check("read_script", json!({"path": LONG}), &["studio_id", "next_line"]);
+    check("read_script", json!({"path": BLOB}), &["studio_id", "clipped"]);
+    check(
+        "search_scripts",
+        json!({"queries": ["Load(1)"], "vendored": true}),
+        &[],
+    );
+    let rows = check(
+        "search_scripts",
+        json!({"queries": ["Load(1)", "tally"], "context": 1, "limit": 2}),
+        &["vendored_skipped", "next_cursor"],
+    );
+    for field in ["queries", "before", "after"] {
+        assert!(rows["hits"][0].get(field).is_some(), "{field}: {rows}");
+    }
+    let cut = check(
+        "search_scripts",
+        json!({"queries": ["xxx"], "vendored": true}),
+        &[],
+    );
+    assert_eq!(cut["hits"][0]["clipped"], true, "{cut}");
+    let outline = json!({"kind": "document", "path": COMBAT});
+    check("lsp_symbols", outline.clone(), &[]);
+
+    // A draft and a script that is not UTF-8.
+    f.set_script(LONG, "editor", json!("return 2\n"));
+    f.set_script(BLOB, "not_utf8", json!(true));
+    check(
+        "search_scripts",
+        json!({"queries": ["Load(1)"], "vendored": true}),
+        &["drafts", "not_utf8"],
+    );
+    check("lsp_symbols", outline, &["drafts", "not_utf8"]);
+
+    // The last Edit snapshot, while the place plays.
+    f.set_mode("Play");
+    check("read_script", json!({"path": COMBAT}), &["stale"]);
+    check(
+        "search_scripts",
+        json!({"queries": ["Load(1)"], "vendored": true}),
+        &["drafts", "not_utf8", "stale"],
+    );
     drop(broker);
 }
 

@@ -168,6 +168,7 @@ const CASES: &[&str] = &[
     "check project reports broken doc links",
     "search_scripts finds text across a place by root with context and pages",
     "read_script pages dotted scripts, finds plain text and marks drafts",
+    "script and language server replies match their output schemas",
     "edit_script commits pairs once and refuses ambiguous pairs, drafts and Play",
     "hook renames a short range name without approving the read",
     "hook points dotted Studio paths at the harness script tools",
