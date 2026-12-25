@@ -6,7 +6,7 @@ use crate::{gates, source::SourceSet};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     process::Command,
@@ -46,9 +46,9 @@ pub struct SourceFamily {
 /// What to check in a `SourceSet`.
 #[derive(Clone, Debug, Default)]
 pub struct SourceCheck {
-    /// Families to run; empty means correctness, replication and style. `modules` checks module
-    /// headers (WRIT66), typed public functions (WRIT67) and `any` in them (WRIT68, advisory);
-    /// select it for harness-owned modules only.
+    /// Families to run; empty means all but `modules`, which checks module headers (WRIT66),
+    /// typed public functions (WRIT67) and `any` in them (WRIT68, advisory); select it for
+    /// harness-owned modules only.
     pub families: Vec<String>,
     /// Instance paths whose scripts and descendants are checked; `None` checks every entry.
     pub selected: Option<Vec<String>>,
@@ -63,6 +63,8 @@ const FAMILIES: [&str; 5] = [
     "performance",
     "modules",
 ];
+/// The families a check runs when it names none.
+pub(super) const DEFAULT_FAMILIES: [&str; 4] = ["correctness", "replication", "style", "performance"];
 const MICROPROFILER: &str = "ReplicatedStorage/Packages/MicroProfiler";
 
 fn tool(family: &str) -> &'static str {
@@ -112,7 +114,7 @@ fn family(name: &str, status: i32, stdout: String, stderr: String) -> SourceFami
 pub fn check_source_set(set: &SourceSet, check: &SourceCheck) -> Result<Vec<SourceFamily>> {
     let mut names: Vec<&str> = Vec::new();
     let requested: Vec<&str> = if check.families.is_empty() {
-        vec!["correctness", "replication", "style"]
+        DEFAULT_FAMILIES.to_vec()
     } else {
         check.families.iter().map(String::as_str).collect()
     };
@@ -263,6 +265,9 @@ pub fn check_source_set(set: &SourceSet, check: &SourceCheck) -> Result<Vec<Sour
         }
     };
 
+    // Correctness and performance share the OPT15 and OPT20 pairing checks. When both run,
+    // correctness reports the finding, as an error.
+    let mut judged = HashSet::new();
     for (slot, name, _, _) in &jobs {
         let tool = tool(name);
         let job = reply["jobs"]
@@ -350,6 +355,12 @@ pub fn check_source_set(set: &SourceSet, check: &SourceCheck) -> Result<Vec<Sour
                     continue;
                 }
             }
+        }
+        let key = |f: &Finding| (f.path.clone(), f.line, f.col, f.id.clone(), f.subject.clone());
+        match *name {
+            "correctness" => judged.extend(findings.iter().map(key)),
+            "performance" => findings.retain(|f| !judged.contains(&key(f))),
+            _ => {}
         }
         let (status, stdout, stderr) = report_text(
             tool,

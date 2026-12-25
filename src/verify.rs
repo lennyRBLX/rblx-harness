@@ -39,6 +39,7 @@ const CASES: &[&str] = &[
     "help follows the usage lines of a family",
     "module rules judge Studio sources",
     "profile MCP distinguishes frame time, scope time and sampled CPU",
+    "profile frames count FastCluster work in a marker window",
     "profile scopes find engine labels by text",
     "profile snapshot saves package exports and cleans up",
     "profile snapshot returns a short summary and names missing coverage",

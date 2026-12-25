@@ -1,5 +1,5 @@
 use crate::{
-    profile::frame_mcp::{physics, summary},
+    profile::frame_mcp::{self, summary},
     studio::StudioRpc,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -208,7 +208,10 @@ fn capture_with(
     ] {
         result[key] = json!(crate::relative_source_path(root, &saved.join(name))?);
     }
-    result["physics"] = physics::report(viewer);
+    let mut blocks = frame_mcp::blocks(viewer);
+    for key in ["physics", "fast_clusters"] {
+        result[key] = blocks[key].take();
+    }
     result["datamodel"] = json!(side);
     result["studio_id"] = json!(input.studio_id);
     let released = execute("release", None).and_then(|reply| {
@@ -299,7 +302,12 @@ mod tests {
     fn physics_split_matches_profile_frames_on_the_saved_capture() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let viewer = fixture::viewer(&[0., 4., 16.], fixture::STEP);
+        let rebuild = [
+            (1, "updateInvalidatedFastClusters", 9., 10.),
+            (1, "FastCluster::updateGeometry", 9.25, 9.75),
+            (1, "FastCluster::finalizeSkinningAndEntities", 9.5, 9.625),
+        ];
+        let viewer = fixture::viewer(&[0., 4., 16.], &[fixture::STEP, &rebuild].concat());
         let frames: Vec<_> = viewer["Frames"]
             .as_array()
             .unwrap()
@@ -350,5 +358,13 @@ mod tests {
         let saved = frame_mcp::frames(&root, &serde_json::from_value(args).unwrap()).unwrap();
         assert_eq!(snapshot["physics"]["status"], "available", "{snapshot}");
         assert_eq!(snapshot["physics"], saved["physics"]);
+        assert_eq!(
+            snapshot["fast_clusters"]["verdict"], "1 full geometry rebuild",
+            "{snapshot}"
+        );
+        assert_eq!(
+            snapshot["fast_clusters"].to_string(),
+            saved["fast_clusters"].to_string()
+        );
     }
 }

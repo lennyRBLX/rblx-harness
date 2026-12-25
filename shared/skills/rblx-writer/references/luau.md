@@ -25,7 +25,7 @@ Read the lines a lookup returns with `read_script`. A closed place answers `plac
 - Preserve nil-bearing packs with `table.pack`, `.n`, `table.unpack(args, 1, args.n)`. Only a final call/vararg expands; parentheses truncate. Raw value varargs are not an iterator.
 - Use `#` for dense arrays; count sparse tables explicitly and use `next(t) == nil` for dictionary emptiness. Remove backwards, or revisit swap-removed indices.
 - Reserve `table.create(n, fillTable)` for shared references. Create a distinct table per slot when entries need independent state. Use `table.clear` to reset owned scratch tables and retain capacity when alias behavior allows it. Distinguish cached nil from a miss. Bound pools and reset reused state. Use stacks or loops for unbounded traversal.
-- Use plain `string.find(..., 1, true)` for literals; escape external pattern input. Use format for precision, interpolation for substitution, `table.concat` for bulk.
+- Call string functions through the library, as `string.sub(s, i, j)`. Use plain `string.find(..., 1, true)` for literals; escape external pattern input. Use format for precision, interpolation for substitution, `table.concat` for text built in a loop. (OPT27)
 - Distinguish bytes, codepoints and graphemes. Validate external UTF-8, handle `utf8.len` failure, and truncate UI text at grapheme boundaries.
 - Use `os.clock` for elapsed time (BC8), epoch time for stored dates, `GetServerTimeNow` for shared timelines. Treat client timestamps as untrusted.
 - Use `error(message, 2)` for caller contract failures. Protected-call errors are unknown values; traceback handlers must not yield.

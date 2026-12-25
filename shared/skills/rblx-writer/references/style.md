@@ -33,7 +33,7 @@
 
 ### State and data
 
-- <a name="owned-state"></a>Create owned tables when first needed; constructors hold only the fields every entry uses. Copy shallowly, and mutate only owned state. (WRIT53)
+- <a name="owned-state"></a>Give each record all its fields in one table literal, in one key order, so records share a shape. A singleton creates its owned tables when first needed. Copy shallowly, and mutate only owned state. (WRIT53)
 - <a name="table-shapes-and-keys"></a>Keep each table list-like or dictionary-like, and iterate generically. Key Roblox values by Instance only, never in weak tables. (WRIT43, WRIT44, WRIT51)
 - <a name="bindings-and-builtins"></a>Use `const` for fixed bindings and `local` for mutable ones. Call builtins directly. (WRIT49, WRIT58)
 - <a name="unused-code"></a>Remove unused locals, parameters, assignments and commented-out code. (WRIT48, WRIT50)

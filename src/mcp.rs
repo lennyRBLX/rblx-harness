@@ -49,8 +49,7 @@ write_boilerplate or the Studio MCP's multi_edit.
 write_boilerplate returns the new script's path. For type and data edits use `harness types \
 write`.
 - Check code: after an edit, before review. `harness check studio --studio-id ID --path PATH` \
-checks types, correctness, replication and style; for static performance findings add `--only \
-performance`.
+checks types, correctness, replication, style and performance.
 - Language server: for scripts in an open Studio place, by instance path and a name or 1-based \
 line and column. lsp_diagnostics returns type errors and lints; lsp_symbols finds declarations and \
 outlines; lsp_navigate follows definitions, references, calls and requires; lsp_inspect reads \

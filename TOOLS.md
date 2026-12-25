@@ -159,12 +159,12 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 | `correctness` | `tools/deny_scan/rules/` | Luau and engine mistakes, parallel and profile flow, literal codec widths and ranges |
 | `replication` | `tools/replication_audit/rules/` | Replication and remote usage |
 | `style` | `tools/style_assess/rules/` | Layout, statements, naming, and exact function copies across the place (WRIT20) |
-| `performance` | `tools/perf_audit/rules/` | Per-frame cost patterns, parallel writes and profiler misuse |
+| `performance` | `tools/perf_audit/rules/` | Per-frame and loop cost patterns, parallel writes and profiler misuse |
 | `modules` | `tools/module_audit/rules/` | Harness module headers (WRIT66) and typed public functions (WRIT67, WRIT68) |
 
-- `check studio` defaults to `correctness`, `replication` and `style`. Style needs the API globals cache.
+- `check studio` defaults to `correctness`, `replication`, `style` and `performance`. Style needs the API globals cache.
 - Each rule is the file `<ID>.luau` in its family's folder. A finding prints its rule ID, subject and remedy, and a style remedy names its `style.md` anchor.
-- Against the session baseline, a finding on an unchanged line is old. Only new errors block. WRIT52–WRIT57, WRIT59–WRIT63 and WRIT68 advise and leave the exit status at 0.
+- Against the session baseline, a finding on an unchanged line is old. Only new errors block. WRIT52–WRIT57, WRIT59–WRIT63, WRIT68 and every `performance` rule but OPT24 and OPT25 advise and leave the exit status at 0.
 - A script's status is `blocked`, `missing`, `unrun` (types not checked), `unavailable` (a family could not run) or `clear`. The first three exit 2. The last line says whether types were checked.
 - `check project` ends with `project-gate|READY|…`, or with `project-gate|FAILED|errors=<n>` and exit 2. It rejects `*.lua`, `*.luau`, `*.rbxm(x)`, `*.rbxl(x)` and JSON instance maps outside `rblx-harness` and dot folders.
 - `--invariants` takes a JSON object. Its keys, all optional: `mode`, `enabled` (path to boolean), `counts` (`path`, optional `class`, and `equals`, `min` or `max`), `absent` (paths), `properties` (path to an object of expected values) and `absent_names` (names, or `{"name", "under"}`).
@@ -315,13 +315,14 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 | `harness scaffold module --test <Mode>.<Name> --place <Place> --studio-id <id> [--side <server\|client>]` | Create a disabled test driver, or for `LIVE` a server and client pair, and push `TestSupport` when absent |
 | `require(TestSupport.JestDriver).Start(roots, { runId, testPathPattern?, testNamePattern?, drafts? })` | Start matching Jest Roblox 3.21.0 specs in stopped Edit in a spawned thread and return the run ID at once |
 | `… .RunAsync(roots, options)` | Run them in the calling thread and return the result |
-| `Runner.RunAsync(driver, spec)` | Run one spec; `spec.subjects` lists modules whose digests the run records |
+| `Runner.RunAsync(driver, spec)` | Run one spec; `spec.subjects` lists modules whose digests and compiler directives the run records |
 | `Runner.RunAsync(runId, spec)` | Run a spec from any caller under a run ID, with no driver script in the place |
+| `context:metric(method, workload, kind, thresholdMs, operations?)` · `context:measure(metric, callback)` | Time a workload; with `operations` per observation, comparisons add nanoseconds per operation |
 | `context:series(id, limit)` · `context:sample(series, value, index?, detail?)` | Keep the worst sample of a quantity and check it once against `limit` |
 | `context:within(id, actual, expected, limit, index?, detail?)` | Check one value; `index` and `detail` print on failure |
 | `context:case(id, { frameRate?, tolerance? }, body)` | Run a case, record its rates and gate it on frame rate; returns `pass`, `fail` or `unrun` |
 | `PeerTiming.new()` · `Stamp` · `Observe` · `Summary` | Time events between server and clients on the server clock; `Publish` and `Watch` carry stamps in attributes |
-| `RemoteCensus.new([limit])` · `Record` · `Report` | Count sends, peak, mean and p95 bytes per remote; flag unreliable sends over `limit` (default 900 B) |
+| `RemoteCensus.new([limit])` · `Size` · `Record` · `Report` | Count sends, sends per second, peak, mean and p95 bytes per remote; flag unreliable sends over `limit` (default 900 B). `Size` estimates plain numbers at 9 B each |
 | `PeerTiming` and `RemoteCensus` `Check(…, context, …)` | Turn their results into Runner checks |
 
 - Push the Jest packages and `TestSupport` with `harness packages push Jest <studio>`. Each root holds a `jest.config` ModuleScript. `drafts = true` runs specs and the modules they require from editor text.

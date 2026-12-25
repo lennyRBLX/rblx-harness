@@ -238,10 +238,10 @@ fn scaffolded_live_pair_passes_check_studio() {
     assert!(log.contains(&format!("{client}|LocalScript|place=Lobby|TestSupport=pushed")));
     assert_eq!(state["pushes"].as_array().unwrap().len(), 2);
 
-    // Both halves pass the correctness, replication and style rules.
+    // Both halves pass the correctness, replication, style and performance rules.
     let report = place.check(&[server, client]);
     assert_eq!(report["missing"], json!([]), "{report}");
-    assert_eq!(report["rules"].as_array().unwrap().len(), 3, "{report}");
+    assert_eq!(report["rules"].as_array().unwrap().len(), 4, "{report}");
     for family in report["rules"].as_array().unwrap() {
         assert_eq!(family["status"], 0, "{report}");
         assert_eq!(family["findings"], json!([]), "{report}");
@@ -374,6 +374,12 @@ fn runner_run_then_subject_edit_decodes_as_stale() {
         "current",
         "{current}"
     );
+    for source in current["structuredContent"]["records"][0]["result"]["sources"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(source["compile"], json!({"optimize": null, "native": false}), "{current}");
+    }
 
     // An edit to the subject after the run makes the run stale.
     let mut state = place.state();

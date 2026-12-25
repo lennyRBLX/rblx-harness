@@ -1234,6 +1234,47 @@ return m
 '''
 
 [[case]]
+id = "WRIT53"
+name = "record_fields_stay_together"
+pass = '''
+const m = {}
+
+-- privates
+local function open(id: string)
+	return { id = id, hits = 0 }
+end
+
+-- publics
+function m:Load(): ()
+	const first = open("first")
+	const second = open("second")
+	consume(first.hits, second.id)
+end
+
+return m
+'''
+fail = '''
+const m = {
+	__records = {},
+}
+
+-- privates
+local function open(id: string)
+	return { id = id, hits = 0 }
+end
+
+-- publics
+function m:Load(): ()
+	const first = open("first")
+	const second = open("second")
+	table.insert(self.__records, first)
+	consume(first.hits, second.id)
+end
+
+return m
+'''
+
+[[case]]
 id = "WRIT54"
 name = "same_return_guards"
 pass = '''

@@ -1,9 +1,10 @@
--- REV6: the four sins, one rule with four clauses.
+-- REV6: the five sins, one rule with five clauses.
 --   1 workspace-attribute used as a channel                      (lean)
 --   2 FireAllClients payload derived from retained module state  (lean)
 --   3 Signal across the server/client boundary                   (lean)
 --   4 table argument to a remote                                 (guarantee
 --     for a table constructor, lean for an identifier)
+--   5 whole module-level scratch buffer to a remote              (lean)
 -- The check cites REV6, never BC2 — BC2 states the channels and stays prose.
 local visitor = require("@std/syntax/visitor")
 local lib = require("../lib")
@@ -58,6 +59,11 @@ local function lint(ast, sourcepath, context)
 		return false, nil
 	end
 
+	local function isScratch(arg)
+		local init = arg.tag == "local" and moduleLocals[arg["local"]]
+		return init and init.tag == "call" and lib.chainText(init.func) == "buffer.create"
+	end
+
 	local v = visitor.create()
 	v.visitExprCall = function(node)
 		local method, f = lib.methodCall(node)
@@ -86,6 +92,12 @@ local function lint(ast, sourcepath, context)
 				table.insert(
 					out,
 					lib.violation(name, arg.location, method .. " table constructor", "Store state in Exclusive / Folder + ValueObjects; send only the event; retry.", sourcepath)
+				)
+			elseif isScratch(arg) then
+				-- sin 5: the spare bytes of the scratch are sent too
+				table.insert(
+					out,
+					lib.violation(name, arg.location, method .. " whole scratch buffer " .. arg.token.text, "Copy the used bytes into a buffer of that size and send the copy.", sourcepath)
 				)
 			else
 				local isState, decl = isModuleState(arg)

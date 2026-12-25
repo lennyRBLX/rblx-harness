@@ -10,7 +10,7 @@
 use super::{
     invariants,
     rows::{self, Row},
-    source_set::{check_source_set, SourceCheck},
+    source_set::{check_source_set, SourceCheck, DEFAULT_FAMILIES},
     told::Told,
 };
 use crate::lsp::paths::{self, PathSpec};
@@ -594,7 +594,7 @@ pub fn rule_report(
     families: &[String],
 ) -> Result<Value> {
     let mut families = if families.is_empty() {
-        vec!["correctness".into(), "replication".into(), "style".into()]
+        DEFAULT_FAMILIES.map(String::from).to_vec()
     } else {
         families.to_vec()
     };

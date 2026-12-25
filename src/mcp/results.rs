@@ -19,6 +19,8 @@ pub(super) struct AccessRecords {
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct TestRecords {
     /// Decoded test records, each with its result status (`pass` or a failure) and evidence.
+    /// Each recorded source has `compile`: its `optimize` level, null without the directive, and
+    /// whether it is `native`. `compile` is null when the run did not record it.
     pub records: Vec<Value>,
     /// Recorded source digests against Studio: status `current`, `stale`, `unresolved` or
     /// `unrecorded`, the count checked, stale entries with the recorded digest and the current
@@ -89,13 +91,18 @@ pub(super) struct ConsolePage {
 pub(super) struct TimingComparison {
     /// Matched workload and metric groups with baseline, candidate and delta. With control arms,
     /// each group adds `noise_us` (spread of the baseline and control averages) and
-    /// `within_noise`; without them both are null.
+    /// `within_noise`; without them both are null. A metric that declares its operations adds
+    /// `operations`, `base_ns_per_operation` and `candidate_ns_per_operation`.
     pub groups: Vec<Value>,
     /// `measured` with the control method names, or `unavailable`.
     pub noise: Value,
     pub timing_models: Vec<Value>,
     /// What the comparison cannot show.
     pub limits: String,
+    /// Present when a timed source has no `--!optimize 2`, or is `--!native` on the client: how
+    /// that makes its timing differ from a live game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Vec<String>>,
     pub path: String,
     pub side: String,
     pub script: String,
@@ -120,6 +127,11 @@ pub(super) struct FrameReport {
     /// frame over the window. `status` is `unavailable` when a scope in `missing_scopes` was
     /// not captured.
     pub physics: Value,
+    /// FastCluster work over the window: a one-line verdict, calls and milliseconds per scope,
+    /// the worst frame, up to 5 geometry passes with whether each rebuilt, and the calls before
+    /// a marker window as `control`. `status` is `unavailable` with a `reason` when no frame has
+    /// complete CPU events or the process has no FastCluster timers.
+    pub fast_clusters: Value,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -203,6 +215,8 @@ pub(super) struct Snapshot {
     pub worst_frames: Vec<Value>,
     /// The same block profile_frames returns for this capture.
     pub physics: Value,
+    /// The same block profile_frames returns for this capture without a marker.
+    pub fast_clusters: Value,
     pub datamodel: String,
     pub studio_id: String,
     /// Set when Studio did not release the staged capture.

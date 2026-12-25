@@ -1,3 +1,4 @@
+mod fast_clusters;
 mod memory_comparison;
 pub(crate) mod physics;
 pub(crate) mod scopes;
@@ -200,6 +201,16 @@ pub(super) fn interval(frame: &Value, index: usize) -> Result<(f64, f64)> {
         "invalid interval for frame {index}"
     );
     Ok((start, end))
+}
+
+/// Indices of a marker window's first and last frame, or none to read every frame.
+type Window = Option<(usize, usize)>;
+
+/// Whether a frame ran and has every CPU event.
+fn is_measured(frame: &Value) -> bool {
+    ["incomplete", "paused", "cpu_partial"]
+        .iter()
+        .all(|flag| frame[*flag] != true)
 }
 
 #[derive(Default)]
@@ -451,7 +462,9 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
     } else {
         None
     };
-    let physics = physics::split(&data, window.as_ref().map(|w| (w.first, w.last)))?;
+    let bounds = window.as_ref().map(|w| (w.first, w.last));
+    let physics = physics::split(&data, bounds)?;
+    let fast_clusters = fast_clusters::count(&data, bounds)?;
     Ok(json!({
         "path":args.path, "source":"microprofiler","place_id":place_id,"side":data["Harness"]["Side"],"coverage":"sample","frame_count":frames.len(),
         "usable_timing_frames":periods.len(),"frames":intervals,
@@ -459,8 +472,34 @@ pub(crate) fn frames(root: &Path, args: &FrameArgs) -> Result<Value> {
         "spike_threshold_ms":spike,"spike_count":spike_count,"spikes":spikes,
         "marker_metric":"Inclusive durations of matching enter/leave events within one thread and frame",
         "marker_count":marker_count,"markers":markers,"gpu_marker_count":gpu_marker_count,"gpu_markers":gpu_markers,"window":window,
-        "physics":physics,
+        "physics":physics,"fast_clusters":fast_clusters,
     }))
+}
+
+/// The `physics` and `fast_clusters` blocks `frames` gives every frame of a viewer export that
+/// has not been normalized. A block that cannot be computed names the reason, so a capture keeps
+/// its other results.
+pub(crate) fn blocks(viewer: Value) -> Value {
+    let data = normalize_viewer(viewer).map_err(|error| format!("{error:#}"));
+    let block = |compute: fn(&Value, Window) -> Result<Value>, mut failed: Value| {
+        data.as_ref()
+            .map_err(String::clone)
+            .and_then(|data| compute(data, None).map_err(|error| format!("{error:#}")))
+            .unwrap_or_else(|reason| {
+                failed["reason"] = json!(reason);
+                failed
+            })
+    };
+    json!({
+        "physics": block(
+            physics::split,
+            json!({"status": "unavailable", "reason": null, "missing_scopes": []}),
+        ),
+        "fast_clusters": block(
+            fast_clusters::count,
+            json!({"status": "unavailable", "reason": null}),
+        ),
+    })
 }
 
 #[derive(Default)]

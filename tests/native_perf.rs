@@ -43,7 +43,19 @@ fn performance_audit_checks_microprofiler_capture_lifecycle() {
         .collect();
     let lookup = "ReplicatedStorage/Lookup";
     let broken = "ReplicatedStorage/Broken";
+    // Two runs of literal-width bit calls repeat in loops: one of writes, one of reads.
+    let bit_loop = "ReplicatedStorage/BitLoop";
+    // The same calls outside a loop, with run-time widths, or too wide for one word.
+    let bit_clear = "ReplicatedStorage/BitClear";
     for (path, source) in [
+        (
+            bit_loop,
+            "for i = 1, 8 do\n\tbuffer.writebits(b, o, 5, kind)\n\to += 5\n\tbuffer.writebits(b, o, 3, team)\n\to += 3\nend\nwhile live do\n\tlocal x, z = buffer.readbits(b, 0, 12), buffer.readbits(b, 12, 12)\n\tuse(x, z)\nend\n",
+        ),
+        (
+            bit_clear,
+            "buffer.writebits(b, 0, 5, kind)\nbuffer.writebits(b, 5, 3, team)\nfor i = 1, 8 do\n\tbuffer.writebits(b, o, width, kind)\n\tbuffer.writebits(b, o, width, team)\nend\nfor i = 1, 8 do\n\tbuffer.writebits(b, 0, 20, kind)\n\tbuffer.writebits(b, 20, 20, team)\nend\n",
+        ),
         (lookup, "return table.find({1, 2}, 2)\n"),
         (broken, "local unfinished =\n"),
     ] {
@@ -78,7 +90,7 @@ fn performance_audit_checks_microprofiler_capture_lifecycle() {
         serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
     };
     let mut named: Vec<&str> = paths.iter().map(String::as_str).collect();
-    named.push(lookup);
+    named.extend([lookup, bit_loop, bit_clear]);
     let report = check(&named);
     assert_eq!(report["blocked"], true, "{report}");
     assert_eq!(report["rules"][0]["family"], "performance", "{report}");
@@ -109,6 +121,23 @@ fn performance_audit_checks_microprofiler_capture_lifecycle() {
     assert_eq!(
         found("OPT21").map(|f| &f["error"]),
         Some(&json!(false)),
+        "{report}"
+    );
+    let bit_notes: Vec<&Value> = findings
+        .iter()
+        .filter(|f| f["instance_path"] == bit_loop && f["id"] == "OPT21")
+        .collect();
+    assert_eq!(bit_notes.len(), 2, "{report}");
+    for (note, line, said) in [
+        (bit_notes[0], 2, "write the word once"),
+        (bit_notes[1], 8, "read the word once"),
+    ] {
+        assert_eq!(note["error"], false, "{note}");
+        assert_eq!(note["line"], line, "{note}");
+        assert!(note.to_string().contains(said), "{note}");
+    }
+    assert!(
+        !findings.iter().any(|f| f["instance_path"] == bit_clear),
         "{report}"
     );
     // A script the checker cannot parse blocks instead of reading clear.

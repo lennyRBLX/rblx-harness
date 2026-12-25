@@ -1,6 +1,6 @@
 //! Split a MicroProfiler capture's physics step into engine time and script time.
 
-use super::{captured, interval, normalize_viewer, thread_events, timer_names};
+use super::{captured, interval, is_measured, thread_events, timer_names, Window};
 use crate::profile::num;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ const FRAME_EVENTS: &str = "gameStepped";
 const DEFERRED: &str = "deferredThreads";
 const REQUIRED: [&str; 3] = [ENGINE_STEP, PRE_SIMULATION, POST_SIMULATION];
 /// Largest gap between two frames that still counts as one continuous event stream.
-const EDGE_MS: f64 = 1e-6;
+pub(super) const EDGE_MS: f64 = 1e-6;
 const METRIC: &str = "Scope time per frame, added over CPU threads and physics steps. engine_ms \
 is physicsSteppedTotal without the scripts that run inside it; those are step_script_ms, null \
 when none ran. pre_simulation_script_ms holds Stepped and PreSimulation handlers, which share one \
@@ -166,7 +166,7 @@ fn unavailable(reason: String, missing: &[&str], measured: usize, skipped: usize
 }
 
 /// Engine, script and total physics-step milliseconds over frames `window`, or every frame.
-pub(super) fn split(data: &Value, window: Option<(usize, usize)>) -> Result<Value> {
+pub(super) fn split(data: &Value, window: Window) -> Result<Value> {
     let frames = captured(data)?;
     let timers = timer_names(data)?;
     let gpu = data["ThreadGpu"]
@@ -178,10 +178,7 @@ pub(super) fn split(data: &Value, window: Option<(usize, usize)>) -> Result<Valu
     let mut rows = Vec::new();
     for (index, frame) in frames.iter().enumerate() {
         let (start, end) = interval(frame, index)?;
-        if ["incomplete", "paused", "cpu_partial"]
-            .iter()
-            .any(|flag| frame[*flag] == true)
-        {
+        if !is_measured(frame) {
             previous_end = None;
             continue;
         }
@@ -246,16 +243,10 @@ pub(super) fn split(data: &Value, window: Option<(usize, usize)>) -> Result<Valu
     }))
 }
 
-/// The same block for a viewer export that has not been normalized. A capture that cannot be
-/// split keeps its other results.
-pub(crate) fn report(viewer: Value) -> Value {
-    normalize_viewer(viewer)
-        .and_then(|data| split(&data, None))
-        .unwrap_or_else(|error| {
-            json!({
-                "status": "unavailable", "reason": format!("{error:#}"), "missing_scopes": [],
-            })
-        })
+/// The physics block of `frame_mcp::blocks`.
+#[cfg(test)]
+fn report(viewer: Value) -> Value {
+    super::blocks(viewer)["physics"].take()
 }
 
 #[cfg(test)]

@@ -35,6 +35,13 @@ local function rate(value)
 	return string.format("%.1f", value)
 end
 
+-- How Studio compiled a source: `o` with its `--!optimize` level or `-`, then
+-- `n` under `--!native`.
+local function compiled(source)
+	const level = if source.optimize then integer(source.optimize) else "-"
+	return "o" .. level .. (if source.native then "n" else "")
+end
+
 function m.reason(value)
 	local text = string.match(tostring(value), "^[^\r\n]*")
 	text = string.gsub(text, "^[%a_][^:]*:%d+: ", "", 1)
@@ -145,6 +152,7 @@ function m.encode(result)
 			integer(metric.spikeCount),
 			integer(metric.overflow),
 			integer(metric.window),
+			if metric.operations then integer(metric.operations) else nil,
 		}, "\t"))
 		for _, spike in metric.spikes do
 			table.insert(rows, table.concat({
@@ -177,13 +185,16 @@ function m.encode(result)
 		do
 			prefix += 1
 		end
-		table.insert(rows, table.concat({
-			"S",
-			integer(prefix),
-			string.sub(source.instance, prefix + 1),
-			digest,
-			if source.draft then "draft" else nil,
-		}, "\t"))
+		const row = { "S", integer(prefix), string.sub(source.instance, prefix + 1), digest }
+		if source.draft then
+			table.insert(row, "draft")
+		end
+		-- A driver that does not read the directives leaves `native` nil.
+		if source.native ~= nil then
+			table.insert(row, compiled(source))
+		end
+
+		table.insert(rows, table.concat(row, "\t"))
 		previous = source.instance
 	end
 

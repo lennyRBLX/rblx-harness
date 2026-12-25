@@ -17,6 +17,8 @@ const V2_CHUNK: usize = 8192;
 const MAX_INTEGER: u64 = (1u64 << 53) - 1;
 const FAILURE_LIMIT: usize = 32;
 const CASE_LIMIT: usize = 64;
+/// Sources a compile note names before it counts the rest.
+const NOTE_SOURCES: usize = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metric {
@@ -30,7 +32,18 @@ pub struct Metric {
     pub spike_count: u64,
     pub overflow: u64,
     pub window_us: u64,
+    /// Operations each observation repeats, when the metric declares them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operations: Option<u64>,
     pub spikes: Vec<(u64, u64)>,
+}
+/// The directives a source was compiled under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compile {
+    /// The `--!optimize` level; `None` without the directive.
+    pub optimize: Option<u8>,
+    /// Whether the source starts with `--!native`.
+    pub native: bool,
 }
 /// One spec or subject source recorded with a run: escaped instance path and digest.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -40,6 +53,9 @@ pub struct SourceDigest {
     /// The module ran from an editor draft that differed from its stored text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
+    /// `None` when the run did not record it.
+    #[serde(default)]
+    pub compile: Option<Compile>,
 }
 /// One recorded failure. `name` is a Jest test's full name or a suite's path.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,6 +146,19 @@ fn rate(s: &str) -> Result<Option<f64>> {
     integer(whole, 0)?;
     integer(tenth, 0)?;
     Ok(Some(s.parse()?))
+}
+/// An `S` row's compile field: `o`, a level or `-`, then `n` under `--!native`.
+fn compile(s: &str) -> Option<Compile> {
+    let level = s.strip_prefix('o')?;
+    let (level, native) = level.strip_suffix('n').map_or((level, false), |l| (l, true));
+    let optimize = match level {
+        "-" => None,
+        "0" => Some(0),
+        "1" => Some(1),
+        "2" => Some(2),
+        _ => return None,
+    };
+    Some(Compile { optimize, native })
 }
 fn reason(s: &str) -> Result<&str> {
     if s.len() > 160 || s.chars().any(|c| c.is_control() || c == '|') {
@@ -250,7 +279,7 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
                 bail!("case limit")
             }
             result.cases.push(case);
-        } else if r[0] == "M" && r.len() == 11 {
+        } else if r[0] == "M" && (r.len() == 11 || v2 && r.len() == 12) {
             let method = token(r[1])?;
             let workload = token(r[2])?;
             let kind = r[3];
@@ -261,7 +290,8 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
             {
                 bail!("conflicting metric")
             }
-            let n: Vec<u64> = r[4..]
+            let operations = r.get(11).map(|v| integer(v, 1)).transpose()?;
+            let n: Vec<u64> = r[4..11]
                 .iter()
                 .map(|v| integer(v, 0))
                 .collect::<Result<_>>()?;
@@ -301,6 +331,7 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
                 spike_count: spikes,
                 overflow,
                 window_us: window,
+                operations,
                 spikes: Vec::new(),
             });
         } else if r[0] == "P" && r.len() == 6 {
@@ -324,8 +355,15 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
             }
         } else if r[0] == "S" {
             use crate::source_digest::{valid_digest, valid_digest_body, DIGEST_TAG};
-            let draft = v2 && r.len() == 5 && r[4] == "draft" && result.text == "editor";
-            let fields = if draft { &r[..4] } else { &r[..] };
+            let mut fields = &r[..];
+            let compile = r[1..].last().filter(|_| v2 && r.len() > 4).and_then(|s| compile(s));
+            if compile.is_some() {
+                fields = &fields[..fields.len() - 1];
+            }
+            let draft = v2 && fields.len() == 5 && fields[4] == "draft" && result.text == "editor";
+            if draft {
+                fields = &fields[..4];
+            }
             let (instance, digest) = match fields {
                 ["S", path, digest] if !v2 && valid_digest(digest) => {
                     (path.to_string(), digest.to_string())
@@ -360,6 +398,7 @@ pub fn decode(raw: &[u8]) -> Result<BufferResult> {
                 instance,
                 digest,
                 draft,
+                compile,
             });
         } else {
             bail!("unsupported payload row")
@@ -759,6 +798,52 @@ pub fn summary(records: &[Record]) -> String {
 fn avg(m: &Metric) -> BigRational {
     BigRational::new(BigInt::from(m.total_us), BigInt::from(m.count))
 }
+/// Nanoseconds per operation of a metric that declares its operations.
+fn per_operation(m: &Metric) -> Option<f64> {
+    let operations = BigInt::from(m.count) * m.operations?;
+    Some(f(&BigRational::new(BigInt::from(m.total_us) * 1000, operations)))
+}
+/// How the compiler settings of the sources `record` timed can make its timings differ from a
+/// live game. Those are its subjects, or its driver when it lists none.
+fn compile_notes(record: &Record) -> Vec<String> {
+    let driver = format!("/{}", crate::studio_write::escape_segment(&record.script));
+    let (drivers, subjects): (Vec<_>, Vec<_>) = record
+        .result
+        .sources
+        .iter()
+        .partition(|s| s.instance.ends_with(&driver));
+    let timed = if subjects.is_empty() { drivers } else { subjects };
+    // Stopped Edit prints CLIENT too, but code under these services is live only on servers.
+    let server = |path: &str| {
+        path.starts_with("ServerScriptService/") || path.starts_with("ServerStorage/")
+    };
+    let note = |why: &str, applies: &dyn Fn(&SourceDigest, Compile) -> bool| {
+        let named: Vec<&str> = timed
+            .iter()
+            .filter(|s| s.compile.is_some_and(|c| applies(s, c)))
+            .map(|s| s.instance.as_str())
+            .collect();
+        let more = match named.len().saturating_sub(NOTE_SOURCES) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let listed = named[..named.len().min(NOTE_SOURCES)].join(", ");
+        (!named.is_empty()).then(|| format!("{listed}{more}: {why}"))
+    };
+    [
+        note(
+            "no --!optimize 2. Studio compiles at level 1 and live games at level 2, so a local function helper can look slower here than it is live.",
+            &|_, c| c.optimize != Some(2),
+        ),
+        note(
+            "--!native on the client. Studio runs it natively and PC, console and iOS do not, so it looks faster here than it is there.",
+            &|s, c| record.side == "CLIENT" && c.native && !server(&s.instance),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
 fn f(v: &BigRational) -> f64 {
     v.to_f64().unwrap_or(if v.is_negative() {
         f64::NEG_INFINITY
@@ -810,8 +895,8 @@ pub(crate) fn compare_evidence(
         }
         for (k, b) in &before {
             let a = after[k];
-            if (a.count, a.threshold_us) != (b.count, b.threshold_us) {
-                bail!("comparison count/threshold mismatch")
+            if (a.count, a.threshold_us, a.operations) != (b.count, b.threshold_us, b.operations) {
+                bail!("comparison count/threshold/operations mismatch")
             }
         }
         let mut arms = Vec::new();
@@ -826,8 +911,11 @@ pub(crate) fn compare_evidence(
                 bail!("control {control} requires the baseline's workload/kind groups")
             }
             for (k, b) in &before {
-                if (arm[k].count, arm[k].threshold_us) != (b.count, b.threshold_us) {
-                    bail!("control {control} count/threshold mismatch")
+                let c = arm[k];
+                if (c.count, c.threshold_us, c.operations)
+                    != (b.count, b.threshold_us, b.operations)
+                {
+                    bail!("control {control} count/threshold/operations mismatch")
                 }
             }
             arms.push(arm);
@@ -852,12 +940,18 @@ pub(crate) fn compare_evidence(
                 let spread = high - low;
                 (Some(f(&spread)), Some(change.abs() <= spread))
             };
-            groups.push(serde_json::json!({
+            let mut group = serde_json::json!({
                 "workload": workload, "kind": kind, "count": b.count, "threshold_us": b.threshold_us,
                 "base_us": f(&base), "candidate_us": candidate_us, "delta_us": f(&change),
                 "delta_percent": delta_percent, "max_delta_us": max_delta_us, "spike_delta": spike_delta,
                 "noise_us": noise_us, "within_noise": within_noise,
-            }));
+            });
+            if let (Some(base), Some(candidate)) = (per_operation(b), per_operation(a)) {
+                group["operations"] = b.operations.into();
+                group["base_ns_per_operation"] = base.into();
+                group["candidate_ns_per_operation"] = candidate.into();
+            }
+            groups.push(group);
         }
         let workloads: std::collections::BTreeSet<_> = before.keys().map(|(w, _)| *w).collect();
         for workload in workloads {
@@ -895,5 +989,10 @@ pub(crate) fn compare_evidence(
     } else {
         serde_json::json!({"status": "measured", "controls": controls, "band": "max minus min of the baseline and control averages; a delta inside it is within noise"})
     };
-    Ok(serde_json::json!({"groups": groups, "noise": noise, "timing_models": models, "limits": limits}))
+    let mut out = serde_json::json!({"groups": groups, "noise": noise, "timing_models": models, "limits": limits});
+    let notes: Vec<String> = records.iter().flat_map(compile_notes).collect();
+    if !notes.is_empty() {
+        out["notes"] = notes.into();
+    }
+    Ok(out)
 }

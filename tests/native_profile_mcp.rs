@@ -99,6 +99,57 @@ fn profile_mcp_distinguishes_frame_time_scope_time_and_sampled_cpu() {
     assert_eq!(report["hotspots"][0]["self_us"], 750);
 }
 
+/// Two measured frames and a partial one lie before the marker window, which holds a pass that
+/// rebuilt on the worker and a pass on Main that did not while the worker entered a rebuild. The
+/// partial frame opens a pass whose exit lands in the next frame.
+#[test]
+fn profile_frames_count_fastcluster_work_in_a_marker_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("frames.json"),
+        include_bytes!("fixtures/microprofiler-fast-clusters.json"),
+    )
+    .unwrap();
+    let report = mcp::call(
+        root,
+        root,
+        "profile_frames",
+        json!({"path": "frames.json", "marker": "Rig/Resize"}),
+    );
+    let expected = json!({
+        "status": "available",
+        "unit": "ms",
+        "metric": "Scope entries and inclusive milliseconds on CPU threads in the measured frames. calls counts entries; total_ms and worst_ms come from calls that closed in a measured frame. A geometry pass is one FastCluster::updateGeometry call; rebuilt is true when FastCluster::finalizeSkinningAndEntities entered on its thread since that thread's previous pass. control counts the frames before the marker window; when it is not quiet, the window holds work the marker did not cause. Saved captures hold no scope labels, so a pass does not name its cluster.",
+        "verdict": "2 full geometry rebuilds",
+        "frames": 2,
+        "skipped_frames": 0,
+        "scopes": [
+            {"key": "entity", "scope": "FastCluster::updateEntity", "registered": true, "calls": 2, "total_ms": 1.5, "worst_ms": 1.0},
+            {"key": "instance", "scope": "updateInstanceData", "registered": true, "calls": 1, "total_ms": 0.05, "worst_ms": 0.05},
+            {"key": "materials", "scope": "updateCompositeTextureMaterials", "registered": false, "calls": 0, "total_ms": 0.0, "worst_ms": 0.0},
+            {"key": "geometry", "scope": "FastCluster::updateGeometry", "registered": true, "calls": 2, "total_ms": 0.946, "worst_ms": 0.7},
+            {"key": "rebuild", "scope": "FastCluster::finalizeSkinningAndEntities", "registered": true, "calls": 2, "total_ms": 0.6, "worst_ms": 0.5},
+            {"key": "finish", "scope": "FastCluster::finishUpdatingGeometry", "registered": true, "calls": 1, "total_ms": 0.025, "worst_ms": 0.025},
+            {"key": "prepare", "scope": "updateInvalidatedFastClusters", "registered": true, "calls": 2, "total_ms": 1.95, "worst_ms": 1.25},
+            {"key": "instanced", "scope": "updateInstancedClusters2", "registered": true, "calls": 0, "total_ms": 0.0, "worst_ms": 0.0},
+        ],
+        "worst_frame": {"index": 3, "frame_id": 43, "absolute_frame_id": 903, "prepare_ms": 1.25},
+        "geometry_pass_count": 2,
+        "geometry_passes": [
+            {"index": 3, "frame_id": 43, "absolute_frame_id": 903, "thread": "RBX Worker A", "ms": 0.7, "rebuilt": true},
+            {"index": 4, "frame_id": 44, "absolute_frame_id": 904, "thread": "Main", "ms": 0.246, "rebuilt": false},
+        ],
+        "control": {"frames": 2, "entity": 0, "instance": 0, "materials": 0, "geometry": 0, "rebuild": 0, "finish": 0, "quiet": true},
+    });
+    // As text, so that key order counts.
+    assert_eq!(
+        format!("{:#}", report["structuredContent"]["fast_clusters"]),
+        format!("{expected:#}"),
+        "{report}"
+    );
+}
+
 #[test]
 fn profile_scopes_find_engine_labels_by_text() {
     let temp = tempfile::tempdir().unwrap();

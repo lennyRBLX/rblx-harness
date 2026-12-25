@@ -6,8 +6,8 @@ Keep existing Event/owner APIs. For engine-dependent limits, use [engine evidenc
 
 - Specify packet ID/version, widths, byte/bit order, units, length limits and trailing-byte policy. Decode fully before committing state.
 - Require nonnegative integers for zero-based offsets and lengths. Check `offset + width` against `buffer.len(b)` for byte access and `buffer.len(b) * 8` for bit access. Match the typed buffer accessors' little-endian order when exchanging bytes, or convert to the external format's order. Bound strings, counts, allocations and loops. Grow writers from positive capacity to a fixed maximum; zero must not loop forever.
-- Reject nonfinite or out-of-schema inputs. Reject fractions for exact integer fields and round quantized fields explicitly. Validate encoded range and signedness before writing. Preserve UserIds with f64 or lossless mappings. Use strings for external integers beyond exact double range.
-- Validate packed fields before combining them so excess bits cannot spill into adjacent fields. Bound varints by width and reject excess continuation and final overflow bits. Use a width that can hold the full ID range.
+- Reject nonfinite or out-of-schema inputs, and fractions in exact integer fields. Integer writers wrap out-of-range values and drop fractions with no error, so round, then clamp, before writing (DATA38). Preserve UserIds with f64 or lossless mappings. Use strings for external integers beyond exact double range.
+- Validate packed fields before combining them so excess bits cannot spill into adjacent fields. Store a signed bit field with a bias, or use `writei8`, `writei16` or `writei32`. A `bit32` shift of 32 or more gives 0, so a wider record uses two `u32` words. Bound varints by width and reject excess continuation and final overflow bits. Use a width that can hold the full ID range.
 - Check boundary round trips, truncation, malformed lengths and overflow. Declare quantization error; preserve CFrame axes unless the schema permits loss. Use project IDs/names for durable enums.
 
 ## Transport

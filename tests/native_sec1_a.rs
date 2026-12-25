@@ -59,7 +59,7 @@ impl Fixture {
         fs::create_dir_all(&cache).unwrap();
         fs::write(
             cache.join("api_globals.luau"),
-            r#"return { services = { "Players", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "Workspace" } }"#,
+            r#"return { services = { "Players", "ReplicatedStorage", "RunService", "ServerScriptService", "ServerStorage", "Workspace" } }"#,
         )
         .unwrap();
         let mut manifest: Value = serde_json::from_str(
@@ -447,6 +447,37 @@ fn baseline_findings() {
     f.set_source(SERVER, &format!("{moved}-- {}\n", wide.trim_end()));
     let second = context(&f.hook());
     assert!(second.contains("WRIT38") && !second.contains("WRIT57"), "{second}");
+    f.set_source(SERVER, advisory);
+
+    // A plain run and the hook include the performance family. A per-frame cost is an advisory:
+    // the run exits 0 and the script stays clear.
+    let costly = "--!strict\nlocal count: number = \"one\"\n\nconst RunService = game:GetService(\"RunService\")\n\n-- Previously this printed twice.\nprint(count)\nRunService.Heartbeat:Connect(function()\n\tdebug.profilebegin(\"Server.update.Sum\")\n\tprint(count)\n\tdebug.profileend()\nend)\n";
+    f.set_source(SERVER, costly);
+    let (code, text) = f.check_text(&["--path", SERVER]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.starts_with(&format!("{SERVER}|clear|new_errors=0|old_errors={old}|advisories=2\n")),
+        "{text}"
+    );
+    assert_eq!(text.matches(" advisory OPT27 ").count(), 1, "{text}");
+    let (code, report, text) = f.check(&["--path", SERVER]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!((&report["status"], &report["blocked"]), (&json!("clear"), &json!(false)), "{text}");
+    f.set_source(SERVER, &format!("{costly}-- {}\n", wide.trim_end()));
+    let beside = context(&f.hook());
+    assert!(beside.contains("WRIT38") && beside.contains(" advisory OPT27 "), "{beside}");
+
+    // OPT24 is the performance family's error. A pairing mistake that correctness and
+    // performance both find is one error.
+    f.set_source(SERVER, "local client = MicroProfiler.new()\nprint(client)\n");
+    let (code, text) = f.check_text(&["--path", SERVER]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains(" error OPT24 "), "{text}");
+    f.set_source(SERVER, "debug.profilebegin(\"Server.start.Sum\")\n");
+    let (code, text) = f.check_text(&["--path", SERVER]);
+    assert_eq!(code, Some(2), "{text}");
+    assert_eq!(text.matches(" OPT20 ").count(), 1, "{text}");
+    assert!(text.contains(" error OPT20 "), "{text}");
     f.set_source(SERVER, advisory);
 
     // lsp_diagnostics with new_only returns only new rows; the old error is counted.

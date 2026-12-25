@@ -2294,6 +2294,35 @@
       "unknown": "MessageOut on live servers, live-server log retention and output rate limits.",
       "next_evidence": "Print strings of increasing length in a published server and compare MessageOut with the Developer Console.",
       "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
+    },
+    {
+      "id": "native-code-generation",
+      "topics": [
+        "luau",
+        "performance"
+      ],
+      "apis": [
+        "debug.dumpcodesize"
+      ],
+      "category": "constraint",
+      "need": "conditional",
+      "limit_type": "engine",
+      "context": "Luau compiled with --!native on a script or @native on a function",
+      "fact": "Native code runs in server-side scripts and in client-side scripts on Android devices only; other scripts run as bytecode with the same behavior. A single code block holds at most 64K instructions, a function 32K internal blocks and a script 1 million instructions, and native code has a total size limit for the game. Past the total limit the remaining code runs non-natively. A breakpoint disables native execution of its function. Argument annotations are checked and specialize the code; an unannotated Vector3 argument is assumed to be a table, which adds table checks.",
+      "action": "Mark scripts that compute directly in Luau, or single functions with @native. Annotate argument types, Vector3 above all, and pass values of those types. Split a function that reports a limit in Output. Remove breakpoints before timing, confirm <native> in the Script Profiler, and run debug.dumpcodesize() from the Command Bar in Server view for sizes. Measured costs are in shared/skills/rblx-optimize/references/luau-costs.md.",
+      "sources": [
+        {
+          "path": "luau/native-code-gen.md",
+          "excerpt": "Native code generation is only supported for server-side scripts and client-side scripts on Android devices.",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/luau/native-code-gen.md",
+          "sha256": "975a65e7aee8b27e5c3c528ad736d1165dfb4aee40074dd064e0fdedca60e8f6"
+        }
+      ],
+      "exceptions": "The page gives neither the total size limit nor any speedup, and says more devices may be supported later. debug.dumpcodesize() prints the current limit.",
+      "status": "documented",
+      "confidence": "high",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck the decisive source when relevant Creator Docs, API metadata, engine build, caller, or consuming path changes."
     }
   ]
 }

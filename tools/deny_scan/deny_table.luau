@@ -19,7 +19,7 @@ return {
 	OPT20 = { id = "OPT20", pattern = {}, paths = {}, except = {}, presence = false,
 		message = "Pair profiles on every path in the same function." },
 	DATA38 = { id = "DATA38", pattern = {}, paths = {}, except = {}, presence = false,
-		message = "Preserve IDs; validate buffer bounds and encoded ranges." },
+		message = "Preserve IDs; round, clamp and check bounds before writing." },
 	BC3 = {
 		id = "BC3",
 		pattern = { "wait", "spawn", "delay" },

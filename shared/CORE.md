@@ -7,7 +7,7 @@
 - One agent drives Studio at a time. Use the user's chosen environment. Iterate in a playtest; make lasting writes in stopped Edit. Close playtests this session started, or that no other agent holds, without asking.
 - Studio file and publish dialogs are the user's steps. Give the exact menu, selection, folder and name.
 - Ask before deleting instances the user didn't name. Delete through a recorded change. Claim undo only when it is true.
-- Keep the caller, phase, restrictions and revision with each engine fact.
+- Keep the caller, phase, restrictions and revision with each engine fact, and the side, device and compile mode with each timing.
 - <a name="reporting"></a>Report checks as passed, failed, reused, unrun or skipped. A blocked check counts as failed. Fix blocking findings in new or changed scripts, even when template code has the same debt.
 - When a run finishes, write its method, IDs, results and environment limits, such as an fps cap, to a notes or JSON file. Investigate those limits only when asked.
 - Reuse evidence until its inputs change; then rerun only what they affect. Pass exact paths, APIs, literals and open questions on.

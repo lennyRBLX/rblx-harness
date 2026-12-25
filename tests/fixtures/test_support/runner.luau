@@ -153,6 +153,31 @@ drive("invalid", {
 	end,
 })
 
+-- Each source is recorded with its directives, and a metric may count the
+-- operations that one observation repeats.
+local function subject(name, source)
+	local module = instance("ModuleScript", name, services.ReplicatedStorage)
+	module.Source = source
+	return module
+end
+drive("timings", {
+	subjects = {
+		subject("Fast", "--!strict\r\n--!optimize 2\r\n--!native\r\nreturn 1\r\n"),
+		subject("Late", "return 1\n--!native\n--!optimize 2\n"),
+		subject("Plain", "--[[ --!native\n]]\n-- a note\n--!optimize 1\nreturn 1\n"),
+	},
+	workload = function(context)
+		context:check(true, "ran")
+	end,
+	setup = function(context)
+		for _, wrong in { 0, 1.5, -1 } do
+			assert(not pcall(context.metric, context, "wrong", "load", "script", 10, wrong), "accepted")
+		end
+		context:observe(context:metric("counted", "load", "setup", 10, 250), 0.002)
+		context:observe(context:metric("whole", "load", "setup", 10), 0.002)
+	end,
+})
+
 -- Cases hold their checks until their frame rate is known.
 players = { { GetNetworkPing = function() return 0.05 end }, { GetNetworkPing = function() return 0.1204 end } }
 drive("rates", {

@@ -1,12 +1,14 @@
 -- Owns readiness, bounded execution, capture control, collection and cleanup.
 -- Records the driver's and each subject's source digest so a later edit marks
--- the run stale. A run without a driver script gets a folder of its own.
+-- the run stale, and the directives each was compiled under. A run without a
+-- driver script gets a folder of its own.
 const COLLECTION_ATTRIBUTE = "CollectionState"
 const WORKLOAD_ATTRIBUTE = "WorkloadState"
 const PROFILER_ATTRIBUTE = "ProfilerState"
 const COLLECTED_ATTRIBUTE = "Collected"
 const PROGRESS_ATTRIBUTE = "Progress"
 const FOLDER_PREFIX = "HarnessRun_"
+const OPERATION_LIMIT = 1000000000
 const CANCEL_ATTRIBUTE = "Cancel"
 const RUN_ID_ATTRIBUTE = "RunId"
 const STATE_ATTRIBUTE = "State"
@@ -86,6 +88,32 @@ local function setWindow(metrics: { any }, kinds: { [string]: boolean }, window:
 	end
 end
 
+-- The `--!optimize` level above the first statement of `source`, or nil without
+-- one, and whether `--!native` is there.
+local function readDirectives(source: string): (number?, boolean)
+	local optimize = nil
+	local native = false
+	local _, last = string.find(source, "^%s*")
+	local line = string.match(source, "^%-%-([^\n]*)", last + 1)
+	while line do
+		local stop = last + 2 + #line
+		const fence = string.match(line, "^%[(=*)%[")
+		const level = string.match(line, "^!optimize%s+(%d+)")
+		if fence then
+			_, stop = string.find(source, "]" .. fence .. "]", last + 1, true)
+		elseif level then
+			-- The compiler reads a higher level as 2.
+			optimize = math.min(tonumber(level), 2)
+		elseif string.match(line, "^!native%s*$") then
+			native = true
+		end
+
+		_, last = string.find(source, "^%s*", (stop or #source) + 1)
+		line = string.match(source, "^%-%-([^\n]*)", last + 1)
+	end
+	return optimize, native
+end
+
 -- The folder that stands in for a driver script and carries the run's
 -- attributes. A playtest client cannot use ServerStorage.
 local function makeFolder(run: string): Folder
@@ -161,9 +189,12 @@ local function runAsync(given: Instance | string, spec: any): any
 		const recorded = seen[path] or #result.sources >= SOURCE_LIMIT
 		if ok and type(source) == "string" and source ~= "" and not recorded then
 			seen[path] = true
+			const optimize, native = readDirectives(source)
 			table.insert(result.sources, {
 				instance = path,
 				digest = Codec.digest(source),
+				optimize = optimize,
+				native = native,
 			})
 		end
 	end
@@ -508,7 +539,15 @@ local function runAsync(given: Instance | string, spec: any): any
 		return closeCase(ok)
 	end
 
-	function context:metric(method: string, workload: string, kind: string, thresholdMs: number)
+	-- Declare a timing. `operations` says how many operations each observation
+	-- repeats, so a comparison can report the cost of one.
+	function context:metric(
+		method: string,
+		workload: string,
+		kind: string,
+		thresholdMs: number,
+		operations: number?
+	)
 		assert(state ~= "measurement", "declare metrics before measurement")
 		assert(
 			kind == "script" or kind == "scheduling" or kind == "setup" or kind == "teardown",
@@ -516,6 +555,10 @@ local function runAsync(given: Instance | string, spec: any): any
 		)
 		const threshold = math.floor(bound(600000, thresholdMs) * 1000 + 0.5)
 		assert(threshold > 0, "threshold below precision")
+		assert(
+			operations == nil or bound(OPERATION_LIMIT, operations) % 1 == 0,
+			"operations must be a whole number"
+		)
 		for _, existing in result.metrics do
 			assert(
 				existing.method ~= method or existing.workload ~= workload or existing.kind ~= kind,
@@ -529,6 +572,7 @@ local function runAsync(given: Instance | string, spec: any): any
 			workload = workload,
 			kind = kind,
 			threshold = threshold,
+			operations = operations,
 			count = 0,
 			total = 0,
 			maximum = 0,

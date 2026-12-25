@@ -992,6 +992,27 @@ fn runner_records_worst_samples_rated_cases_and_runs_without_a_driver() {
     assert_eq!(runs["series"].passed, 1);
     assert_eq!(reasons("invalid"), [pair("RATIO", "RATIO nan limit 1 at 1")]);
 
+    // The directives above the first statement count; later ones and block comments do not.
+    let compiled: Vec<_> = runs["timings"]
+        .sources
+        .iter()
+        .map(|s| (s.instance.as_str(), s.compile.map(|c| (c.optimize, c.native))))
+        .collect();
+    assert_eq!(
+        compiled,
+        [
+            ("ReplicatedStorage/Fast", Some((Some(2), true))),
+            ("ReplicatedStorage/Late", Some((None, false))),
+            ("ReplicatedStorage/Plain", Some((Some(1), false))),
+        ]
+    );
+    let counts: Vec<_> = runs["timings"]
+        .metrics
+        .iter()
+        .map(|m| (m.method.as_str(), m.total_us, m.operations))
+        .collect();
+    assert_eq!(counts, [("counted", 2000, Some(250)), ("whole", 2000, None)]);
+
     // A case that leaves its tolerance is unrun and its failure does not count.
     let rates = &runs["rates"];
     assert_eq!((rates.status.as_str(), rates.passed, rates.failed, rates.skipped), ("unrun", 2, 0, 1));

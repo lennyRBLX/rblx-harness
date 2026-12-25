@@ -10,7 +10,9 @@
 
 ## Diagnose a capture
 
-Start at `Prepare/UpdatePrepare/updateInvalidatedFastClusters` for Humanoids and skinned meshes. Ordinary instanced parts have `updateInstancedClusters`. Locate the affected rig or render group and estimate how many clusters it spans. Interpret the deepest scopes in the same action window.
+Start at `Prepare/UpdatePrepare/updateInvalidatedFastClusters` for Humanoids and skinned meshes. Ordinary instanced parts have `SceneUpdater::updateInstancedClusters2`. Locate the affected rig or render group and estimate how many clusters it spans. Interpret the deepest scopes in the same action window.
+
+Read these scopes in the `fast_clusters` block of `profile_frames` or `microprofiler_snapshot`. Set `marker` to the action and check that `control` is `quiet`. `geometry_passes` lists the 5 slowest passes, `geometry_pass_count` counts them all, and `rebuilt` separates a full rebuild from a geometry check. A row with `registered` false has no timer in that capture, so its zero proves nothing.
 
 | Scope | Interpretation |
 |---|---|

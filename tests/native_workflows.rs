@@ -547,6 +547,7 @@ fn test_buffers_decode_named_failures_editor_text_and_cases() {
     let result = decode(old.as_bytes()).unwrap();
     assert_eq!((result.text.as_str(), result.failures[0].name.as_deref()), ("stored", None));
     assert!(!result.sources[0].draft && result.cases.is_empty());
+    assert!(result.sources[0].compile.is_none());
     assert_eq!(
         show(&old),
         "SERVER|Driver|case|fail passed=1 failed=2|FIRST\nFAILED|DISTANCE|FIRST\nFAILED|1 more not listed"
@@ -577,6 +578,30 @@ fn test_buffers_decode_named_failures_editor_text_and_cases() {
         .unwrap();
     assert_eq!(read.text, "stored");
 
+    // A source names its directives after its draft mark, and a metric its operations.
+    let marked = format!(
+        "HTB2\nR\ta\tpass\t1\t0\t0\t-\nT\teditor\nM\trun\tload\tscript\t2\t15\t10\t20\t0\t0\t0\t500\nM\tstep\tload\tscript\t2\t15\t10\t20\t0\t0\t0\nS\t0\tA\t{digest}\to2\nS\t0\tB\t{digest}\tdraft\to-n\nS\t0\tC\t{digest}\to-\nS\t0\tD\t{digest}\tdraft\n"
+    );
+    let result = decode(marked.as_bytes()).unwrap();
+    let read: Vec<_> = result
+        .sources
+        .iter()
+        .map(|s| (s.draft, s.compile.map(|c| (c.optimize, c.native))))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (false, Some((Some(2), false))),
+            (true, Some((None, true))),
+            (false, Some((None, false))),
+            (true, None),
+        ]
+    );
+    assert_eq!(
+        (result.metrics[0].operations, result.metrics[1].operations),
+        (Some(500), None)
+    );
+
     let failures = |count: usize| {
         let rows: String = (1..=count).map(|i| format!("F\ttest-{i}\tno\tname\n")).collect();
         format!("HTB2\nR\tcase\tfail\t0\t{count}\t0\tno\n{rows}")
@@ -592,6 +617,10 @@ fn test_buffers_decode_named_failures_editor_text_and_cases() {
         // A draft source needs a run that loaded editor text.
         format!("HTB2\nR\ta\tpass\t1\t0\t0\t-\nS\t0\tA\t{digest}\tdraft\n"),
         "HTB2\nR\ta\tpass\t1\t0\t0\t-\nT\tstored\n".into(),
+        format!("HTB2\nR\ta\tpass\t1\t0\t0\t-\nS\t0\tA\t{digest}\to3\n"),
+        format!("HTB2\nR\ta\tpass\t1\t0\t0\t-\nS\t0\tA\t{digest}\to2\tdraft\n"),
+        "HTB2\nR\ta\tpass\t1\t0\t0\t-\nM\trun\tload\tscript\t1\t5\t5\t8\t0\t0\t0\t0\n".into(),
+        "HTB1\nR\ta\tpass\t1\t0\t0\t-\nM\trun\tload\tscript\t1\t5\t5\t8\t0\t0\t0\t9\n".into(),
     ] {
         assert!(decode(bad.as_bytes()).is_err(), "{bad}");
     }
@@ -865,4 +894,73 @@ fn test_decode_requires_studio_for_recorded_digests_and_test_compare_marks_contr
     assert_eq!(bare["structuredContent"]["noise"]["status"], "unavailable");
     assert_eq!(compare("far", json!(["base"]))["isError"], true);
     assert_eq!(compare("far", json!(["absent"]))["isError"], true);
+    // A metric without an operation count, in a log without compile fields, adds neither.
+    assert!(bare["structuredContent"].get("notes").is_none(), "{bare}");
+    let group = bare["structuredContent"]["groups"][0].as_object().unwrap();
+    assert!(!group.keys().any(|k| k.contains("operation")), "{bare}");
+
+    // Nanoseconds per operation are the total time over observations times operations.
+    let paired = |side: &str, metrics: &str, sources: &str| {
+        let raw = format!("HTB2\nR\tbench\tpass\t1\t0\t0\t-\n{metrics}{sources}");
+        let records = encode_records(raw.as_bytes(), side, "LIVE.Bench", "jest-1").unwrap();
+        fs::write(&log, records.join("\n")).unwrap();
+        mcp::call(root, root, "test_compare", json!({"path":"jest.log","side":side,
+            "script":"LIVE.Bench","run":"jest-1","baseline":"base","candidate":"far"}))
+    };
+    let metric = |method: &str, workload: &str, total: u64, operations: &str| {
+        format!("M\t{method}\t{workload}\tscript\t2\t{total}\t{total}\t100\t0\t0\t50{operations}\n")
+    };
+    let counted = [
+        metric("base", "load", 21, "\t3000"),
+        metric("far", "load", 9, "\t3000"),
+        metric("base", "whole", 21, ""),
+        metric("far", "whole", 9, ""),
+    ]
+    .concat();
+    let reply = paired("SERVER", &counted, "");
+    let groups = &reply["structuredContent"]["groups"];
+    assert_eq!(groups[0]["operations"], 3000, "{reply}");
+    assert_eq!(groups[0]["base_ns_per_operation"], 3.5, "{reply}");
+    assert_eq!(groups[0]["candidate_ns_per_operation"], 1.5, "{reply}");
+    assert_eq!(groups[1]["base_us"], 10.5, "{reply}");
+    let whole = groups[1].as_object().unwrap();
+    assert!(!whole.keys().any(|k| k.contains("operation")), "{reply}");
+    let uneven = metric("base", "load", 21, "\t3000") + &metric("far", "load", 9, "\t1000");
+    assert_eq!(paired("SERVER", &uneven, "")["isError"], true);
+
+    // Each note names the timed sources it applies to, with its reason.
+    let body = digest(b"return {}\n").replace("fnv1a32:", "");
+    let source = |path: &str, mark: &str| format!("S\t0\t{path}\t{body}{mark}\n");
+    let shop = "ReplicatedStorage/Shop";
+    let server = "ServerScriptService/Shop";
+    let driver = "ServerScriptService/Tests/LIVE.Bench";
+    let level = "no --!optimize 2";
+    let native = "--!native on the client";
+    for (side, sources, expected) in [
+        ("SERVER", source(shop, "\to2"), vec![]),
+        ("SERVER", source(shop, "\to-"), vec![(shop, level)]),
+        ("SERVER", source(shop, "\to1"), vec![(shop, level)]),
+        ("CLIENT", source(shop, "\to2n"), vec![(shop, native)]),
+        ("CLIENT", source(shop, "\to-n"), vec![(shop, level), (shop, native)]),
+        ("SERVER", source(shop, "\to2n"), vec![]),
+        // Stopped Edit prints CLIENT for code that only servers run.
+        ("CLIENT", source(server, "\to2n"), vec![]),
+        // The driver is judged only when the run lists no subject.
+        ("SERVER", source(shop, "\to2") + &source(driver, "\to-"), vec![]),
+        ("SERVER", source(driver, "\to-"), vec![(driver, level)]),
+        // A log from before the compile field.
+        ("CLIENT", source(shop, ""), vec![]),
+    ] {
+        let reply = paired(side, &counted, &sources);
+        assert_ne!(reply["isError"], true, "{reply}");
+        let notes = reply["structuredContent"]["notes"].as_array().cloned().unwrap_or_default();
+        assert_eq!(notes.len(), expected.len(), "{side} {sources}: {reply}");
+        for (note, (path, why)) in notes.iter().zip(expected) {
+            assert!(note.as_str().unwrap().starts_with(&format!("{path}: {why}")), "{note}");
+        }
+    }
+    let many: String = (1..=6).map(|i| source(&format!("ReplicatedStorage/M{i}"), "\to-")).collect();
+    let reply = paired("SERVER", &counted, &many);
+    let note = reply["structuredContent"]["notes"][0].as_str().unwrap();
+    assert!(note.contains("ReplicatedStorage/M4 and 2 more: "), "{note}");
 }

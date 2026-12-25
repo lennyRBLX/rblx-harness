@@ -145,7 +145,7 @@ const COMMANDS: &[Command] = &[
             ("--changed", "Check the script a multi_edit hook event on stdin names."),
             STUDIO_ID,
             ("--path <instance path>", "Script to check. Repeat for more."),
-            ("--only <families>", "Comma list of correctness, replication, style, performance, modules."),
+            ("--only <families>", "Comma list of correctness, replication, style, performance, modules. Default: the first four."),
             ("--summary", "Leave out the finding rows. With --json, print counts per script."),
             ("--json", "Print the whole report as JSON."),
             ("--new-only", "With --json: only findings added since the session baseline."),
