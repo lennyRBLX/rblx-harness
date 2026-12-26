@@ -125,9 +125,9 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 
 | Cmd | Effect |
 |---|---|
-| `harness api access <Class\|Class.Member> [--json]` | Look up one member, or a class with its ancestors |
+| `harness api access <Class\|Class.Member>... [--json]` | Look up members, or classes with their ancestors |
 | `… inventory <Class> [--json]` | List declared and inherited properties with their restrictions |
-| `… behavior <topic\|Class.Member> [--json]` | Read reviewed engine-behavior records; a miss lists the topics |
+| `… behavior <name\|topic\|words>... [--json]` | Read what the harness has measured: house notes, behavior records and reference lines; run it before a probe |
 | `… batch <access\|inventory\|behavior> <query>... [--json]` | Run several of these lookups in one reply |
 | `… doc <Class.Member\|Class\|page[#heading]>...` | Print the docs text of members, classes, datatypes, libraries, enums, globals or pages |
 | `… docs <text>` | Search the Creator Docs text; each hit names its page, line and heading or member |
@@ -137,9 +137,9 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 | `… --emit-globals` | Write the API globals cache that style checks need |
 | `… --check-overlay` | List house notes whose class or member left the dump |
 
-- Rows are `|`-separated text with `void` for an empty cell. The last row is the source: sync date, `freshness` and revisions.
+- Rows are `|`-separated text with `void` for an empty cell. A `behavior` miss names the harness entries that hold the words, each with the lookup that prints it. The last row is the source: sync date, `freshness` and revisions.
 - `freshness` is `stale` when the installed Studio release differs from the synced one, or when the sync is over 7 days old and a release is unknown.
-- Records carry `house` facts from `tools/api_dump/house_overlay.txt` and the `unit` the Creator Docs state.
+- Records carry `house` facts from `tools/api_dump/house_overlay.txt` and the `unit` the Creator Docs state. `access` and `doc` print the same notes and reference lines for the members they name.
 
 ## check
 

@@ -55,9 +55,10 @@ line and column. lsp_diagnostics returns type errors and lints; lsp_symbols find
 outlines; lsp_navigate follows definitions, references, calls and requires; lsp_inspect reads \
 hover types and doc comments, signatures, completions and hints; lsp_edit previews or applies \
 renames and code actions in one Studio batch. A closed place answers place-not-connected.
-- Engine facts: when a member's access or security is unknown. api_access takes one class and \
-its members, needs the local API dump (`harness api --sync` makes it) and returns a short row \
-per member with the source last. For behavior use `harness api behavior TOPIC`.
+- Engine facts: before measuring what the engine does, run `harness api behavior NAME...` with \
+members, topics or words; it returns what the harness has measured. When a member's access or \
+security is unknown, api_access takes one class and its members, needs the local API dump \
+(`harness api --sync` makes it) and returns a short row per member with the source last.
 - Test results: after a Studio run saved its log in the project. test_decode returns records, \
 pass/fail and whether recorded sources still match Studio; test_compare returns paired timing \
 deltas marked within or beyond control noise; debug_console pages errors and warnings with \
@@ -258,9 +259,10 @@ impl Harness {
     /// Use before calling a Roblox member whose security, context or deprecation you do not
     /// know. Looks up one class's members, inherited ones included, in the local API dump: name
     /// one in member or several in members. Run `harness api --sync` when the dump is missing.
-    /// For engine behavior use `harness api behavior TOPIC`. Returns a short row per member with
-    /// its type or parameters, security, tags, thread safety and house note, then the source
-    /// with its sync date; context adds the class restrictions and full records.
+    /// Returns a short row per member with its type or parameters, security, tags, thread safety,
+    /// house note and harness reference lines (`rules`, more places in `rules_at`), then the
+    /// source with its sync date; context adds the class restrictions and full records. For
+    /// engine behavior by topic, bare name or words use `harness api behavior NAME...`.
     #[tool(
         annotations(
             read_only_hint = true,

@@ -411,7 +411,7 @@ fn api_access_takes_each_input_form_and_matches_the_tool() {
 
     for (args, forms) in [
         (vec!["access", "Enum.HumanoidStateType.Jumping"], "Class, Class.Member, Class:Member or Class Member"),
-        (vec!["access", "Humanoid.Health", "Humanoid.Locked"], "batch takes several"),
+        (vec!["access", "Humanoid.Health", "a.b.c"], "Class, Class.Member, Class:Member or Class Member"),
         (vec!["batch", "behavior", "physics", "access", "a.b.c"], "Class, Class.Member, Class:Member or Class Member"),
         (vec!["inventory", "Humanoid.Health"], "inventory takes one Class"),
         (vec!["batch", "Humanoid physics"], "harness api batch <access|inventory|behavior> <query>"),
@@ -452,6 +452,82 @@ fn api_behavior_miss_names_the_topics_and_closest_docs() {
     let timing = api(&["behavior", "timing"]);
     success(&timing);
     assert!(text(&timing).starts_with("frame-step-order|Replicated CFrame changes"), "{}", text(&timing));
+}
+
+#[test]
+fn api_lookups_answer_every_name_in_one_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    corpus(tmp.path());
+    let api = |args: &[&str]| run(tmp.path(), tmp.path(), &[&["api"], args].concat());
+    let firsts = |args: &[&str]| -> Vec<String> {
+        let out = api(args);
+        success(&out);
+        let cells = text(&out).lines().map(|l| l.split(['|', '(']).next().unwrap().to_owned()).collect::<Vec<_>>();
+        cells.into_iter().filter(|c| c.starts_with("Humanoid")).collect()
+    };
+    for args in [
+        vec!["access", "Humanoid.Health", "Humanoid:Locked", "Humanoid.MoveTo"],
+        vec!["access", "Humanoid.Health,", "Humanoid.Locked,", "Humanoid.MoveTo"],
+        vec!["access", "Humanoid", "Health", "Locked", "MoveTo"],
+        vec!["batch", "access", "Humanoid.Health", "Humanoid.Locked", "Humanoid.MoveTo"],
+    ] {
+        assert_eq!(firsts(&args), ["Humanoid.Health", "Humanoid.Locked", "Humanoid:MoveTo"], "{args:?}");
+    }
+    assert_eq!(firsts(&["access", "Humanoid", "Instance"]), ["Humanoid"]);
+    // One unknown name leaves the others answered.
+    let partial = api(&["access", "Humanoid.Health", "Humanoid.Nope"]);
+    assert_eq!(partial.status.code(), Some(2));
+    assert!(text(&partial).starts_with("Humanoid.Health|"), "{}", text(&partial));
+    assert!(text(&partial).contains("\nmiss|Humanoid.Nope|"), "{}", text(&partial));
+    let json = text(&api(&["access", "Humanoid.Health", "Humanoid.Locked", "--json"]));
+    assert!(json.contains("\"member\":\"Health\"") && json.contains("\"member\":\"Locked\""), "{json}");
+}
+
+#[test]
+fn api_lookups_print_what_the_harness_holds_on_a_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    corpus(tmp.path());
+    let api = |args: &[&str]| run(tmp.path(), tmp.path(), &[&["api"], args].concat());
+    // A member's house note answers a behavior query by full name and by bare name in any case.
+    for name in ["Humanoid.Health", "Humanoid:Health", "Health", "health"] {
+        let out = api(&["behavior", name]);
+        success(&out);
+        assert!(text(&out).starts_with("house|Humanoid.Health|Replicates to every client"), "{name}: {}", text(&out));
+    }
+    // A class names its members with notes.
+    let class = text(&api(&["behavior", "Humanoid"]));
+    let members = class.lines().find(|l| l.starts_with("members|Humanoid|")).unwrap();
+    assert!(members.contains("Health, ") && members.contains("WalkSpeed"), "{members}");
+    // A reference line that names the signal answers, though the dump lacks its class.
+    let signal = api(&["behavior", "RunService.PostSimulation"]);
+    success(&signal);
+    assert!(text(&signal).contains("newest first"), "{}", text(&signal));
+    assert!(text(&signal).starts_with("rule|rblx-writer/references/"), "{}", text(&signal));
+    // Several names in one call.
+    let both = text(&api(&["behavior", "Humanoid.Health", "RunService.PostSimulation"]));
+    assert!(both.contains("house|Humanoid.Health|") && both.contains("newest first"), "{both}");
+    let json = text(&api(&["behavior", "Humanoid.Health", "--json"]));
+    let json: Value = serde_json::from_str(json.lines().next().unwrap()).unwrap();
+    assert_eq!(json["record"], "notes");
+    assert!(json["house"].as_str().unwrap().contains("Replicates to every client"), "{json}");
+
+    // The docs text of a member comes after its house note.
+    let doc = text(&api(&["doc", "Humanoid.Health"]));
+    assert!(doc.find("\nhouse|Humanoid.Health|").unwrap() < doc.find("The current health.").unwrap(), "{doc}");
+
+    // Plain words find entries: short rows, each with its lookup, ahead of the docs passages.
+    let words = text(&api(&["behavior", "network ownership"]));
+    let rows: Vec<&str> = words.lines().collect();
+    let held = |row: &&str| ["house|harness api access ", "record|harness api behavior ", "rule|rblx-"]
+        .iter()
+        .any(|start| row.starts_with(start));
+    let count = rows.iter().filter(|row| held(row)).count();
+    assert!((1..=5).contains(&count), "{words}");
+    assert!(rows[1..=count].iter().all(|row| held(&row)), "{words}");
+    assert!(rows.iter().filter(|r| r.starts_with("house|")).all(|r| r.chars().count() < 320), "{words}");
+    let docs = text(&api(&["docs", "network ownership"]));
+    assert!(docs.contains("\nnote|the harness holds entries on these words: harness api behavior network ownership\n"), "{docs}");
+    assert!(!docs.contains("house|"), "{docs}");
 }
 
 #[test]

@@ -2,8 +2,8 @@
 
 Load before relying on engine access, timing, replication, startup or cleanup.
 
-1. Reuse scoped evidence for the caller, operation and environment. When member access is uncertain, call `api_access` on `rblx_harness` with the class and exact member names, for example `{"class_name":"BasePart","members":["CFrame","Anchored"]}`. Use `harness api behavior TOPIC` for behavior, `harness api inventory CLASS` for inherited properties, `harness api find WORD` when the name is unknown and `harness api doc Class.Member` for a member's docs text.
-2. Read embedded behavior records first. Follow returned routes for unresolved questions. A miss lists the topics and the closest docs passages; search further with `harness api docs TEXT`, then linked primary guides. State unknowns and the smallest next check.
+1. Reuse scoped evidence for the caller, operation and environment. For what the engine does, run `harness api behavior NAME...` with members, classes, topics or plain words. It prints the matching house notes, behavior records and lines of these references. When member access is uncertain, call `api_access` on `rblx_harness` with the class and exact member names, for example `{"class_name":"BasePart","members":["CFrame","Anchored"]}`. Use `harness api inventory CLASS` for inherited properties, `harness api find WORD` when the name is unknown and `harness api doc Class.Member` for a member's docs text.
+2. Read those rows before any docs text, and follow the lookups they name. A miss lists the topics, the closest harness entries and the closest docs passages; search further with `harness api docs TEXT`, then linked primary guides. State unknowns and the smallest next check.
 3. Record caller, datamodel, operation, restrictions, exceptions, source revision and recheck conditions. Distinguish engine limits, tool limits and project rules.
 
 ## Access and provenance

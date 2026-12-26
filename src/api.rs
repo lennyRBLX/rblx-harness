@@ -9,9 +9,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod held;
 
 const DUMP_URL: &str =
     "https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json";
@@ -20,9 +22,9 @@ const STALE_SECONDS: f64 = 7.0 * 86400.0;
 
 /// Each verb's usage and an example; `harness api --help` lists them.
 pub(crate) const USAGE: &[&str] = &[
-    "harness api access <Class|Class.Member> [--json]\n      e.g. harness api access Humanoid.Health",
+    "harness api access <Class|Class.Member>... [--json]\n      e.g. harness api access Humanoid.Health",
     "harness api inventory <Class> [--json]\n      e.g. harness api inventory Stats",
-    "harness api behavior <topic|Class.Member> [--json]\n      e.g. harness api behavior replication",
+    "harness api behavior <name|topic|words>... [--json]\n      e.g. harness api behavior Humanoid.Move RunService.PostSimulation",
     "harness api batch <access|inventory|behavior> <query>... [--json]\n      e.g. harness api batch access Humanoid.Health access Camera behavior physics",
     "harness api doc <Class.Member|Class|page[#heading]>...\n      e.g. harness api doc Humanoid.MoveTo task.wait",
     "harness api docs <text>\n      e.g. harness api docs network ownership",
@@ -37,11 +39,11 @@ pub(crate) const USAGE: &[&str] = &[
 /// What a verb answers and the rows it prints.
 fn detail(verb: &str) -> &'static str {
     match verb {
-        "access" => "One member, or a class with its ancestors. Takes Class, Class.Member, Class:Member or\nClass Member; inherited members count.\nMember row: member|type|security|thread safety|tags|notes\nClass row:  class|ancestors|tags|notes\n\"denied in game code\" is certain. A security of None or unknown is not proof of permission.\nReadSafe allows parallel reads, not writes.\n--json prints the full records.",
+        "access" => "One member, or a class with its ancestors. Takes Class, Class.Member, Class:Member or\nClass Member, several at once; inherited members count.\nMember row: member|type|security|thread safety|tags|notes\nClass row:  class|ancestors|tags|notes\nRule row:   rule|reference line|what the harness references say of it\n\"denied in game code\" is certain. A security of None or unknown is not proof of permission.\nReadSafe allows parallel reads, not writes.\n--json prints the full records.",
         "inventory" => "Every property of a class, inherited and restricted ones included.\nRow: member|type|security|thread safety|tags|notes\n--json prints the full records.",
-        "behavior" => "Reviewed records on engine behavior, by topic, API or record ID. A miss lists the topics\nand the closest docs passages.\nRow: record|fact, then what to do, the context and the evidence.\n--json prints the full records.",
+        "behavior" => "What the harness holds on engine behavior, by class, member, bare member name, topic, record\nID or plain words: measured house notes, reviewed records and lines of the skill references.\nRun it before you measure the engine. Several members go in one call.\nRow: house|member|note, record|fact with what to do, the context and the evidence, or\nrule|reference line|text.\nA miss lists the topics, the harness entries that hold the words, each with the lookup that\nprints it, and the closest docs passages.\n--json prints the full records.",
         "batch" => "Several access, inventory and behavior lookups in one reply. Each query runs up to the next\nverb. With --json, shared evidence appears once: resolve $ref through shared, then apply any\nsibling fields.",
-        "doc" => "The docs text of each named member, class, datatype, library or enum item, or a docs page.\nA page over 20 KB prints its members or headings with their lines.",
+        "doc" => "The docs text of each named member, class, datatype, library or enum item, or a docs page.\nA class or member starts with what the harness holds on it: house, see and rule rows.\nA page over 20 KB prints its members or headings with their lines.",
         "docs" => "Passages of the Creator Docs that hold every word, best first. When none does, the ones\nwith the rarest words.\nRow: page:line|heading or member|text",
         "find" => "Classes, members, enums and enum items whose name holds every word.\nRow: name|kind|tags and security",
         "enum" => "An enum's items.\nRow: item|value|tags|summary",
@@ -163,6 +165,8 @@ struct Corpus {
     dump: Value,
     behavior: Value,
     overlay: HashMap<String, String>,
+    /// The lines of the skill references, read on first use.
+    rules: OnceLock<Vec<held::Rule>>,
 }
 impl Corpus {
     fn new() -> Self {
@@ -193,6 +197,7 @@ impl Corpus {
             dump,
             behavior,
             overlay,
+            rules: OnceLock::new(),
         }
     }
     fn need_dump(&self) -> bool {
@@ -555,13 +560,14 @@ impl Corpus {
                     let page = docs
                         .entry(declaring.clone())
                         .or_insert_with(|| Self::members(&self.y("classes", &declaring)));
-                    self.short_member(
+                    let record = self.short_member(
                         class,
                         &declaring,
                         m,
                         page.get(member.as_str()).unwrap_or(&Value::Null),
                         p,
-                    )
+                    );
+                    self.with_rules(record, &declaring, member)
                 }
                 None => no_member(class, member),
             });
@@ -611,7 +617,10 @@ impl Corpus {
         let mut out = vec![self.class_context(class, p)];
         for member in members {
             out.push(match self.member(class, member) {
-                Some((declaring, m)) => self.access_member(class, &declaring, m, p, true),
+                Some((declaring, m)) => {
+                    let record = self.access_member(class, &declaring, m, p, true);
+                    self.with_rules(record, &declaring, member)
+                }
                 None => no_member(class, member),
             });
         }
@@ -621,17 +630,21 @@ impl Corpus {
     fn evidence(&self, lookup: &Lookup, p: &Value) -> Vec<Value> {
         match lookup {
             Lookup::Behavior(query) => {
-                let rows = self.behavior_rows(query, p);
-                if rows.is_empty() {
-                    return vec![self.behavior_miss(query)];
-                }
-                rows.into_iter()
+                let names = self.named(query);
+                let mut out: Vec<Value> = self
+                    .behavior_on(query, &names, p)
+                    .into_iter()
                     .map(|mut r| {
                         r["record"] = json!("behavior");
                         r["provenance"] = p.clone();
                         r
                     })
-                    .collect()
+                    .collect();
+                out.extend(self.note_records(&names));
+                if out.is_empty() {
+                    out.push(self.behavior_miss(query));
+                }
+                out
             }
             Lookup::Member(class, member) => {
                 self.member_rows(class, std::slice::from_ref(member), p)
@@ -665,17 +678,29 @@ impl Corpus {
         let mut out = Vec::new();
         match lookup {
             Lookup::Behavior(query) => {
-                let records = self.behavior_rows(query, p);
-                if records.is_empty() {
+                let names = self.named(query);
+                for (class, name) in &names {
+                    out.extend(self.house_row(class, name.as_deref()));
+                }
+                out.extend(self.behavior_on(query, &names, p).iter().map(behavior_row));
+                for (class, name) in &names {
+                    out.extend(self.rule_rows(class, name.as_deref()));
+                    if name.is_none() {
+                        out.extend(self.noted_row(class));
+                    }
+                }
+                let mut seen = HashSet::new();
+                out.retain(|row| seen.insert(row.clone()));
+                if out.is_empty() {
                     let miss = self.behavior_miss(query);
                     out.push(format!(
                         "miss|{query}|no behavior record; topics: {}",
                         joined(&miss["topics"])
                     ));
+                    out.extend(arr(&miss["held"]).iter().map(held::held_row));
                     out.extend(arr(&miss["docs"]).iter().map(passage_row));
                     return (out, false);
                 }
-                out.extend(records.iter().map(behavior_row));
             }
             Lookup::Member(class, _) | Lookup::Class(class) | Lookup::Inventory(class)
                 if self.class(class).is_none() =>
@@ -689,11 +714,14 @@ impl Corpus {
                 };
                 let page = Self::members(&self.y("classes", &declaring));
                 out.push(self.member_row(&declaring, m, &page, false, p));
+                out.extend(self.rule_rows(&declaring, Some(member)));
             }
             Lookup::Class(class) => {
                 for name in self.chain(class) {
                     out.extend(self.class(&name).map(|c| self.header(c)));
                 }
+                out.extend(self.rule_rows(class, None));
+                out.extend(self.noted_row(class));
             }
             Lookup::Inventory(class) => {
                 let mut docs = HashMap::new();
@@ -709,7 +737,73 @@ impl Corpus {
         }
         (out, true)
     }
-    /// The topics and the closest docs passages for a behavior query without a record.
+    /// The behavior records for a query and for the API names it stands for, each once.
+    fn behavior_on(
+        &self,
+        query: &str,
+        names: &[(String, Option<String>)],
+        p: &Value,
+    ) -> Vec<Value> {
+        let mut out = self.behavior_rows(query, p);
+        for (class, member) in names {
+            let Some(member) = member else { continue };
+            for record in self.behavior_rows(&format!("{class}.{member}"), p) {
+                if !out.iter().any(|r| r["id"] == record["id"]) {
+                    out.push(record);
+                }
+            }
+        }
+        out
+    }
+    /// The lookups a query asks for. A query that names one thing gives one; otherwise each word
+    /// is a name, and a bare word after a class is a member of that class.
+    fn lookups(&self, verb: &str, query: &str) -> Result<Vec<Lookup>, String> {
+        let whole = Lookup::parse(verb, query);
+        let words: Vec<&str> = query
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|word| !word.is_empty())
+            .collect();
+        let found = whole.as_ref().is_ok_and(|lookup| match lookup {
+            Lookup::Class(class) | Lookup::Inventory(class) => self.class(class).is_some(),
+            Lookup::Member(class, member) => self.member(class, member).is_some(),
+            Lookup::Behavior(query) => self.has_record(query) || !self.named(query).is_empty(),
+        });
+        let named = |word: &&str| {
+            word.contains(['.', ':']) || self.has_record(word) || self.class(word).is_some()
+        };
+        if words.len() < 2 || found || verb == "behavior" && !words.iter().all(named) {
+            return whole.map(|lookup| vec![lookup]);
+        }
+        let mut names: Vec<String> = Vec::new();
+        // The class the next bare words belong to, and whether one has.
+        let mut class: Option<(&str, bool)> = None;
+        for word in words {
+            let bare = verb == "access" && !word.contains(['.', ':']);
+            match class {
+                Some((owner, _)) if bare && self.class(word).is_none() => {
+                    names.push(format!("{owner}.{word}"));
+                    class = Some((owner, true));
+                }
+                _ => {
+                    names.extend(
+                        class
+                            .take()
+                            .filter(|(_, used)| !used)
+                            .map(|(c, _)| c.to_owned()),
+                    );
+                    if bare {
+                        class = Some((word, false));
+                    } else {
+                        names.push(word.to_owned());
+                    }
+                }
+            }
+        }
+        names.extend(class.filter(|(_, used)| !used).map(|(c, _)| c.to_owned()));
+        names.iter().map(|name| Lookup::parse(verb, name)).collect()
+    }
+    /// The topics, the closest harness entries and the closest docs passages for a behavior query
+    /// that names nothing the harness holds.
     fn behavior_miss(&self, query: &str) -> Value {
         let mut topics: Vec<&str> = arr(&self.behavior["records"])
             .iter()
@@ -720,7 +814,8 @@ impl Corpus {
         topics.dedup();
         let mut docs = self.search(query).records();
         docs.truncate(5);
-        json!({"record":"miss","query":query,"topics":topics,"docs":docs,"next":"name a topic, read a passage with harness api doc, or research the exact context before a probe"})
+        let held = self.held_records(query);
+        json!({"record":"miss","query":query,"topics":topics,"held":held,"docs":docs,"next":"run the lookup a held entry names, name a topic, read a passage with harness api doc, or research the exact context before a probe"})
     }
 }
 
@@ -742,7 +837,7 @@ impl Lookup {
             ("access", Some((class, Some(member)))) => Ok(Self::Member(class, member)),
             ("inventory", _) => Err("inventory takes one Class".into()),
             _ => Err(
-                "access takes one Class, Class.Member, Class:Member or Class Member; batch takes several"
+                "access takes each name as Class, Class.Member, Class:Member or Class Member"
                     .into(),
             ),
         }
@@ -1670,6 +1765,9 @@ impl Corpus {
                 found.total
             );
         }
+        if !self.held_records(query).is_empty() {
+            println!("note|the harness holds entries on these words: harness api behavior {query}");
+        }
         println!("{}", self.source_row(&self.provenance()));
         if shown.is_empty() {
             2
@@ -1720,8 +1818,16 @@ impl Corpus {
                     continue;
                 };
                 let y: Value = serde_yaml::from_str(&source).unwrap_or(Value::Null);
+                // What the harness holds comes before the docs text: a measured note overrides it.
+                let place = |at: usize| {
+                    let mut out = vec![format!("{path}:{at}")];
+                    if kind == "classes" {
+                        out.extend(self.held_rows(&page, member.as_deref()));
+                    }
+                    out.join("\n")
+                };
                 let Some(member) = &member else {
-                    return Some(entry_text(&y, &format!("{path}:{}", page_line(&source))));
+                    return Some(entry_text(&y, &place(page_line(&source))));
                 };
                 let entries: Vec<String> = ENTRY_GROUPS
                     .iter()
@@ -1732,7 +1838,7 @@ impl Corpus {
                             .into_iter()
                             .filter(|(_, n)| short_name(n) == member),
                     )
-                    .map(|(e, (at, _))| entry_text(e, &format!("{path}:{at}")))
+                    .map(|(e, (at, _))| entry_text(e, &place(at)))
                     .collect();
                 if !entries.is_empty() {
                     return Some(entries.join("\n"));
@@ -2539,8 +2645,8 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         };
         let mut lookups = Vec::new();
         for (verb, query) in &queries {
-            match Lookup::parse(verb, query) {
-                Ok(lookup) => lookups.push(lookup),
+            match c.lookups(verb, query) {
+                Ok(found) => lookups.extend(found),
                 Err(forms) => {
                     let miss = json!({"record":"miss","query":query,"next":forms});
                     if json {
@@ -2558,7 +2664,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         return Ok(match (json, verb.as_str()) {
             (false, _) => print_lookups(&c, &lookups),
             (true, "batch") => print_batch_json(&c, &lookups),
-            (true, _) => print_json(&c, &lookups[0]),
+            (true, _) => lookups.iter().map(|l| print_json(&c, l)).max().unwrap_or(0),
         });
     }
     if ["class", "enum", "find", "--check-overlay", "--emit-globals"].contains(&verb.as_str())

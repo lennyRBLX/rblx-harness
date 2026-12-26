@@ -1,6 +1,6 @@
 # Engine probes
 
-Use a probe after [engine evidence](../../rblx-writer/references/engine.md) leaves a fix-relevant engine question unresolved. Run and collect probes with the [test procedure](../../rblx-test/references/procedure.md). For gameplay reproductions, follow [testing practice](../../rblx-test/references/practice.md).
+Use a probe after [engine evidence](../../rblx-writer/references/engine.md) leaves a fix-relevant engine question unresolved. Beside each question, write the lookup you ran and the part it left open, and probe only that part. A pass over the Creator Docs and API dump alone misses the house notes, records and references. Run and collect probes with the [test procedure](../../rblx-test/references/procedure.md). For gameplay reproductions, follow [testing practice](../../rblx-test/references/practice.md).
 
 ## Setup and observations
 

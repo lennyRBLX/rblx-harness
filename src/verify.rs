@@ -30,6 +30,8 @@ const CASES: &[&str] = &[
     "api find lists matching members and enum items",
     "api access takes each input form and matches the tool",
     "api behavior miss names the topics and closest docs",
+    "api lookups answer every name in one call",
+    "api lookups print what the harness holds on a name",
     "api_access returns short member rows and context on request",
     "api labels a sync stale by Studio release or age",
     "types write requires Studio and has no cache",
