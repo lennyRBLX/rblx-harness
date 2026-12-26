@@ -1,12 +1,12 @@
 -- WRIT31: prefer the BodyMover house form to a mover constraint that has a BodyMover
--- equivalent. Constraints without one, such as ropes, springs and Torque, pass.
+-- equivalent. Constraints without one, such as ropes, springs and Torque, pass, and so
+-- does AlignOrientation: a rigid one holds a turning aim that a BodyGyro trails.
 local visitor = require("@std/syntax/visitor")
 local lib = require("../stylelib")
 
 local name = "WRIT31"
 
 local EQUIVALENTS = table.freeze({
-	AlignOrientation = "BodyGyro",
 	AlignPosition = "BodyPosition",
 	AngularVelocity = "BodyAngularVelocity",
 	LinearVelocity = "BodyVelocity",

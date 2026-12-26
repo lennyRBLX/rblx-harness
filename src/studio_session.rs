@@ -925,7 +925,8 @@ struct WindowArgs {
     /// The window's tag from `harness studio sessions`.
     #[arg(long)]
     tag: String,
-    /// New size as `<width>x<height>`.
+    /// New size as `<width>x<height>`. A client's 3D view was 396 points narrower and 294 shorter
+    /// than its window, measured on macOS in one panel layout.
     #[arg(long)]
     size: String,
     #[arg(long, hide = true)]
@@ -1061,7 +1062,8 @@ struct StartArgs {
     /// Test arguments as a JSON object; `SkipReview` is always true.
     #[arg(long)]
     args: Option<String>,
-    /// Seconds to wait for every player before a start counts as hung.
+    /// Seconds to wait for every player before a start counts as hung. A new window can look
+    /// unresponsive for up to 30 s and still run, so keep it above that.
     #[arg(long, default_value_t = 90)]
     timeout: u64,
     /// Seconds to wait after a hung test closes before the one relaunch.
@@ -1388,9 +1390,9 @@ fn start_held(a: &StartArgs, edit: &Tagged, studio_id: &str, args: &Value, lease
                     }
                     if attempt == 2 || !open.is_empty() {
                         let detail = if in_progress && left.is_empty() && open.is_empty() {
-                            "Studio still counts an earlier test as running, with no test process left to stop; ask the developer to save the place and restart Studio"
+                            "Studio still counts an earlier test as running, with no test process left to stop. When every later launch is refused like this, a launch hung while saving the place; ask the developer to save the place if Edit still answers, then restart Studio"
                         } else {
-                            "end the test processes with `harness studio sessions --end <tag>`, wait 20 s, then start again"
+                            "end the test processes with `harness studio sessions --end <tag>`, wait 20 s, then start again. When every later launch is refused, a launch hung while saving the place, and the developer has to restart Studio"
                         };
                         return Ok(Some(("hung", json!({"attempts": attempts, "open": reply_rows(&open),
                             "tag": edit.tag, "detail": detail}))));

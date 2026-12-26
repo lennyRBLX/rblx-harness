@@ -303,8 +303,8 @@ const KEPT: &[(&str, &str, usize, &str)] = &[
 /// Files whose restyle is owned elsewhere; every other module in the folders is checked.
 const PENDING: &[&str] = &[];
 const ADVISORY: &[&str] = &[
-    "WRIT52", "WRIT53", "WRIT54", "WRIT55", "WRIT56", "WRIT57", "WRIT59", "WRIT60", "WRIT61",
-    "WRIT62", "WRIT63",
+    "WRIT49", "WRIT52", "WRIT53", "WRIT54", "WRIT55", "WRIT56", "WRIT57", "WRIT59", "WRIT60",
+    "WRIT61", "WRIT62", "WRIT63",
 ];
 
 #[test]

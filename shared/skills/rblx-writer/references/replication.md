@@ -28,9 +28,9 @@ What moves between the server and each client, by container.
 
 - Parts simulate only in Workspace. Joints and assemblies act only inside Workspace or another WorldModel. A WorldModel in a ViewportFrame holds posed, queryable parts that do not simulate.
 - The server owns every BasePart by default and always owns anchored parts. Unanchored parts near a character often pass to that client.
-- A client's physics write to a server-owned assembly may have no effect. `SetNetworkOwner` is a server call.
+- A client's `CFrame` write to a server-anchored part holds, on that client only (Studio 0.751, 2026-12). Its other physics writes to a server-owned assembly may have no effect. `SetNetworkOwner` is a server call.
 - Use `PivotTo` on the server to move a client-owned body. The move reaches the owner in about 30 ms. Server velocity writes have no effect on that body. (Studio 0.751, 2026-12)
-- Players drift on moving server-owned parts and do not weigh down server-owned springs. Add the player's weight in script. (Studio 0.750, 2026-12)
+- A still player holds their place on a moving server-owned part and slips about 0.2 studs as it starts or stops. Players do not weigh down server-owned springs, so add the player's weight in script. (Studio 0.750 and 0.751, 2026-12)
 - Under streaming, a client simulates only streamed-in areas.
 
 ## Characters

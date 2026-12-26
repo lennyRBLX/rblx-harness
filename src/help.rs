@@ -461,10 +461,10 @@ const COMMANDS: &[Command] = &[
             ("--run <id>", "Run ID printed in the buffer. Goes with --side and --script."),
             ("--wait <seconds>", "Time to wait for the complete run, 0 to 300. Default 0."),
             TAGS,
-            ("--out <folder>", "Project-relative folder in a dot folder. Each window gets its own console.log there."),
+            ("--out <folder>", "Project-relative folder in a dot folder. Each window gets its own console.log there, with the last 20,000 characters of its console."),
         ],
         more: &[
-            ("--input <log>", "Read a saved log instead of a Studio."),
+            ("--input <log>", "Read a saved log instead of a Studio. Studio's own log file holds the lines its console dropped."),
             ("--since <snapshot>", "Keep output from an earlier snapshot across log rotation."),
             ("--contains <marker>", "Show only lines with this text. Repeat for more."),
             ("--tail <n>", "Lines to show, 1 to 1000. Default 40."),
@@ -546,13 +546,13 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         path: "studio session start",
-        about: "Start a test, with one LIVE pair or none, and wait for every player.",
+        about: "Start a test, with one LIVE pair or none, and wait for every player. With clients, about one launch in four hangs or loses a client; a hung start is relaunched once.",
         flags: &[
             EDIT_TAG,
             ("--clients <n>", "Test clients, 0 to 8. With 0 the Edit window runs the server alone."),
             ("--enable <LIVE name>", "The one LIVE pair to enable. Without it, every LIVE script is off."),
             ("--args <json>", "Test arguments as a JSON object."),
-            ("--timeout <s>", "Time to wait for every player before a relaunch. Default 90."),
+            ("--timeout <s>", "Time to wait for every player before a relaunch. Default 90. Keep it above 30: a new window can look unresponsive for up to 30 s and still run."),
         ],
         more: &[
             ("--settle <s>", "Time to wait before the one relaunch. Default 20."),
@@ -582,7 +582,7 @@ const COMMANDS: &[Command] = &[
         about: "Set the network conditions of a test's clients and wait for the ping to settle. Without values, read them.",
         flags: &[
             TAGS,
-            ("--delay <ms>", "Delay added each way, 0 to 1000; the ping grows by twice as much. Giving one of --delay, --jitter and --loss sets the others to 0."),
+            ("--delay <ms>", "Delay added each way, 0 to 500, the most Studio takes; the ping grows by twice as much. Giving one of --delay, --jitter and --loss sets the others to 0."),
             ("--jitter <ms>", "How much the delay varies each way, 0 to 1000."),
             ("--loss <percent>", "Packets dropped each way, 0 to 0.5 percent."),
             ("--reset", "Put back what each client had before its first change."),
@@ -638,7 +638,7 @@ const COMMANDS: &[Command] = &[
         about: "Resize a Studio window (macOS).",
         flags: &[
             ("--tag <tag>", "The window's tag, from `studio sessions`."),
-            ("--size <W>x<H>", "New size, 200 to 8192 pixels a side."),
+            ("--size <W>x<H>", "New size, 200 to 8192 pixels a side. A client's 3D view is about 396 points narrower and 294 shorter than its window, measured on macOS in one panel layout."),
         ],
         more: &[],
         example: "harness studio window --tag client-M4XD --size 1280x720",
@@ -684,7 +684,7 @@ const COMMANDS: &[Command] = &[
         flags: &[
             SCREEN_ID,
             ("--side Client", "Act in a running client's view."),
-            ("--key <KeyCode>", "Enum.KeyCode name, such as K or Space."),
+            ("--key <KeyCode>", "Enum.KeyCode name, such as K or Space. A gamepad key such as DPadUp reaches the game as Keyboard input."),
             OWNER,
             LEASE,
         ],

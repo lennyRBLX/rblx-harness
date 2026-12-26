@@ -33,7 +33,7 @@ fn log_files(listing: &str) -> BTreeMap<u32, PathBuf> {
 }
 
 /// Where Roblox writes its logs when no crash handler says so.
-fn default_folder() -> Option<PathBuf> {
+pub(super) fn default_folder() -> Option<PathBuf> {
     if cfg!(target_os = "windows") {
         Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox/logs"))
     } else {

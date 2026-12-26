@@ -19,8 +19,8 @@ const SLACK_MS: f64 = 50.0;
 pub(super) struct NetworkArgs {
     #[command(flatten)]
     names: WindowNames,
-    /// Milliseconds added each way, 0 to 1000; the ping grows by twice as much. Giving any of
-    /// the three sets all of them, and one left out becomes 0.
+    /// Milliseconds added each way, 0 to 500, the most Studio takes; the ping grows by twice as
+    /// much. Giving any of the three sets all of them, and one left out becomes 0.
     #[arg(long)]
     delay: Option<f64>,
     /// Milliseconds the delay varies by each way, 0 to 1000.
@@ -121,7 +121,7 @@ impl Client {
 
 /// Runs `studio session network` and returns its exit code.
 pub(super) fn run(a: NetworkArgs) -> Result<i32> {
-    for (name, value, most) in [("delay", a.delay, 1000.0), ("jitter", a.jitter, 1000.0), ("loss", a.loss, 0.5)] {
+    for (name, value, most) in [("delay", a.delay, 500.0), ("jitter", a.jitter, 1000.0), ("loss", a.loss, 0.5)] {
         ensure!(value.is_none_or(|v| (0.0..=most).contains(&v)), "--{name} must be 0 to {most}");
     }
     let set = (a.delay.is_some() || a.jitter.is_some() || a.loss.is_some()).then(|| {

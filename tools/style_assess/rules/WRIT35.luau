@@ -1,6 +1,7 @@
 -- Requires use a static path in the header and bind the module by name. A cyclic
--- dependency is a header `nil` local that Start assigns. When the module's name is taken,
--- the binding may join its parent's name and its own.
+-- dependency is a header `nil` local with a written type that Start assigns; without the
+-- type the late require still raises type error 1024. When the module's name is taken, the
+-- binding may join its parent's name and its own.
 local syntax = require("@std/syntax")
 local lib = require("../stylelib")
 local name = "WRIT35"
@@ -105,6 +106,10 @@ local function lint(ast, sourcepath)
 		end
 		return false
 	end
+	local function report(node, subject, remedy)
+		table.insert(out, lib.violation(name, node.location, subject, remedy, sourcepath))
+	end
+	local untyped = {}
 	lib.walk(ast, {
 		visitStatAssign = function(stat)
 			for i, pair in stat.variables do
@@ -112,13 +117,14 @@ local function lint(ast, sourcepath)
 				local value = lib.unwrap(lib.value(stat, i))
 				if decl and cyclic[decl] and value and inStart(stat.location) then
 					declared[value] = cyclic[decl]
+					if lib.globalCall(value) == "require" and not decl.annotation and not untyped[decl] then
+						untyped[decl] = true
+						report(decl, "untyped cyclic dependency " .. cyclic[decl], "give the local a written type, or type error 1024 stays")
+					end
 				end
 			end
 		end,
 	})
-	local function report(node, subject, remedy)
-		table.insert(out, lib.violation(name, node.location, subject, remedy, sourcepath))
-	end
 	lib.walk(ast, {
 		visitExprCall = function(node)
 			if lib.globalCall(node) ~= "require" then

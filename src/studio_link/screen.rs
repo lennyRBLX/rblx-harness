@@ -31,7 +31,7 @@ const SCRIPT_WINDOWS: &[&str] = &[
     "assistant", "commandbar", "diff", "compare",
 ];
 const LOCKED_INPUT: &str =
-    "the connector accepted input while the screen is locked; read its effect back before counting it";
+    "the connector accepted input while the screen is locked; each key press then takes about 5 s, so allow for it in timeouts and read its effect back before counting it";
 
 #[derive(Parser)]
 #[command(name = "studio screen", about = "See and click Studio through its connector")]
@@ -78,7 +78,7 @@ enum Action {
         target: Target,
         #[command(flatten)]
         lease: Lease,
-        /// Enum.KeyCode name, such as K or Space.
+        /// Enum.KeyCode name, such as K or Space. A gamepad key reaches the game as Keyboard input.
         #[arg(long)]
         key: String,
     },

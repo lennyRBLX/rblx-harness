@@ -38,7 +38,7 @@ fn disposition(id: &str) -> u8 {
         "OPT20", "OPT16", "OPT17", "OPT24", "OPT25", "OUT1", "REV4", "REV10", "TYPE1", "TYPE7",
         "TYPE8", "TYPE9", "BC5", "WRIT1", "WRIT8", "WRIT18", "WRIT19", "WRIT23", "WRIT25",
         "WRIT29", "WRIT30", "WRIT31", "WRIT33", "WRIT34", "WRIT35", "WRIT38", "WRIT39", "WRIT41",
-        "WRIT42", "WRIT44", "WRIT45", "WRIT46", "WRIT47", "WRIT48", "WRIT49", "WRIT50", "WRIT51",
+        "WRIT42", "WRIT44", "WRIT45", "WRIT46", "WRIT47", "WRIT48", "WRIT50", "WRIT51",
         "WRIT58", "WRIT64", "WRIT65", "WRIT66", "WRIT67", "BC8",
     ]
     .contains(&id)

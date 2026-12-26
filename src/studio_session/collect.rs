@@ -2,7 +2,8 @@
 //! or more Studio windows, saved to files in a dot folder of the project. Values come in base64
 //! pages and are checked against the length and digest Studio took of them.
 use super::{
-    ask, connect, environment, instance_path, parse, print, refuse, targets, Side, Target, WindowNames,
+    ask, connect, environment, instance_path, logs, parse, print, refuse, targets, Side, Target,
+    WindowNames,
 };
 use crate::source_digest::digest;
 use crate::studio_link::{decode_reply, is_transport_error, luau_request, StudioRpc, TRUNCATED};
@@ -23,6 +24,11 @@ const COLLECT_LUAU: &str = include_str!("../studio_link/collect.luau");
 const PAGE: usize = 90_000;
 /// Files a reply names; `index.json` in each window's folder names all of them.
 const NAMED_FILES: usize = 40;
+/// Characters Studio's console keeps. It drops the first ones past that, with or without a marker.
+pub(crate) const CONSOLE_LIMIT: usize = 20_000;
+/// The Edit window also runs the server of a test without clients. Nothing in its console marks
+/// where a run starts.
+const EARLIER_LINES: &str = "the Edit window's console may start with lines of earlier runs";
 
 #[derive(Parser)]
 #[command(
@@ -68,7 +74,7 @@ struct ConsolesArgs {
     #[arg(long, ignore_case = true)]
     side: Option<Side>,
     /// Project-relative folder in a dot folder, such as .cache/P09. Each window's text goes to
-    /// `console.log` in its own folder there.
+    /// `console.log` in its own folder there. A console keeps only its last 20,000 characters.
     #[arg(long)]
     out: String,
     #[arg(long, hide = true)]
@@ -308,13 +314,22 @@ fn collect_attributes(a: AttributesArgs) -> Result<i32> {
     Ok(if complete { 0 } else { 2 })
 }
 
+/// How to get the lines a full console dropped.
+fn lost_lines() -> String {
+    let folder = logs::default_folder().map(|folder| format!(" in {}", folder.display()));
+    format!(
+        "the console keeps only its last {CONSOLE_LIMIT} characters, so earlier lines may be missing; Studio's own log file{} still holds them: read it with `harness studio output --input <log>`",
+        folder.unwrap_or_default()
+    )
+}
+
 fn collect_consoles(a: ConsolesArgs) -> Result<i32> {
     let out = match dot_folder(&a.out) {
         Ok(out) => out,
         Err(error) => return Ok(refuse("refused", json!({"cause": "bad-path", "detail": error.to_string()}))),
     };
     let mut rpc = connect(a.mcp_cmd.as_deref())?;
-    let (mut windows, _) = match targets(&mut rpc, &a.names, a.side, true)? {
+    let (mut windows, tests) = match targets(&mut rpc, &a.names, a.side, true)? {
         Ok(found) => found,
         Err(code) => return Ok(code),
     };
@@ -333,8 +348,16 @@ fn collect_consoles(a: ConsolesArgs) -> Result<i32> {
                 row["file"] = json!(file.display().to_string());
                 row["bytes"] = json!(text.len());
                 row["lines"] = json!(text.lines().count());
-                if text.trim_end().ends_with(TRUNCATED) {
+                let mut notes = Vec::new();
+                if window.side == Side::Edit || tests.iter().any(|t| t.edit == window.studio_id) {
+                    notes.push(EARLIER_LINES.to_string());
+                }
+                if text.chars().count() >= CONSOLE_LIMIT || text.trim_end().ends_with(TRUNCATED) {
                     row["truncated"] = json!(true);
+                    notes.push(lost_lines());
+                }
+                if !notes.is_empty() {
+                    row["detail"] = json!(notes.join("; "));
                 }
             }
             Err(error) => {

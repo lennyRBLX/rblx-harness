@@ -11,7 +11,7 @@ local function lint(ast, sourcepath)
 	local out = {}
 	local function report(node)
 		table.insert(out, lib.violation(name, node.location, "legacy iterator helper",
-			"use generalized iteration over the collection", sourcepath))
+			"use generalized iteration over the collection; all three forms run at the same speed", sourcepath))
 	end
 	lib.walk(ast, {
 		visitExprGlobal = function(node)

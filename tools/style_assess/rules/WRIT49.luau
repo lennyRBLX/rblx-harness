@@ -1,4 +1,4 @@
--- Call Luau and Roblox builtins directly.
+-- Advisory: call Luau and Roblox builtins directly. A local alias measured no faster.
 local lib = require("../stylelib")
 local name = "WRIT49"
 local GLOBALS = {
@@ -30,7 +30,7 @@ local function lint(ast, sourcepath)
 			or member and node.expression.tag == "global" and LIBRARIES[node.expression.name.text]
 				and not VALUES[member] then
 			table.insert(out, lib.violation(name, decl.location, "builtin cached in " .. decl.name.text,
-				"call the builtin directly", sourcepath))
+				"call the builtin directly; the alias is no faster", sourcepath))
 		end
 	end
 	lib.walk(ast, {

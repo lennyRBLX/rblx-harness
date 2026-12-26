@@ -297,8 +297,9 @@ fn studio_screen_input_holds_the_drive_lease() {
             {"action": "mouseButtonClick", "mouse_button": "left", "instance_path": "LocalPlayer.PlayerGui.Shop.Buy"}]}); 2]
     );
 
-    let (code, _, text) = fake.screen(&["press", "--side", "Client", "--key", "K", "--owner", "mine"]);
+    let (code, reply, text) = fake.screen(&["press", "--side", "Client", "--key", "K", "--owner", "mine"]);
     assert_eq!(code, 0, "{text}");
+    assert!(reply["note"].as_str().unwrap_or_default().contains("each key press then takes about 5 s"), "{text}");
     assert_eq!(
         fake.sent("user_keyboard_input"),
         [json!({"studio_id": "fake", "datamodel_type": "Client", "actions": [

@@ -511,6 +511,8 @@ fn studio_session_holds_the_drive_lease_until_its_end() {
     let kill = proc_cmd(&fake.listing(), Some(&fake.state));
     let (code, out, text) = start(&["--ps-cmd", &ps, "--kill-cmd", &kill]);
     assert_eq!((code, &out["status"]), (2, &json!("hung")), "{text}");
+    let detail = out["detail"].as_str().unwrap();
+    assert!(detail.contains("hung while saving the place") && detail.contains("restart Studio"), "{text}");
     assert_eq!(drivers(&fake), json!([]));
     assert!(enabled(&fake, "ServerScriptService/Tests/LIVE.Other"));
 }
@@ -732,6 +734,11 @@ fn studio_session_network_sets_each_client_and_waits_for_the_ping() {
     let (code, out, text) = network(&["--studio-id", "server-1", "--delay", "1"]);
     assert_eq!((code, &out["cause"]), (2, &json!("not-client")), "{text}");
     assert_ne!(network(&["--studio-id", "edit", "--loss", "5"]).0, 0);
+    // Studio delays packets by at most 500 ms each way.
+    let (code, _, text) = network(&["--studio-id", "client-1-1", "--delay", "501"]);
+    assert!(code != 0 && text.contains("--delay must be 0 to 500"), "{text}");
+    let (code, out, text) = network(&["--studio-id", "client-1-1", "--delay", "500"]);
+    assert_eq!((code, &out["windows"][0]["inbound"]["delay_ms"]), (0, &json!(500.0)), "{text}");
     fake.edit(|s| s["stuck_ping"] = json!(true));
     let (code, out, text) = network(&["--studio-id", "client-1-1", "--delay", "300", "--settle", "3"]);
     assert_eq!((code, &out["status"]), (2, &json!("unsettled")), "{text}");
@@ -839,6 +846,29 @@ fn studio_output_saves_the_console_of_each_window() {
     assert_eq!(read("edit/edit/console.log"), "edit line\n");
     let (code, out, _) = output(&["--out", "logs"]);
     assert_eq!((code, &out["cause"]), (2, &json!("bad-path")));
+
+    // A console at its limit has dropped lines, with or without Studio's marker.
+    fake.edit(|s| s["consoles"] = json!({"server": "x".repeat(20_000), "client-a": "x".repeat(19_999)}));
+    let (code, out, text) = output(&["--out", ".cache/full"]);
+    assert_eq!((code, &out["windows"][0]["truncated"]), (0, &json!(true)), "{text}");
+    let detail = out["windows"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("20000 characters") && detail.contains("--input <log>"), "{text}");
+    assert!(!detail.contains("earlier runs"), "{text}");
+    assert_eq!((&out["windows"][1]["truncated"], &out["windows"][1]["detail"]), (&Value::Null, &Value::Null), "{text}");
+
+    // A test without clients runs in the Edit window, whose console outlives a run.
+    fs::write(fake.listing(), WINDOWS_PS.lines().next().unwrap()).unwrap();
+    fake.edit(|s| {
+        s["test_windows"] = json!([]);
+        s["connections"] = json!({"edit": 100});
+        s["run_mode"] = json!(true);
+        s["consoles"] = json!({"edit": "an earlier run\nthis run\n"});
+    });
+    let (code, out, text) = output(&["--out", ".cache/alone"]);
+    assert_eq!((code, &out["windows"][0]["side"]), (0, &json!("Server")), "{text}");
+    assert!(out["windows"][0]["detail"].as_str().unwrap().contains("lines of earlier runs"), "{text}");
+    assert_eq!(out["windows"][0]["truncated"], Value::Null, "{text}");
+    assert_eq!(read("alone/server/console.log"), "an earlier run\nthis run\n");
 }
 
 #[test]

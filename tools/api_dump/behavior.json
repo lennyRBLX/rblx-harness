@@ -426,15 +426,16 @@
       "apis": [
         "RemoteEvent.FireAllClients",
         "RemoteEvent.OnClientEvent",
+        "RemoteEvent.OnServerEvent",
         "Instance.WaitForChild",
         "Instance.GetAttribute"
       ],
       "category": "knowledge",
       "need": "conditional",
       "limit_type": "none",
-      "context": "Server property/attribute writes and client remote callbacks",
-      "fact": "Object and property replication need not arrive before a RemoteEvent sent after the write. The docs say same-type changes generally arrive in order; this is not a universal synchronization guarantee.",
-      "action": "Use versioned state or events plus current-state checks; wait with a timeout for separately replicated objects and handle absent references.",
+      "context": "Server property/attribute writes and client remote callbacks; for packet loss, the server's RemoteEvent handler with 20 ms of jitter and 1 player, Studio 0.751, 2026-12, local test server",
+      "fact": "Object and property replication need not arrive before a RemoteEvent sent after the write. The docs say same-type changes generally arrive in order; this is not a universal synchronization guarantee. With packet loss a body's updates can overtake a reliable message sent earlier: at 200 ms added each way with 0.5% loss, 3 of 50 messages sent during a fall at 52.5 studs/s arrived after the server's copy had passed the sent position. All 3 lay more than 8.75 studs off, and the 95th percentile gap was 11.456 studs.",
+      "action": "Use versioned state or events plus current-state checks; wait with a timeout for separately replicated objects and handle absent references. When the server checks a sent position, expect that its copy of the body may already be past it.",
       "sources": [
         {
           "path": "scripting/attributes.md",
@@ -443,9 +444,9 @@
           "sha256": "00ddc650583c7a14c11f461a3485228f308d8748a93519e937925194bae9c5e0"
         }
       ],
-      "exceptions": "Do not generalize the statement to a total order for same-type attributes or to RemoteEvent payload delivery alone.",
+      "exceptions": "Do not generalize the statement to a total order for same-type attributes or to RemoteEvent payload delivery alone. The overtaking comes from measurement, in one case of 50 messages; live servers were not measured.",
       "status": "documented",
-      "confidence": "high",
+      "confidence": "high for the documented ordering; the packet-loss case measured on a local Studio test server",
       "creator_docs_revision": "d6c42cac06f61535fc5316e1287dbdacc8f2e403",
       "recheck": "Recheck the decisive source when API dump, Creator Docs, Studio/MCP version, relevant feature setting or project implementation changes.",
       "api_dump_sha256": "2598cf2eca58282370ab872ec6733202d42a6e7abeae31eec5b1c24735050d58"
@@ -464,9 +465,9 @@
       "category": "knowledge",
       "need": "conditional",
       "limit_type": "none",
-      "context": "Client stream-out/stream-in of server instances",
-      "fact": "Stream-out parents instances to nil rather than Destroy; local-only property changes can be lost on return, and collections/references may be incomplete.",
-      "action": "Use stream-aware ownership, rebinding and idempotent state application. Destroying-only cleanup is insufficient when stream-out is meant to end the local owner.",
+      "context": "Client stream-out/stream-in of server instances; the delay read on the client after its player was moved, 2 players, Studio 0.751, 2026-12, local test server",
+      "fact": "Stream-out parents instances to nil rather than Destroy; local-only property changes can be lost on return, and collections/references may be incomplete. Stream-out takes seconds: the parts of one 87-part building left the client 5.2 s after its player was moved away, in two runs.",
+      "action": "Use stream-aware ownership, rebinding and idempotent state application. Destroying-only cleanup is insufficient when stream-out is meant to end the local owner. React to the removal itself, not to the move that causes it.",
       "sources": [
         {
           "path": "workspace/streaming/index.md",
@@ -475,9 +476,9 @@
           "sha256": "f5e41f302ed58f025dbbc2bb21381ce549d8c3ebea62f5247c9b1902da716810"
         }
       ],
-      "exceptions": "Client-created instances are exempt unless under a server-created instance; partless model exemptions and anchored assembly exceptions need the guide's exact scope.",
+      "exceptions": "Client-created instances are exempt unless under a server-created instance; partless model exemptions and anchored assembly exceptions need the guide's exact scope. The 5.2 s comes from measurement; the distance and the streaming settings were not recorded, and live servers were not measured.",
       "status": "documented",
-      "confidence": "high",
+      "confidence": "high for the documented contract; the delay measured on a local Studio test server",
       "creator_docs_revision": "d6c42cac06f61535fc5316e1287dbdacc8f2e403",
       "recheck": "Recheck the decisive source when API dump, Creator Docs, Studio/MCP version, relevant feature setting or project implementation changes.",
       "api_dump_sha256": "2598cf2eca58282370ab872ec6733202d42a6e7abeae31eec5b1c24735050d58"
@@ -491,14 +492,15 @@
         "BasePart.Anchored",
         "BasePart.SetNetworkOwner",
         "BasePart.ApplyImpulse",
-        "BasePart.AssemblyLinearVelocity"
+        "BasePart.AssemblyLinearVelocity",
+        "BasePart.CFrame"
       ],
       "category": "knowledge",
       "need": "conditional",
       "limit_type": "none",
-      "context": "Assembly physics and server/client ownership",
-      "fact": "Anchored parts are server-owned; unanchored assemblies can be automatically client-owned. Anchoring changes assembly roots/splitting. A client physics write to a server-owned assembly may have no effect.",
-      "action": "Inspect actual owner, root, anchoring and simulation state before interpreting a write. Keep readback and observed movement distinct.",
+      "context": "Assembly physics and server/client ownership; client CFrame writes in a render step and pushes at 28 studs/s, 60 and 30 fps, Studio 0.751, 2026-12, local test server",
+      "fact": "Anchored parts are server-owned; unanchored assemblies can be automatically client-owned. Anchoring changes assembly roots/splitting. A client velocity or impulse write to a server-owned assembly may have no effect. A client's CFrame write does take effect, on that client only. On a server-anchored part it held in 902 of 902 frames, 0 studs off, while a second client saw the part stay where it was. Written each frame to another player's root, it placed the root and head in 900 of 900 frames at PreAnimation; by the next render step the engine had replaced it in 38 of 448 walking frames, and in none while the player stood. On a moving server-owned body the client's writes hide the real pose while they go on: the next read returned the last write 494 times of 494, and the body was drawn 4.1 studs from a second client's pose at the median and 11.1 at most. A copy placed from the untouched body stayed within 0.12 at the median and 2.3 at most. A client sees its own push on a server-owned body 0.1 to 0.3 s before the server does: the body moved 16.5 ms after the touch on the client at the median, and the server saw the touch 106 to 293 ms later, in 40 sprints of 40.",
+      "action": "Inspect actual owner, root, anchoring and simulation state before interpreting a write. Keep readback and observed movement distinct. To smooth a server-owned body on a client, ease a copy and leave the body untouched. Expect the server to see a client's push up to 0.3 s late.",
       "sources": [
         {
           "path": "physics/network-ownership.md",
@@ -513,12 +515,369 @@
           "sha256": "e278e08e3e0900e070025746d0270a4ac697dbe9b13d2884bb34cba8a5ab85ff"
         }
       ],
-      "exceptions": "An anchored part may still be moved by a CFrame assignment; a failed impulse does not prove all writes are denied.",
+      "exceptions": "An anchored part may still be moved by a CFrame assignment; a failed impulse does not prove all writes are denied. The client CFrame writes and the push delay come from measurement; live servers were not measured.",
       "status": "documented",
-      "confidence": "high",
+      "confidence": "high for the documented ownership; client CFrame writes and push delay measured on a local Studio test server",
       "creator_docs_revision": "d6c42cac06f61535fc5316e1287dbdacc8f2e403",
       "recheck": "Recheck the decisive source when API dump, Creator Docs, Studio/MCP version, relevant feature setting or project implementation changes.",
       "api_dump_sha256": "2598cf2eca58282370ab872ec6733202d42a6e7abeae31eec5b1c24735050d58"
+    },
+    {
+      "id": "frame-step-order",
+      "topics": [
+        "physics",
+        "timing"
+      ],
+      "apis": [
+        "RunService.PreRender",
+        "RunService.PreAnimation",
+        "Workspace.DistributedGameTime",
+        "BasePart.CFrame"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "Owning client; replicated changes read at five events of each frame at 60 and 30 fps with 3 players, root travel read in PreRender on a steady walk at 60 fps. Studio 0.751, 2026-12, local test server",
+      "fact": "Replicated CFrame changes appear on a client between PreRender and PreAnimation: all 11,530 changes were first seen at PreAnimation. A root's travel per drawn frame comes in whole 1/240 s steps. At 16 studs/s it moved in steps of 0.0667 studs: steady frames held 0.2667, others alternated 0.2000 and 0.3333. Nothing a script can read predicts the next frame: guesses from the speed and the last step missed by at most 0.0153 studs at the median and 0.0429 to 0.4222 at worst. A moving platform drew no advance in a frame that read 1.000 studs/s. Travel divided by the time a frame took to draw was off by up to 2.7 studs/s; travel divided by the change of time() was 0.001 off the root's own velocity.",
+      "action": "Read fresh replicated poses from PreAnimation on. Work out speed as travel over the change of time(), not over the frame's delta time.",
+      "sources": [
+        {
+          "path": "reference/engine/classes/RunService.yaml",
+          "excerpt": "The `PreAnimation` event fires every frame, prior to the physics",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/RunService.yaml",
+          "sha256": "c190febbcdb8aeededba7568dc969709c062c7a56bd01b7e97a250f38726354d"
+        }
+      ],
+      "exceptions": "The PreRender and PreAnimation docs do not place replication within the frame. The order comes from measurement, and one MicroProfiler capture at 60 fps showed the engine's packet step between the two in 7 frames of 7. Live servers and other frame rates were not measured.",
+      "status": "reproduced",
+      "confidence": "measured on a local Studio test server; live servers untested",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck on a new Studio build, on a live server, or when the caller, frame rate or network conditions change.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
+    },
+    {
+      "id": "velocity-driven-bodies",
+      "topics": [
+        "physics"
+      ],
+      "apis": [
+        "BasePart.AssemblyLinearVelocity",
+        "BasePart.AssemblyAngularVelocity",
+        "LinearVelocity.VectorVelocity",
+        "AlignOrientation.RigidityEnabled"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "Target set in each PreSimulation by the owning client, or by the server for a server-owned body; characters in the Physics state with gravity cancelled, up to 63 studs/s, 60 and 15 fps. Studio 0.751, 2026-12, local test server",
+      "fact": "A velocity written in each PreSimulation moves a free body by exactly velocity times step: at 10 studs/s, with gravity cancelled and nothing touched, 118 steps moved 0.16666 to 0.16667 studs with no drift across. The first step of a drive misses when AssemblyLinearVelocity and AssemblyAngularVelocity are written to a root: by up to 0.0223 studs and 2.513 degrees at 60 fps, and 0.1117 studs and 9.679 degrees at 15. Later steps stayed within 0.00022 studs. LinearVelocity with unlimited force and a rigid AlignOrientation puts the body on its target in every step: within 0.0098 studs and 0.069 degrees on lines and climbs, and 0.0167 studs on a swing. On a server-owned body it held 42 studs/s within 0.003. A velocity-driven body enters a wall slightly and keeps its speed into it: it read 0.057 to 0.155 studs inside and 10.8 to 34.2 studs/s inward. Clipping the target at a Blockcast hit kept all 120 runs out of the face, but the body still read up to 47.7 studs/s inward until that part was removed at release.",
+      "action": "Drive a body with LinearVelocity and a rigid AlignOrientation when its first step must land. Clip the target at a cast hit before the step, and remove the speed into the wall when you release the body.",
+      "sources": [
+        {
+          "path": "reference/engine/classes/BasePart.yaml",
+          "excerpt": "Setting the velocity directly may lead to unrealistic motion. Using a",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/BasePart.yaml",
+          "sha256": "db65bde126508eb6291759400824f72836c2070b7609cc44145556d5d1bcc15d"
+        },
+        {
+          "path": "reference/engine/classes/LinearVelocity.yaml",
+          "excerpt": "**constant** linear velocity. It can be set to apply force along a",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/LinearVelocity.yaml",
+          "sha256": "29886288cf5ba8f66027e5a783675e0c0e8e7b5a4f83cea57589fabbf3f647ab"
+        }
+      ],
+      "exceptions": "The BasePart page warns that a velocity set directly may look unrealistic; after the first step these drives were exact. The exact steps come from one 20-stud drive, and the wall figures from 52.5 and 63 studs/s. Live servers were not measured.",
+      "status": "reproduced",
+      "confidence": "measured on a local Studio test server; live servers untested",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck on a new Studio build, on a live server, or when the caller, frame rate or network conditions change.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
+    },
+    {
+      "id": "physical-properties-weights",
+      "topics": [
+        "physics"
+      ],
+      "apis": [
+        "PhysicalProperties.new",
+        "PhysicalProperties.FrictionWeight",
+        "PhysicalProperties.ElasticityWeight",
+        "BasePart.CustomPhysicalProperties"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "Any caller. Studio 0.751, date not recorded, local test server",
+      "fact": "PhysicalProperties.new with three arguments sets FrictionWeight and ElasticityWeight to 1. The friction of a pair is the weighted mean of both parts, so friction 0 at weight 100 against friction 0.5 at weight 1 gives 0.005.",
+      "action": "Pass all five arguments when one part must decide the pair, with its weight at 100.",
+      "sources": [
+        {
+          "path": "reference/engine/datatypes/PhysicalProperties.yaml",
+          "excerpt": "return (partA.Friction * partA.FrictionWeight + partB.Friction * partB.FrictionWeight)",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/datatypes/PhysicalProperties.yaml",
+          "sha256": "dc07e98bc18e6d7e1e279ca32242304d30f62b4bcf4b2d09e484fa5836e51a18"
+        }
+      ],
+      "exceptions": "The PhysicalProperties page gives the weighted mean but not the weights that three arguments set. The test notes do not say which of these values was read in the engine. Live servers were not measured.",
+      "status": "reproduced",
+      "confidence": "mean documented; default weights noted as measured, without the reading",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Read both weights back after a three-argument constructor before a result depends on them, and on a new Studio build.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
+    },
+    {
+      "id": "spring-constraint-limits",
+      "topics": [
+        "physics"
+      ],
+      "apis": [
+        "SpringConstraint.Stiffness",
+        "SpringConstraint.Damping",
+        "TorsionSpringConstraint.Damping",
+        "TorsionSpringConstraint.MaxTorque"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "Server, read in PostSimulation; blocks and bars of mass 8 at gravity 35, and loose joints between bodies of very different mass. Studio 0.751, 2026-12, local test server",
+      "fact": "A body on a stiff or capped spring can fall asleep before it reaches balance. A block slept at a stretch of 0.156 studs where 0.055 balances it, and bars on a capped torsion spring or on its stop slept 0.35 and 0.92 s after settling. A spring or damper oversized for the lighter body can throw that body. A torsion damper sized on a 25-piece assembly stayed on one piece for a few frames after it split off, and in 4 of 7 runs the piece flew at 234 to 2,588 studs/s. Six runs with the damper held under 10 times the lighter side's inertia were clean. A spring sized on the whole hanging mass also threw the small body it hung from.",
+      "action": "Size stiffness and damping to the lighter body, keep a damper under 10 times that body's inertia, and size both again when an assembly splits. Work out the balance point instead of reading it from a sleeping body.",
+      "sources": [
+        {
+          "path": "reference/engine/classes/SpringConstraint.yaml",
+          "excerpt": "Damping constant for the `Class.SpringConstraint`. Multiplied to the",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/SpringConstraint.yaml",
+          "sha256": "11d205fc39228d79ddf0bbec64313309c0b7fbd97883b8b8b91b5863ba57e320"
+        },
+        {
+          "path": "physics/sleep-system.md",
+          "excerpt": "it's commonly because the assembly is moving too slowly",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/physics/sleep-system.md",
+          "sha256": "a87b753836e5f45a617201e0f311a26e1584f44dd3485746628bac6f6c64dc03"
+        }
+      ],
+      "exceptions": "The throws come from one collapsing structure of loosely joined pieces. Other masses and gravities, and live servers, were not measured.",
+      "status": "reproduced",
+      "confidence": "measured on a local Studio test server; live servers untested",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck on a new Studio build, on a live server, or when the masses, gravity or joint layout change.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
+    },
+    {
+      "id": "moving-floor-riders",
+      "topics": [
+        "characters",
+        "physics",
+        "replication"
+      ],
+      "apis": [
+        "Humanoid.GetState",
+        "BasePart.AssemblyLinearVelocity",
+        "BasePart.CFrame"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "Owning client, read in PostSimulation; still riders also read on the server and a watching client; 60 fps, and 30 fps for the platform moved by script. Studio 0.751, 2026-12, local test server",
+      "fact": "A rider's AssemblyLinearVelocity includes the floor's motion only when its own client simulates the floor, or on an anchored conveyor. On a server-owned turntable, slab and lift a still rider read 0 while it moved with the floor. On a conveyor at 6 studs/s and a turntable its client owned it read the floor's velocity, and a walk at 5 on the conveyor read 11.00. A still rider holds its place: off the centre of a table turning 60 degrees a second it drifted 0.0002 studs in 3 s, and with AutoRotate off it did not turn. On a lift at 1 stud/s its height varied by 0 on the owner, 0.025 studs on the server and 0.0219 on a watching client. It slips 0.18 to 0.25 studs as a platform starts and stops. A character that leaves a floor the server simulates loses the floor's motion: after a walk-off it keeps moving with the floor while the state is Running, and the motion goes when Freefall starts. A jump launched with the floor's velocity added lost 1.0 to 3.1 studs/s of it in its first step. A rider keeps its footing when a client moves the platform and the rider's root by the same displacement in one render step: the soles stayed within 0.003 studs level and 0.044 in height at up to 42 studs/s, with no Freefall in 21,174 frames.",
+      "action": "Take the ground speed of a rider from the floor's own motion when another machine simulates the floor. Move a scripted platform and its riders' roots by the same displacement in the same render step. Read the velocity back after a launch, and plan for the lost motion.",
+      "sources": [
+        {
+          "path": "reference/engine/classes/BasePart.yaml",
+          "excerpt": "The linear velocity vector of this part's assembly. It's the rate of",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/BasePart.yaml",
+          "sha256": "db65bde126508eb6291759400824f72836c2070b7609cc44145556d5d1bcc15d"
+        }
+      ],
+      "exceptions": "The BasePart page calls AssemblyLinearVelocity the rate of change in position; a rider on a floor simulated elsewhere reads 0 while it moves. The scripted ride was measured on one anchored cylinder that a client moved, in 320 rides. The trials for leaving a floor were not counted. Live servers were not measured.",
+      "status": "reproduced",
+      "confidence": "measured on a local Studio test server; live servers untested",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck on a new Studio build, on a live server, or when the caller, frame rate or network conditions change.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
+    },
+    {
+      "id": "character-collision-parts",
+      "topics": [
+        "characters",
+        "physics"
+      ],
+      "apis": [
+        "AvatarCollisionRules.CollisionMode",
+        "AvatarCollisionRules.TouchAndQueryDetectionMode",
+        "BasePart.CanCollide",
+        "BasePart.CanQuery",
+        "BasePart.CustomPhysicalProperties"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "15-limb body scaled 1.1 as spawned; limb rays from 20 studs on the server and a watching client, wall and overlap cases on the owning client at 60 fps, overlaps also at 30. Studio 0.751, 2026-12, local test server",
+      "fact": "In the measured place a character collides through one box, CollisionPart, and answers queries through HitboxPart. CollisionPart is massless and has only CanCollide on, HitboxPart has CanQuery and CanTouch, and HumanoidRootPart has none of the three. All 15 limbs had CanQuery off, so 0 of 13,500 rays met one; an earlier read the same month had them on. Limbs answer rays once the server sets CanQuery on at spawn, though another limb is often in front: of 13,500 rays aimed at limb centres 8,225 met that limb first, 750 of 750 from the front of a standing body and 300 of 750 from 45 degrees above. Head was met on 900 of 900. The drawn body can stand above the solid one: at HipHeight 0.7 the drawn top was at 4.73 studs and the solid top at 4.40. A character and an anchored part can stay slightly overlapped. A walker sat up to 0.05 studs into a still cylinder, and a cylinder moved 0.23 to 0.93 studs into a character was parted from it in one step all but 0.05 to 0.14 studs, which stayed; the character gained at most 0.72 studs/s. Friction 0 at weight 100 on CollisionPart nearly frees a slide along a wall: at 21 studs/s and 45 degrees the body slid at 14.09 studs/s, where a free slide gives 14.85. A character that reaches a wall at speed can move away from it for one step: at 21 studs/s by 5.87 studs/s at 45 degrees, and by 7.91 head on, where it then stopped.",
+      "action": "Read CanCollide, CanQuery and CanTouch on a spawned character before you cast at it or from it, because the place's avatar settings decide them. Set CanQuery on the limbs on the server at spawn when rays must meet them. Allow about 0.15 studs of overlap in contact checks, and wait a step before you treat outward speed at a wall as a bounce.",
+      "sources": [
+        {
+          "path": "reference/engine/classes/AvatarCollisionRules.yaml",
+          "excerpt": "invisible `Class.Part` named `CollisionPart` to the character, welded to",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/AvatarCollisionRules.yaml",
+          "sha256": "ec0cec194022a6e031141ecb777a83d0bc7b6c5dae7ee6b12143c49927788d70"
+        },
+        {
+          "path": "reference/engine/classes/BasePart.yaml",
+          "excerpt": "any overlap unless both parts are",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/BasePart.yaml",
+          "sha256": "db65bde126508eb6291759400824f72836c2070b7609cc44145556d5d1bcc15d"
+        }
+      ],
+      "exceptions": "The parts look like the documented SingleCollider mode with UseHitbox detection, but the place's setting was not read. The BasePart page says the solver attempts to resolve any overlap; up to 0.14 studs stayed. The heights hold for this body scale, the overlaps for one anchored cylinder a client made, and the wall figures for one run each with travel into the face trimmed by script. Live servers were not measured.",
+      "status": "reproduced",
+      "confidence": "measured on a local Studio test server; live servers untested",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck on a new Studio build, on a live server, or when the avatar settings, body scale or frame rate change.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
+    },
+    {
+      "id": "replicated-body-motion",
+      "topics": [
+        "replication",
+        "physics",
+        "timing"
+      ],
+      "apis": [
+        "BasePart.CFrame",
+        "BasePart.AssemblyLinearVelocity",
+        "BasePart.AssemblyAngularVelocity",
+        "BasePart.Anchored",
+        "Player.GetNetworkPing"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "Bodies another machine simulates, read by a watching client in render steps and by the server in each physics step; up to 63 studs/s, 60 and 30 fps, up to 3 players, no added delay unless given. Studio 0.751, 2026-12, local test server",
+      "fact": "A client draws another player about 52 ms plus half its ping behind the server's copy; without the ping share the median was 41 ms at 60 fps and 66 ms at 30. A server lookup 55 ms plus half the ping back was off by 0.9 to 1.65 studs at the 95th percentile at a steady 60 fps, up to 2.4 with turns and up to 3.7 at 30 fps. Owner, server and watcher agree within 0.0002 studs 1 s after a body stops. The server's copy of a walking player reads the exact velocity but moves unevenly: it read 21 studs/s with no error over 138 steps while the part moved up to 1.35 studs/s faster or slower over 0.1 s, and 12.39 in the worst run. A watcher draws a constraint-driven body within one stud of its path: 0.053 and 0.132 studs off at the 95th percentile on a climb and a vault, and at most 0.4561 at 60 fps and 0.9312 at 30 on a ride at 52.5 studs/s with a 45 degree bend. Its speed between drawn frames is uneven: a server-owned body at 42 studs/s drew at up to 237 as it started, and was then off by up to 20.5% at 60 fps and 9.8% at 30. One root jump of 5.25 studs by the owner shows as a slide of 1 to 8 frames: it first showed after 0.149 to 0.339 s, took at most 0.133 s and went at most 0.0084 studs too far, while the same jump spread over 0.1 s went 0.50 to 0.65 too far. A body the server frees reads unanchored with its velocity within 67 ms, then stands still for 0.17 to 0.25 s; launched at 42 studs/s it first moved 0.214 to 0.319 s after the launch. A server body removed at its end is last drawn about 0.17 s of travel short: at 42 studs/s 7.009 studs at the median at 60 fps, and 7.526 at 30. A jump's vertical velocity arrives one update after its rise: the root had risen 1.07 studs while AssemblyLinearVelocity.Y read 0, and the next update read 49.73. CFrame turns before AssemblyAngularVelocity shows: over a turn of 180.99 degrees the summed velocity gave 172.5 to 178.9 and the summed CFrame changes 180.99. A client-owned character that follows another moving body lags twice, on its way in and out: at 28 studs/s the followed player drew it 12.6, 18.8 and 24.4 studs behind with 0, 50 and 100 ms added each way, and 5.8 to 6.1, 8.9 and 11.7 when the server placed it. A body its owner teleports can shift at zero velocity before it arrives: after a move of 121.7 studs the copy shifted 0.508 studs about 62 ms later and arrived 23 frames after that, and an earlier run shifted 0.738.",
+      "action": "Judge the pace of a remote body by its velocity, its place by its CFrame, and a turn by the summed CFrame changes. Look back about 55 ms plus half the ping when the server checks what a client saw. Move a root in one jump instead of spreading it, and let the server place a follower. Carry an ended body's effect on to its end on the client.",
+      "sources": [
+        {
+          "path": "reference/engine/classes/BasePart.yaml",
+          "excerpt": "The linear velocity vector of this part's assembly. It's the rate of",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/BasePart.yaml",
+          "sha256": "db65bde126508eb6291759400824f72836c2070b7609cc44145556d5d1bcc15d"
+        }
+      ],
+      "exceptions": "The BasePart page calls AssemblyLinearVelocity the rate of change in position; on a replicated copy the two differ from step to step. The shortfall at removal was measured at 42 studs/s only, the turn on one server-owned turntable, and the teleport shift in one teleport per run with no cause found. Live servers were not measured.",
+      "status": "reproduced",
+      "confidence": "measured on a local Studio test server; live servers untested",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck on a new Studio build, on a live server, or when the caller, frame rate or network conditions change.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
+    },
+    {
+      "id": "server-root-writes",
+      "topics": [
+        "replication",
+        "physics"
+      ],
+      "apis": [
+        "BasePart.CFrame",
+        "RunService.PreSimulation",
+        "RunService.PreRender",
+        "Workspace.AuthorityMode"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "Server writes the root of a client-owned character in every PreSimulation at 60 Hz; up to 28 studs/s, clients at 60 and 30 fps, 0 to 100 ms added each way, 3 players, AuthorityMode Automatic. Studio 0.751, 2026-12, local test server",
+      "fact": "A server that writes a client-owned root in each step places it for itself and for other clients: watchers drew the written place in 53,942 of 53,943 frames on moving paths. Before the next write the root lay one step of motion away. When the written place hardly moved, watchers alternated with the owner's pose. The writes reach the owning client only about 30 times a second: it saw about 300 changes in 600 frames at 60 fps and 150 in 300 at 30. The owner hides them by restoring its own pose at the start of PreRender and of PreSimulation, which left none of 36,827 drawn frames and none of 36,884 physics steps off. The last write can arrive with the attribute that ends the writes, as it did at 60 ends of 60 in one test and 19 of 60 in another; no later frame had one. A server CFrame write is drawn after the one-way delay with no added buffer: at 28 studs/s a watcher drew the root 0.2 to 0.3 studs behind the server's place at the median, 1.7 to 1.8 with 50 ms added each way and 3.1 to 3.3 with 100 ms. Stalls therefore show as jumps: the gap to a smoothly moved body changed by 0.5 to 1.3 studs between frames, and through a server stall of about 1 s the body stood still and then jumped 27 studs. Writing a moving root each step added 0.9 to 2.1 KB/s for each client to the server's DataSendKbps. An unchanged pose costs almost nothing: 600 writes gave 0 or 1 change on the client.",
+      "action": "Restore the owner's pose in both PreRender and PreSimulation, and still once in the frame that ends the writes. Smooth the body on watching clients when a stall must not show as a jump. Count 1 to 2 KB/s per client for each moving root.",
+      "sources": [
+        {
+          "path": "reference/engine/classes/BasePart.yaml",
+          "excerpt": "move the part to the exact given",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/BasePart.yaml",
+          "sha256": "db65bde126508eb6291759400824f72836c2070b7609cc44145556d5d1bcc15d"
+        }
+      ],
+      "exceptions": "The BasePart page does not cover a server write to a root that a client owns; this comes from measurement. The cost covers one character at 14 and 28 studs/s. Other AuthorityMode values and live servers were not measured.",
+      "status": "reproduced",
+      "confidence": "measured on a local Studio test server; live servers untested",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck on a new Studio build, on a live server, or when AuthorityMode, the frame rate or network conditions change.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
+    },
+    {
+      "id": "network-latency-in-tests",
+      "topics": [
+        "replication",
+        "timing"
+      ],
+      "apis": [
+        "RemoteEvent.FireServer",
+        "RemoteEvent.OnServerEvent",
+        "RemoteEvent.OnClientEvent",
+        "UnreliableRemoteEvent.FireServer",
+        "Player.GetNetworkPing"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "Remotes sent in a client render step and answered in the server's next PreSimulation; 0 to 200 ms added each way with 20 ms of jitter, bodies at 28 to 105 studs/s, 60 fps. Studio 0.751, 2026-12, local test server on one computer",
+      "fact": "A reliable round trip takes about 50 ms more than the ping. With no added delay it took 49 ms at the median and 65 ms at the 99th percentile; at 50, 100 and 200 ms each way the medians were 166, 266 and 466 ms. Loss of 0.5% raised the 99th percentiles from 199, 299 and 499 ms to 299, 499 and 967. One way with no added delay, the medians were 28.5 to 33.6 ms for a reliable message from a render step to its handler, and 12.9 ms to the server and 25.4 ms to a client for an unreliable one. The server's copy of a body lies 0.16 to 0.19 s of travel behind its owner's message at the median, whatever delay is added, because messages and body updates are held up alike. The most was 0.32 s outside stalls, and at 28 studs/s the 99th percentile gap was 5.8 to 8.0 studs. Moving the copy on by 0.18 s of its velocity left it within 1.805 studs at the 95th percentile. A connection can stall for up to a second and then deliver its messages together: once in 27 cases and once in 45, 13 messages came at once, the first 0.96 s old, while the server's copy read 0 studs/s up to 46 studs off. Once in 40 rides a body stood for 0.667 s with no delay added. A remote sent while a player joins can arrive about 0.4 s late: a client that had just joined ran one handler 0.432 s after the send, and the other five after 0.020 to 0.099 s.",
+      "action": "Allow the ping plus 50 ms for an answer, and more for the tail when packets are lost. Move the server's copy on by about 0.18 s of its velocity before you compare it with a sent position. Stamp messages with the server time and judge them by the stamp, because a stall delivers many at once.",
+      "sources": [
+        {
+          "path": "reference/engine/classes/RemoteEvent.yaml",
+          "excerpt": "The **RemoteEvent** object facilitates asynchronous, one-way communication",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/RemoteEvent.yaml",
+          "sha256": "ca39869159de6cddef5ec4638e5c2b7236570c69a2fa6b37c46910d530317095"
+        },
+        {
+          "path": "reference/engine/classes/Player.yaml",
+          "excerpt": "client to the server, then back again. It doesn't involve data",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/Player.yaml",
+          "sha256": "6d9121f03c59d4cc7e89164ba23529bdb0f382a091a74c7137c5c0c3b27dc792"
+        }
+      ],
+      "exceptions": "The stalls came with no loss set and may belong to the test computer. The late remote comes from one join and 6 events. Live servers and real networks were not measured.",
+      "status": "reproduced",
+      "confidence": "measured on a local Studio test server; live servers untested",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck on a new Studio build, on a live server, or when the caller, frame rate or network conditions change.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
+    },
+    {
+      "id": "cast-gaps-and-poses",
+      "topics": [
+        "physics",
+        "casts"
+      ],
+      "apis": [
+        "WorldRoot.Raycast",
+        "WorldRoot.Spherecast",
+        "WorldRoot.Blockcast",
+        "WorldRoot.Shapecast",
+        "WorldRoot.GetPartBoundsInRadius",
+        "Motor6D.Transform"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "Server and owning client, mostly in PreSimulation; spheres, cylinders, capsule sweeps and character boxes; stopped Edit for the ray that starts inside a part. Studio 0.751, 2026-12, local test server",
+      "fact": "A shape cast misses a face it already touches and finds one 0.001 studs away: a sphere found it in 0 of 2,400 casts at a gap of 0, and in 2,400 of 2,400 at 0.001. A cast with a shape 0.1 studs smaller reads 0.05 studs long, and 0.071 long where a rim leads. The smaller shape skipped the floor its part rests on and found a wall in 32 of 32 casts, and a smaller character box found a wall it touched in 202 of 203. Casts and overlap queries see a CFrame or Motor6D.Transform pose as soon as the part has it: after a CFrame write in the same step, rays, Spherecast and GetPartBoundsInRadius found the part at the written face in 1,200 of 1,200 steps, 0 studs off, and a ray through its old place missed. A part moved by Motor6D.Transform was hit within 0.05 studs of its drawn surface. A ray that starts inside a part skips that part and can report the next one inside solid wall: from inside the upper of two stacked blocks it gave the seam below as a top.",
+      "action": "Sweep a resting part with a shape 0.1 studs smaller, and subtract 0.05 studs from the hit distance. Start a ray outside solid parts, or cast again for free space just above the hit before you treat it as a top.",
+      "sources": [
+        {
+          "path": "reference/engine/classes/WorldRoot.yaml",
+          "excerpt": "`Class.BasePart|BaseParts` that **initially** intersect the shape.",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/classes/WorldRoot.yaml",
+          "sha256": "c026c1e5820a2d34bd2f3b34d4dfb9b1435dc89534bb7e183041aacf111ff759"
+        }
+      ],
+      "exceptions": "The WorldRoot page says a shape cast leaves out parts that intersect it at the start; a face at a gap of 0 counts as one. The ray from inside a part was seen while building a search over stacked blocks, with no count kept. Live servers were not measured.",
+      "status": "reproduced",
+      "confidence": "measured on a local Studio test server; live servers untested",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck on a new Studio build, on a live server, or when the shape, its size margin or the pose write changes.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
     },
     {
       "id": "spatial-query-filters",
@@ -875,9 +1234,9 @@
       "category": "constraint",
       "need": "conditional",
       "limit_type": "engine",
-      "context": "Animation loading and replication",
-      "fact": "Animator must be in Workspace for LoadAnimation. Each call creates a new track. Replication requires a server-created Animator; player-character and non-character start contexts differ.",
-      "action": "Wait for the server-created Animator, load/start in the documented context and reuse existing tracks. Bound waiting for track readiness when assets can fail.",
+      "context": "Animation loading and replication; head poses compared on the server and a watching client, Studio 0.751, 2026-12, local test server",
+      "fact": "Animator must be in Workspace for LoadAnimation. Each call creates a new track. Replication requires a server-created Animator; player-character and non-character start contexts differ. A test server plays the tracks the owner plays and poses its own copy from them: its Head lay within 0.03 studs of a watching client's at the 95th percentile standing, 0.34 walking and 0.45 at a sprint. A track that a watching client plays on its own copy is missing on the server: with one such slide clip the heads stood 1.34 studs apart.",
+      "action": "Wait for the server-created Animator, load/start in the documented context and reuse existing tracks. Bound waiting for track readiness when assets can fail. Play a track on the owner when the server's pose must include it, and allow for the gap when the server checks a hit on a limb.",
       "sources": [
         {
           "path": "reference/engine/classes/Animator.yaml",
@@ -886,9 +1245,9 @@
           "sha256": "0c27226f86d3f8eb7315a0e2aa2730a34a252abdceb8c30d4c87e1f850785f87"
         }
       ],
-      "exceptions": "A locally-created Animator does not establish server replication; client network ownership alone does not override the documented non-character rule.",
+      "exceptions": "A locally-created Animator does not establish server replication; client network ownership alone does not override the documented non-character rule. The head gaps come from measurement and hold for one set of clips with no Animator throttled; live servers were not measured.",
       "status": "documented",
-      "confidence": "high",
+      "confidence": "high for the documented contract; the server's pose measured on a local Studio test server",
       "creator_docs_revision": "d6c42cac06f61535fc5316e1287dbdacc8f2e403",
       "recheck": "Recheck the decisive source when API dump, Creator Docs, Studio/MCP version, relevant feature setting or project implementation changes.",
       "project_sources": [
@@ -1231,14 +1590,16 @@
         "CFrame.new",
         "CFrame.GetComponents",
         "CFrame.ToOrientation",
-        "CFrame.ToEulerAnglesXYZ"
+        "CFrame.ToEulerAnglesXYZ",
+        "CFrame.fromRotationBetweenVectors",
+        "CFrame.ToAxisAngle"
       ],
       "category": "knowledge",
       "need": "conditional",
       "limit_type": "none",
-      "context": "Euler construction/readback, half-turns and full-component transform reconstruction",
-      "fact": "CFrame stores position and a 3x3 rotation matrix. Angles uses XYZ Euler order and fromOrientation uses YXZ; both take radians. Euler extraction returns approximate angles that could generate the transform, not a promise to reproduce the original input angles. GetComponents returns the position and nine rotation entries in the same order accepted by the 12-argument CFrame.new constructor.",
-      "action": "When preserving an existing transform, retain the CFrame or reconstruct its full 12 components without an unnecessary Euler conversion. For signed rotation direction or accumulated turns, retain that scalar/state separately. Compare transform components or basis vectors within a stated tolerance; do not diagnose a changed orientation solely from a -180/+180 Euler label.",
+      "context": "Euler construction/readback, half-turns and full-component transform reconstruction; rotation helpers near their limits on any side, Studio 0.751, 2026-12, local test server",
+      "fact": "CFrame stores position and a 3x3 rotation matrix. Angles uses XYZ Euler order and fromOrientation uses YXZ; both take radians. Euler extraction returns approximate angles that could generate the transform, not a promise to reproduce the original input angles. GetComponents returns the position and nine rotation entries in the same order accepted by the 12-argument CFrame.new constructor. Rotation helpers lose accuracy near their limits: fromRotationBetweenVectors was up to 0.005 rad off for directions 0.002 rad short of opposite, and ToAxisAngle read 0.00048828 rad for any smaller turn.",
+      "action": "When preserving an existing transform, retain the CFrame or reconstruct its full 12 components without an unnecessary Euler conversion. For signed rotation direction or accumulated turns, retain that scalar/state separately. Compare transform components or basis vectors within a stated tolerance; do not diagnose a changed orientation solely from a -180/+180 Euler label. Choose the axis yourself for a turn between nearly opposite directions, and treat a ToAxisAngle angle below 0.0005 rad as no reading.",
       "sources": [
         {
           "path": "reference/engine/datatypes/CFrame.yaml",
@@ -1247,9 +1608,9 @@
           "sha256": "42e0818ffb5475328f8b91d624100cfb8edea75840648bf272bb4000c449c1fb"
         }
       ],
-      "exceptions": "CFrame.Angles and fromOrientation use different rotation orders, so mixed-axis inputs are not interchangeable. Floating-point residuals and Euler branch choices can affect values near a half-turn. Exact components should not be rounded before reconstruction.",
+      "exceptions": "CFrame.Angles and fromOrientation use different rotation orders, so mixed-axis inputs are not interchangeable. Floating-point residuals and Euler branch choices can affect values near a half-turn. Exact components should not be rounded before reconstruction. The two helper limits come from measurement; the CFrame page gives neither, and live servers were not measured.",
       "status": "documented",
-      "confidence": "high",
+      "confidence": "high for the documented contract; the two helper limits measured on a local Studio test server",
       "unknown": "Mixed-axis inputs, interpolation direction, editor formatting and other builds remain outside the single-axis result.",
       "next_evidence": "For a transform or direction failure, capture exact input, readback operation and component/basis differences before changing constructors.",
       "creator_docs_revision": "d6c42cac06f61535fc5316e1287dbdacc8f2e403",
@@ -1262,6 +1623,38 @@
         "rule": "Full CFrame.new(cf:GetComponents()) copies preserved every component exactly. Opposite-sign Euler half-turns differed by about 1.75e-7 within a 1e-6 tolerance. Euler extraction returned both signs; Part.Orientation used positive half-turn labels, including exact matrix controls. Preserve the transform without Euler reconstruction, and retain signed rotation or accumulated turns separately.",
         "limits": "Matrix construction does not preserve signed-angle history or guarantee a negative displayed angle. Mixed-axis paths, interpolation direction and editor formatting were not established."
       }
+    },
+    {
+      "id": "float-precision",
+      "topics": [
+        "representation",
+        "transforms"
+      ],
+      "apis": [
+        "Vector3",
+        "Vector3.new",
+        "Workspace.GetServerTimeNow"
+      ],
+      "category": "knowledge",
+      "need": "conditional",
+      "limit_type": "none",
+      "context": "Any caller; a server clock near 1.8 billion seconds. Studio 0.751, 2026-12, local test server",
+      "fact": "Stored and subtracted numbers lose precision, so an exact threshold can miss. Vector3 stores 32-bit floats: 45 degrees read back as 44.999999, positions near 200 studs do not keep six decimals, and a 1.4-stud walk ended about 0.0000001 studs short of its threshold. At the size of a real server clock, a gap of 0.2 s can read as 3.99999 steps of 0.05 s, so an exact >= test fires one step late.",
+      "action": "Compare stored positions, angles and clock differences with a small tolerance, and round a step count before you test it.",
+      "sources": [
+        {
+          "path": "reference/engine/datatypes/Vector3.yaml",
+          "excerpt": "data type represents a vector in 3D space, typically",
+          "url": "https://github.com/Roblox/creator-docs/blob/922ac3d7c12ab39fddc98867221b3c7ee9c71b8b/content/en-us/reference/engine/datatypes/Vector3.yaml",
+          "sha256": "d30d50222aa8e2ce69985f606576afc8a4c90401e288443cbe34d488816d48c1"
+        }
+      ],
+      "exceptions": "The Vector3 page does not state the storage width. Live servers were not measured.",
+      "status": "reproduced",
+      "confidence": "measured on a local Studio test server; live servers untested",
+      "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
+      "recheck": "Recheck on a new Studio build, or when the size of the stored values or the threshold changes.",
+      "api_dump_sha256": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3"
     },
     {
       "id": "gui-style-tree",
@@ -2155,7 +2548,7 @@
       "need": "conditional",
       "limit_type": "engine",
       "status": "documented",
-      "confidence": "high",
+      "confidence": "high for the documented layout; wrap, dropped fraction and shared bit order measured in the engine",
       "creator_docs_revision": "031b2f91d3d47274c255f3ed5691c29f792c181d",
       "recheck": "Recheck the decisive source when relevant Creator Docs, API metadata, engine build, caller, or consuming path changes.",
       "id": "buffer-layout-copy",
@@ -2174,8 +2567,8 @@
         "UnreliableRemoteEvent.FireAllClients"
       ],
       "context": "Binary data layout and Roblox API/event transfer; ordinary caller access assessed separately",
-      "fact": "Buffers are fixed-size mutable memory. Numeric reads/writes use little-endian byte encoding and zero-based byte offsets; bit APIs use bit offsets and 0..32-bit widths. Out-of-bounds access throws. writebits writes only the low bitCount bits of an unsigned 32-bit value. Roblox APIs/events copy buffers without preserving object identity. Events encode/compress certain types including buffers; UnreliableRemoteEvent drops payloads over 1000 bytes.",
-      "action": "Require field width/range, byte versus bit offsets, explicit overflow policy, and bounded reads. Include transfer copies in peak memory. Measure the actual event path; raw buffer length does not prove on-wire size or event acceptance.",
+      "fact": "Buffers are fixed-size mutable memory. Numeric reads/writes use little-endian byte encoding and zero-based byte offsets; bit APIs use bit offsets and 0..32-bit widths. Out-of-bounds access throws. writebits writes only the low bitCount bits of an unsigned 32-bit value. A word written with writeu32 reads back with readbits, lowest bit first. Integer writers wrap out-of-range values and drop fractions without an error: writeu8 stores 300 as 44 and 2.999 as 2. A bit32 shift of 32 or more gives 0. Roblox APIs/events copy buffers without preserving object identity. Events encode/compress certain types including buffers; UnreliableRemoteEvent drops payloads over 1000 bytes.",
+      "action": "Require field width/range, byte versus bit offsets, explicit overflow policy, and bounded reads. Round, then clamp, before an integer write. Include transfer copies in peak memory. Measure the actual event path; raw buffer length does not prove on-wire size or event acceptance.",
       "sources": [
         {
           "path": "reference/engine/libraries/buffer.yaml",
@@ -2190,7 +2583,7 @@
           "sha256": "45d932ee9f438465c954b35efcf6861d948a6370a9afda82fb1283a98ff5001f"
         }
       ],
-      "exceptions": "Library documentation establishes no elevated MCP permission, shared Actor buffer access, compression ratio, or application budget. No Studio execution was used for this evidence."
+      "exceptions": "Library documentation establishes no elevated MCP permission, shared Actor buffer access, compression ratio, or application budget. The wrap, the dropped fraction and the shared bit order come from measurement in the engine and stand where the Creator Docs differ: the bit32 reference says fractions round."
     },
     {
       "category": "constraint",
@@ -2308,8 +2701,8 @@
       "need": "conditional",
       "limit_type": "engine",
       "context": "Luau compiled with --!native on a script or @native on a function",
-      "fact": "Native code runs in server-side scripts and in client-side scripts on Android devices only; other scripts run as bytecode with the same behavior. A single code block holds at most 64K instructions, a function 32K internal blocks and a script 1 million instructions, and native code has a total size limit for the game. Past the total limit the remaining code runs non-natively. A breakpoint disables native execution of its function. Argument annotations are checked and specialize the code; an unannotated Vector3 argument is assumed to be a table, which adds table checks.",
-      "action": "Mark scripts that compute directly in Luau, or single functions with @native. Annotate argument types, Vector3 above all, and pass values of those types. Split a function that reports a limit in Output. Remove breakpoints before timing, confirm <native> in the Script Profiler, and run debug.dumpcodesize() from the Command Bar in Server view for sizes. Measured costs are in shared/skills/rblx-optimize/references/luau-costs.md.",
+      "fact": "Native code runs in server-side scripts and in client-side scripts on Android devices only; other scripts run as bytecode with the same behavior. A single code block holds at most 64K instructions, a function 32K internal blocks and a script 1 million instructions, and native code has a total size limit for the game. Past the total limit the remaining code runs non-natively. A breakpoint disables native execution of its function. Argument annotations are checked and specialize the code; an unannotated Vector3 argument is assumed to be a table, which adds table checks. Studio also runs native code in client scripts, so a client timing taken there reads faster than on PC, console or iOS. Measured, native code runs arithmetic, bit32, buffer access, vector math and numeric field writes 3 to 15 times faster, and gains nothing for buffer.readbits and writebits, allocation, string work, method-form builtin calls and engine calls. Studio compiles at optimization level 1; developers report that live games compile at level 2.",
+      "action": "Mark scripts that compute directly in Luau, or single functions with @native. Annotate argument types, Vector3 above all, and pass values of those types. Split a function that reports a limit in Output. Remove breakpoints before timing, confirm <native> in the Script Profiler, and run debug.dumpcodesize() from the Command Bar in Server view for sizes. Judge client code by its interpreted speed. Measured costs are in shared/skills/rblx-optimize/references/luau-costs.md.",
       "sources": [
         {
           "path": "luau/native-code-gen.md",
@@ -2318,9 +2711,9 @@
           "sha256": "975a65e7aee8b27e5c3c528ad736d1165dfb4aee40074dd064e0fdedca60e8f6"
         }
       ],
-      "exceptions": "The page gives neither the total size limit nor any speedup, and says more devices may be supported later. debug.dumpcodesize() prints the current limit.",
+      "exceptions": "The page gives neither the total size limit nor any speedup, and says more devices may be supported later. debug.dumpcodesize() prints the current limit. The speedups, the Studio behavior and the kinds of code that gain nothing come from measurement in the engine.",
       "status": "documented",
-      "confidence": "high",
+      "confidence": "high for the documented contract; speedups and Studio behavior measured in the engine",
       "creator_docs_revision": "922ac3d7c12ab39fddc98867221b3c7ee9c71b8b",
       "recheck": "Recheck the decisive source when relevant Creator Docs, API metadata, engine build, caller, or consuming path changes."
     }

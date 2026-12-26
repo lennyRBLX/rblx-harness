@@ -67,6 +67,22 @@ fn project_validation_boot_output_and_verification_selection() {
     let verdict = response(&boot);
     assert_eq!(verdict["pass"], false);
     assert_eq!(verdict["environment"]["cause"], "no-places");
+
+    // Only what came after the first console read counts, also when the console dropped its first
+    // lines or cut one short.
+    use rblx_harness::studio::new_console_lines;
+    let before = "one\ntwo\nthree\n";
+    assert_eq!(new_console_lines(before, "one\ntwo\nthree\nfour\n"), ["four"]);
+    assert_eq!(new_console_lines(before, "two\nthree\nfour\nfive\n"), ["four", "five"]);
+    assert!(new_console_lines(before, before).is_empty());
+    assert_eq!(new_console_lines(before, "seven\neight\n"), ["seven", "eight"]);
+    assert_eq!(new_console_lines("", "one\n"), ["one"]);
+    let long = "x".repeat(20_000);
+    let cut = format!("wo\nthree\n{long}");
+    assert_eq!(new_console_lines(before, &cut), [long.as_str()]);
+    // Below the limit no line is cut, so a shorter first line is a new one.
+    assert_eq!(new_console_lines(before, "wo\nthree\nfour\n"), ["wo", "three", "four"]);
+
     let list = cli(
         root,
         &["check", "harness", "--list", "--case", "BOOT OUTPUT"],

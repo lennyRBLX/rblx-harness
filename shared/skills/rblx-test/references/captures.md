@@ -2,7 +2,7 @@
 
 ## Prepare
 
-- Name the workload, Studio side and budgets. The frame budget is `1,000 / target FPS` milliseconds. Include memory and byte limits. Wrap suspect Luau work in stable [profiler scopes](../../rblx-writer/references/runtime.md).
+- Name the workload, Studio side and budgets. The frame budget is `1,000 / target FPS` milliseconds. Include memory and byte limits. Wrap suspect Luau work in stable [profiler scopes](../../rblx-writer/references/runtime.md): a bound render step shows in a capture only through a scope inside it. Expect CPU scopes on part of the frames, such as 40 to 100 of about 250. (Studio 0.751, 2026-12)
 - Match side, place, workload, setup, window and checkpoints across comparisons. Cover long windows with repeated captures at matched checkpoints.
 - Choose a spike threshold and coverage target before running. For a sample, require a minimum contiguous window and check actual event coverage. For a full window, require every indexed scope in sequence.
 

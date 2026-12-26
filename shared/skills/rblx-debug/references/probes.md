@@ -57,7 +57,7 @@ printing each ASCII line with `TAB % TAB END SPACE` at the end. Read it with bot
 | 49,152 | absent / truncated | — | — | — |
 | 65,536 | absent / truncated | — | — | — |
 
-Studio MCP retained the 20,000-character line and replaced the 20,001-character
-line with a truncation marker. `execute_luau` returned 100,000 ASCII characters intact and
-truncated 100,001 to 100,000 plus a marker. Use plain 8,192-byte buffer
-chunks and read bulk data in 32,768-byte pages (65,536 hex characters).
+Studio MCP retained the 20,000-character line and replaced the 20,001-character line with a truncation marker. `execute_luau`
+returned 100,000 ASCII characters intact and truncated 100,001 to 100,000 plus a marker. Use plain 8,192-byte buffer chunks and
+read bulk data in 32,768-byte pages (65,536 hex characters). After a playtest (Studio 0.751, 2026-12), a saved test console kept
+only its last 20,000 characters and cut long lines near 950. Studio's own log file still held the lost rows, so read long runs from there.

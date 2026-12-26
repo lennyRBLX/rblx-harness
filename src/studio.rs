@@ -1161,6 +1161,22 @@ fn boot_diagnostics(root: &Path, place: &str) -> Result<Value> {
               "plugin": report["plugin"], "truncated": report["truncated"]}))
 }
 
+/// The lines of the console text `after` that came after `before` was read: those past the longest
+/// overlap of the end of `before` with the start of `after`. A full console has dropped its first
+/// characters, so its first line may be the rest of an earlier one.
+pub fn new_console_lines<'a>(before: &str, after: &'a str) -> Vec<&'a str> {
+    let old: Vec<&str> = before.lines().collect();
+    let mut new: Vec<&str> = after.lines().collect();
+    let full = after.chars().count() >= crate::studio_session::collect::CONSOLE_LIMIT;
+    let overlaps = |kept: &usize| {
+        let (tail, head) = (&old[old.len() - kept..], &new[..*kept]);
+        tail == head
+            || full && *kept > 0 && tail[0].ends_with(head[0]) && tail[1..] == head[1..]
+    };
+    let kept = (0..=old.len().min(new.len())).rev().find(overlaps).unwrap_or(0);
+    new.split_off(kept)
+}
+
 fn boot(args: &[OsString]) -> Result<i32> {
     let root = fs::canonicalize(opts(args, "--root", "."))?;
     let named = opts(args, "--place", "");
@@ -1219,14 +1235,8 @@ fn boot(args: &[OsString]) -> Result<i32> {
             let stopped = rpc.call("start_stop_play", json!({"is_start":false}), None);
             let after = after?;
             stopped?;
-            let base = before.lines().collect::<Vec<_>>();
-            let post = after.lines().collect::<Vec<_>>();
-            let lines = if post.starts_with(&base) {
-                &post[base.len()..]
-            } else {
-                &post
-            };
-            (lines.iter().map(|s| s.to_string()).collect(), Some(pid))
+            let lines = new_console_lines(&before, &after);
+            (lines.into_iter().map(str::to_string).collect(), Some(pid))
         };
         let errors=Regex::new(r"(?i)\berrors?\b|\bexception\b|stack begin|attempt to (index|call|perform|compare)|failed to load|cannot resume|is not a valid member|infinite loop").unwrap();
         let warnings=Regex::new(r"(?i)\bwarn\b|infinite yield|\bfailed\b|services? unavailable|attempted to call require").unwrap();

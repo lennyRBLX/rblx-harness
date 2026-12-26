@@ -449,6 +449,9 @@ fn api_behavior_miss_names_the_topics_and_closest_docs() {
     let miss: Value = serde_json::from_slice(&miss.stdout).unwrap();
     assert!(miss["topics"].as_array().unwrap().contains(&json!("physics")), "{miss}");
     assert_eq!(miss["docs"][0]["path"], "physics/network-ownership.md", "{miss}");
+    let timing = api(&["behavior", "timing"]);
+    success(&timing);
+    assert!(text(&timing).starts_with("frame-step-order|Replicated CFrame changes"), "{}", text(&timing));
 }
 
 #[test]

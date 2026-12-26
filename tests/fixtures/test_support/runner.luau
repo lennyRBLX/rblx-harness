@@ -9,6 +9,8 @@ local fps = 60
 local waiting = {}
 local cancelled = {}
 local heartbeat = {}
+local preRender = {}
+local beats = 0
 
 -- A stepped scheduler: each step moves the clock by one frame.
 local clock = {}
@@ -28,8 +30,15 @@ end
 
 local function step()
 	now += 1 / fps
+	beats += 1
 	for _, handler in table.clone(heartbeat) do
 		handler()
+	end
+	-- Like an idle client, draw one frame for every four heartbeats.
+	if beats % 4 == 0 then
+		for _, handler in table.clone(preRender) do
+			handler()
+		end
 	end
 	local due = waiting
 	waiting = {}
@@ -87,6 +96,12 @@ local services = {
 			Connect = function(_, handler)
 				heartbeat = { handler }
 				return { Disconnect = function() heartbeat = {} end }
+			end,
+		},
+		PreRender = {
+			Connect = function(_, handler)
+				preRender = { handler }
+				return { Disconnect = function() preRender = {} end }
 			end,
 		},
 	},
@@ -263,6 +278,23 @@ driverless("free-2", {
 		context:check(true, "ran")
 	end,
 })
+-- With 60 heartbeats and 15 drawn frames a second, a client's case reads the drawn frames and a
+-- server's case the heartbeats.
+local function rated(run, target)
+	drive(run, {
+		workload = function(context)
+			fps = 60
+			context:check(true, "ran")
+			context:case("rated", { frameRate = target, tolerance = 2 }, function()
+				waitSeconds(4)
+			end)
+		end,
+	})
+end
+rated("client-drawn", 15)
+rated("client-idle", 60)
+server = true
+rated("server-beats", 60)
 local ok, why = pcall(Runner.RunAsync, "bad id", { id = "x", workload = print })
 assert(not ok and string.find(why, "invalid run ID", 1, true), tostring(why))
 print("SCENARIOS|done")

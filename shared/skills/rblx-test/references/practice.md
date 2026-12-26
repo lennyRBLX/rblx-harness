@@ -26,7 +26,7 @@
 - <a name="timing"></a>State one-way timing with the measured clock offset between peers. Studio playtest timing is a loopback floor: back a live-network claim with emulated incoming lag or report it unrun. Time motion in physics steps with sample counts; a run below its minimum count is `unrun`.
 - Inject faults at the sender behind a setting. Assert sent − injected = received. Run once at zero injection and assert nothing was injected.
 - Stage each player as it joins; a short player count fails the row. Join late during change, at rest and after a second round of changes, and score the joiner field by field against a client that saw it live.
-- Record each client's drawn fps and physics Hz per case with `context:case`, which marks a case `unrun` when its frame rate leaves the tolerance set before the run. Rerun those cases. Keep wake-up calls out of measured windows.
+- Record each client's drawn fps and physics Hz per case with `context:case`, which marks a case `unrun` when its frame rate leaves the tolerance set before the run. Rerun those cases. To hold a client at a chosen frame rate, busy-wait in `PreRender`: 15 and 30 fps held while the server stayed at 60 Hz (Studio 0.751, 2026-12). Keep wake-up calls out of measured windows.
 
 ### Build a test
 
@@ -60,7 +60,7 @@ Follow the [logging rules](../../rblx-writer/references/logging.md) for console 
 
 ### Jest in Luau
 
-- Negate with `.never`. Use `toBe` for primitives and identity, `toEqual` for tables, `toThrow` for contract errors. Pass `jest.fn()`'s second return as the callback and assert on the first.
+- Negate with `.never`. Use `toBe` for primitives and identity, `toBeCloseTo` for computed numbers, `toEqual` for tables, `toThrow` for contract errors. `toBe(0)` rejects `-0`, which zero times a negative number gives. Pass `jest.fn()`'s second return as the callback and assert on the first.
 - In async or branching tests, call `expect.assertions(n)`. In async tests, return a promise or call `done` from `function(_, done)`, and set a timeout when slow.
 - Use snapshots only for stable serialized output. Check `deviations.md` before using an API that JS Jest documents differently.
 

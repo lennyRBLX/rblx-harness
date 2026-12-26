@@ -604,8 +604,8 @@ fn style_fixtures_isolate_rule_ids_and_advisory_severity() {
 
     let fixtures: Fixtures = toml::from_str(include_str!("fixtures/style_cases.toml")).unwrap();
     let advisory = [
-        "WRIT52", "WRIT53", "WRIT54", "WRIT55", "WRIT56", "WRIT57", "WRIT59", "WRIT60", "WRIT61",
-        "WRIT62", "WRIT63",
+        "WRIT49", "WRIT52", "WRIT53", "WRIT54", "WRIT55", "WRIT56", "WRIT57", "WRIT59", "WRIT60",
+        "WRIT61", "WRIT62", "WRIT63",
     ];
     for fixture in fixtures.case {
         for (label, source) in [("pass", &fixture.pass), ("fail", &fixture.fail)] {
@@ -641,6 +641,13 @@ fn style_fixtures_isolate_rule_ids_and_advisory_severity() {
             }
         }
     }
+
+    // Of two late requires, only the local without a written type is reported.
+    let both = "local Effects: any = nil\nlocal Sounds = nil\n\nconst m = {}\n\n-- publics\nfunction m:Start(): ()\n\tEffects = require(script.Effects)\n\tSounds = require(script.Sounds)\n\tconsume(Effects, Sounds)\nend\n\nreturn m\n";
+    let (_, rendered) = scan(both, "ReplicatedStorage/Cyclic", "style");
+    let found: Vec<_> = rendered.lines().filter(|line| line.contains("|WRIT35|")).collect();
+    assert_eq!(found.len(), 1, "{rendered}");
+    assert!(found[0].starts_with("2|") && found[0].contains("Sounds"), "{rendered}");
 }
 
 /// A style fixture's file path as an instance path: the extension and `init` drop, keeping the

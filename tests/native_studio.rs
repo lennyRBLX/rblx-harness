@@ -1032,6 +1032,13 @@ fn runner_records_worst_samples_rated_cases_and_runs_without_a_driver() {
     assert_eq!((rates.cases[1].status.as_str(), rates.cases[1].failed), ("unrun", 1));
     assert_eq!((rates.cases[2].status.as_str(), rates.cases[2].target), ("pass", None));
 
+    // A client counts the frames it draws, a server its heartbeats.
+    for (run, status, rate) in [("client-drawn", "pass", 15.0), ("client-idle", "unrun", 15.0), ("server-beats", "pass", 60.0)] {
+        let case = &runs[run].cases[0];
+        assert_eq!(case.status, status, "{run}: {case:?}");
+        assert!((case.frame_rate.unwrap() - rate).abs() < 0.5, "{run}: {case:?}");
+    }
+
     let failed = reasons("case-failure");
     assert_eq!(failed[0].0, "throws/error");
     assert!(failed[0].1.ends_with("no character"), "{failed:?}");

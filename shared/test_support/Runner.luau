@@ -508,7 +508,9 @@ local function runAsync(given: Instance | string, spec: any): any
 
 	-- Run `body` as one case, record its frame rate, physics rate and ping, and
 	-- return its status. With `frameRate` and `tolerance` the case is unrun and
-	-- its checks do not count when its average or worst second leaves them.
+	-- its checks do not count when its average or worst second leaves them. A
+	-- playtest client counts the frames it draws: an idle one draws about 15 a
+	-- second while `Heartbeat` stays near 60.
 	function context:case(id: string, options: any, body: (any) -> ()): string
 		assert(not open, "cases cannot nest")
 		assert(#result.cases < CASE_LIMIT, "case limit")
@@ -517,7 +519,9 @@ local function runAsync(given: Instance | string, spec: any): any
 		const now = os.clock()
 		if not tracking then
 			tracking = true
-			self:connection(RunService.Heartbeat:Connect(onFrame))
+			const client = RunService:IsRunning() and not RunService:IsServer()
+			const frame = if client then RunService.PreRender else RunService.Heartbeat
+			self:connection(frame:Connect(onFrame))
 		end
 
 		publish(PROGRESS_ATTRIBUTE, id)

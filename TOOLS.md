@@ -165,7 +165,7 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 - `check studio` defaults to `correctness`, `replication`, `style` and `performance`. Style needs the API globals cache.
 - A `--path` that names a container checks every script under it. WRIT20 leaves out other scripts that do not parse and names them in a note.
 - Each rule is the file `<ID>.luau` in its family's folder. A finding prints its rule ID, subject and remedy, and a style remedy names its `style.md` anchor.
-- Against the session baseline, a finding on an unchanged line is old. Only new errors block. WRIT52–WRIT57, WRIT59–WRIT63, WRIT68 and every `performance` rule but OPT24 and OPT25 advise and leave the exit status at 0.
+- Against the session baseline, a finding on an unchanged line is old. Only new errors block. WRIT49, WRIT52–WRIT57, WRIT59–WRIT63, WRIT68 and every `performance` rule but OPT24 and OPT25 advise and leave the exit status at 0.
 - A script's status is `blocked`, `missing`, `unrun` (types not checked), `unavailable` (a family could not run) or `clear`. The first three exit 2. The last line says whether types were checked.
 - `check project` notes `harness-package|STALE` with the push command when a place's `TestSupport` differs from the harness's.
 - `check project` ends with `project-gate|READY|…`, or with `project-gate|FAILED|errors=<n>` and exit 2. It rejects `*.lua`, `*.luau`, `*.rbxm(x)`, `*.rbxl(x)` and JSON instance maps outside `rblx-harness` and dot folders.
@@ -291,7 +291,7 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 - `start` and screen input take the [drive lease](#inspect-and-coord) and refuse while another agent holds it; `start --wait <s>` waits in line. `keepalive` and `wait` renew it, and `end` releases it.
 - A start restores and removes the record of a test that is gone and reports it as `recovered`. `signed-out` means the Studio sign-in lapsed: the developer signs in again.
 - `end` returns once the test's processes have exited. It names LIVE scripts that were on before the test in `left_on`; `end --live-off` turns them off, with or without a session.
-- `screen` works with Studio in the background and wakes the display first. Under a password lock, captures work but input is unmeasured: read the effect back.
+- `screen` works with Studio in the background and wakes the display first. Under a password lock, captures work and each key press takes about 5 s: allow for it in timeouts and read the effect back.
 - Real screen only, named in `needs_real_screen`: a test server's view, input to the Edit view, typing in a window, native windows such as Properties and Output, and dialogs.
 - `--window` refuses windows that show script text, installed plugins' windows and, during Play, windows the Edit datamodel owns.
 
@@ -309,6 +309,7 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 - `output` reads Studio's log without Play or Luau execution. `--input <log>` reads a saved log. To decode a saved file, call `test_decode` or `test_compare`: they take a log, a console snapshot or a saved `output` result.
 - Stopped Edit is not a server, so the Jest driver prints CLIENT records there. A side mismatch names the side to collect.
 - Under `--out <folder>` each window gets its own folder: `server`, `client-<player>` or `edit`. It holds `console.log`, one `<instance path>/<attribute>.json` or `.txt` per text value, and `index.json` with every value's type, length, digest and file.
+- A console keeps only its last 20,000 characters. A window that reaches that reads `truncated`: get the lost lines from Studio's own log file with `output --input <log>`. A test without clients runs in the Edit window, whose console may start with lines of earlier runs.
 
 ## test support
 
@@ -324,7 +325,7 @@ See the [shared tool rules](shared/CORE.md#tools). This file maps what exists. `
 | `context:metric(method, workload, kind, thresholdMs, operations?)` · `context:measure(metric, callback)` | Time a workload; with `operations` per observation, comparisons add nanoseconds per operation |
 | `context:series(id, limit)` · `context:sample(series, value, index?, detail?)` | Keep the worst sample of a quantity and check it once against `limit` |
 | `context:within(id, actual, expected, limit, index?, detail?)` | Check one value; `index` and `detail` print on failure |
-| `context:case(id, { frameRate?, tolerance? }, body)` | Run a case, record its rates and gate it on frame rate; returns `pass`, `fail` or `unrun` |
+| `context:case(id, { frameRate?, tolerance? }, body)` | Run a case, record its rates and gate it on frame rate: frames drawn on a playtest client, `Heartbeat` elsewhere; returns `pass`, `fail` or `unrun` |
 | `PeerTiming.new()` · `Stamp` · `Observe` · `Summary` | Time events between server and clients on the server clock; `Publish` and `Watch` carry stamps in attributes |
 | `RemoteCensus.new([limit])` · `Size` · `Record` · `Report` | Count sends, sends per second, peak, mean and p95 bytes per remote; flag unreliable sends over `limit` (default 900 B). `Size` estimates plain numbers at 9 B each |
 | `PeerTiming` and `RemoteCensus` `Check(…, context, …)` | Turn their results into Runner checks |

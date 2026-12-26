@@ -454,7 +454,7 @@ fn writ20(
                     disposition: super::disposition("WRIT20"),
                     subject: "duplicate function".into(),
                     remedy: format!(
-                        "reuse {}:{}; check state and API ownership (style.md#function-use-and-calls)",
+                        "reuse {}:{}; check state and API ownership, and from an inner loop call the owner once per batch (style.md#function-use-and-calls)",
                         set.entries[owner.0].instance_path, owner.1
                     ),
                 });
